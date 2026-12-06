@@ -60,12 +60,16 @@ bun scripts/smoke-quickstart.ts dist/machines-darwin-arm64
 bun scripts/smoke-quickstart.ts dist/machines-linux-x64
 ```
 
-Publish the anonymous quickstart only after the product is hosted in a clean
-public repository and both its tagged starter files and its GitHub release
-assets can be downloaded without credentials. Follow the
-[README quickstart](../README.md#quickstart) in that mode using the version
-from the tag just published. Check that `machines --version` reports that exact
-tag version before verifying preview, apply, and convergence.
+After publishing, the release workflow checks the public install on macOS
+arm64 and Linux x64. It downloads the starter files from the published tag
+and installs that exact release through mise with an isolated home and no
+credentials. It verifies that preview leaves the greeting file absent, then
+applies the setup and checks convergence. To check an existing release, run
+the **Published quickstart** workflow with its tag or run the check locally:
+
+```sh
+bun scripts/smoke-quickstart.ts --published samaluk/machines v0.7.0
+```
 
 ## Asset names and mise
 
