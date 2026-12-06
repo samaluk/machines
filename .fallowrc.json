@@ -1,0 +1,7 @@
+{
+  "entry": [
+    "scripts/*.ts",
+    "packages/modules/codex/src/fake-codex.fixture.ts"
+  ],
+  "ignoreDependencies": ["@effect/tsgo"]
+}
