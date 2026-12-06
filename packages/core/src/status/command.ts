@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { Console, Effect, FileSystem, Option, Path } from "effect";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess } from "effect/process";
@@ -12,10 +13,12 @@ import { renderHtml, renderText } from "./render.js";
 const currentOs = (): "darwin" | "linux" | undefined =>
   process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : undefined;
 
-/** This host is the declared host for the current OS (the only one, or the one without `ssh`). */
-export const selectLocal = (options: StatusOptions, os = currentOs()) => {
+/** Identify this host by hostname when several hosts share an OS. */
+export const selectLocal = (options: StatusOptions, os = currentOs(), name = hostname()) => {
   const candidates = options.hosts.filter(host => host.os === os);
-  return candidates.length === 1 ? candidates[0] : candidates.find(host => !host.ssh);
+  if (candidates.length === 1 && candidates[0]?.hostname === undefined) return candidates[0];
+  const matches = candidates.filter(host => host.hostname === name);
+  return matches.length === 1 ? matches[0] : undefined;
 };
 
 const writeAtomic = Effect.fn("status.writeAtomic")(function*(path: string, text: string) {
@@ -79,7 +82,9 @@ export function statusCommand(options: StatusOptions | undefined, context: () =>
   return Command.make("status", flags, Effect.fn("status.command")(function*(input) {
     if (!options) return yield* new Refusal({ message: "Add a `status` section to your active Machines configuration to inspect machine health." });
     const local = selectLocal(options);
-    if (!local) return yield* new Refusal({ message: `No status host is declared for this operating system (${process.platform}).` });
+    if (!local) return yield* new Refusal({
+      message: `Could not identify this status host (${process.platform}). Set a unique hostname in status.hosts matching the output of hostname on each host of this OS.`,
+    });
     if (input.notify && Option.isNone(input.dashboard)) return yield* new Refusal({ message: "--notify requires --dashboard DIR." });
     const ctx = context();
     const peers = input.local ? [] : options.hosts.filter(host => host !== local && host.ssh);

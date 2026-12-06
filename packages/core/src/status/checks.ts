@@ -39,11 +39,8 @@ export const overall = (snapshot: HostSnapshot): "ok" | "attention" =>
 
 export const MAX_AGE_SECONDS = 45 * 60;
 
-/** Python-style truthiness for native JSON: empty lists, objects and strings mean "none". */
-export const present = (value: unknown): boolean =>
-  Array.isArray(value) ? value.length > 0
-    : value !== null && typeof value === "object" ? Object.keys(value).length > 0
-      : Boolean(value);
+const present = (value: ReadonlyArray<unknown> | string | number | null | undefined): boolean =>
+  Array.isArray(value) ? value.length > 0 : Boolean(value);
 
 export class FutureTimestamp extends Error {}
 
@@ -54,17 +51,19 @@ export const ageSeconds = (value: string, now: Date) => {
   return Math.max(0, age);
 };
 
-export interface ApplyRecord {
-  readonly started_at: string;
-  readonly status: string;
-  readonly exit_code?: number | null;
-  readonly duration_ms?: number;
-}
+const Timestamp = Schema.String.check(Schema.makeFilter(value => Number.isFinite(Date.parse(value))));
+export const ApplyRecord = Schema.Struct({
+  started_at: Timestamp,
+  status: Schema.NonEmptyString,
+  exit_code: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  duration_ms: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+});
+type ApplyRecord = typeof ApplyRecord.Type;
 
 export const applyCheck = (records: ReadonlyArray<ApplyRecord>, now: Date, task: string, maxAge = MAX_AGE_SECONDS): Check => {
   const action = `mise -C ~ tasks history ${task}; mise -C ~ tasks log ${task}`;
   if (records.length === 0) return check("Apply", "unknown", "No recorded apply yet", action, `Run \`mise -C ~ ${task}\` once to record an apply.`);
-  const latest = records.reduce((a, b) => (a.started_at >= b.started_at ? a : b));
+  const latest = records.reduce((a, b) => (Date.parse(a.started_at) >= Date.parse(b.started_at) ? a : b));
   const age = ageSeconds(latest.started_at, now);
   if (latest.status !== "ok" || latest.exit_code !== 0) {
     return check("Apply", "attention", `Last apply ${latest.status}; exit ${latest.exit_code ?? "none"}`, action,
@@ -77,17 +76,28 @@ export const applyCheck = (records: ReadonlyArray<ApplyRecord>, now: Date, task:
   return check("Apply", "ok", `Applied ${Math.floor(age / 60)}m ago; ${((latest.duration_ms ?? 0) / 1000).toFixed(1)}s`);
 };
 
-export interface DotHistory {
-  readonly enabled?: boolean;
-  readonly watcher?: string;
-  readonly unsaved?: unknown;
-  readonly sync?: {
-    readonly origin?: string; readonly branch?: string; readonly conflicts?: unknown; readonly last_error?: unknown;
-    readonly application_failure?: unknown; readonly validation_error?: unknown; readonly last_fetch?: string;
-    readonly pending_applications?: unknown; readonly declarations_changed?: unknown;
-  };
-  readonly health?: { readonly watcher?: { readonly consecutive_failures?: number; readonly degraded?: unknown; readonly last_reconcile?: string } };
-}
+const optionalText = Schema.optionalKey(Schema.NullOr(Schema.String));
+const optionalTimestamp = Schema.optionalKey(Schema.NullOr(Timestamp));
+const optionalPaths = Schema.optionalKey(Schema.Array(Schema.String));
+const DotHistory = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  watcher: optionalText,
+  unsaved: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+  sync: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    origin: optionalText, branch: optionalText,
+    conflicts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+    last_error: optionalText, application_failure: optionalText, validation_error: optionalText,
+    last_fetch: optionalTimestamp, pending_applications: optionalPaths,
+    declarations_changed: Schema.optionalKey(Schema.Boolean),
+  }))),
+  health: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    watcher: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+      consecutive_failures: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+      degraded: optionalPaths, last_reconcile: optionalTimestamp,
+    }))),
+  }))),
+});
+type DotHistory = typeof DotHistory.Type;
 
 const watcherFix = "Restart the history watcher: `launchctl kickstart -k gui/$(id -u)/dev.mise.mise-history` on macOS, "
   + "`systemctl --user restart dev.mise.mise-history.service` on Linux.";
@@ -124,7 +134,7 @@ export const syncCheck = (history: DotHistory, now: Date, origin?: { readonly ur
       ? "publication blocked by secret-safety scan; review locally" : label);
   }
   if (present(watcher.consecutive_failures) || present(watcher.degraded)) issues.push("watcher degraded");
-  const stale = (value?: string) => !value || ageSeconds(value, now) > maxAge;
+  const stale = (value?: string | null) => !value || ageSeconds(value, now) > maxAge;
   if (stale(watcher.last_reconcile)) issues.push("watcher heartbeat stale/missing");
   if (stale(sync.last_fetch)) issues.push("origin fetch stale/missing");
   if (present(history.unsaved) || present(sync.pending_applications)) issues.push("source changes pending");
@@ -146,15 +156,18 @@ export const declarationsCheck = (history: DotHistory): Check => {
     : check("Declarations", "ok", "No native declaration-review marker");
 };
 
-export interface DotStatus {
-  readonly files?: ReadonlyArray<{ readonly state?: string }>;
-  readonly edits?: ReadonlyArray<{ readonly state?: string }>;
-  readonly orphaned?: ReadonlyArray<unknown>;
-}
+const DotEntry = Schema.Struct({ state: Schema.NonEmptyString });
+export const DotStatus = Schema.Struct({
+  files: Schema.Array(DotEntry),
+  edits: Schema.Array(DotEntry),
+  orphaned: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  history: DotHistory,
+});
+type DotStatus = typeof DotStatus.Type;
 
-export const dotfilesCheck = (status: DotStatus): Check => {
+export const dotfilesCheck = (status: Pick<DotStatus, "files" | "edits" | "orphaned">): Check => {
   const healthy = new Set(["applied", "tracked", "absent", "not_on_machine"]);
-  const drift = [...(status.files ?? []), ...(status.edits ?? [])].filter(item => !healthy.has(item.state ?? "")).length
+  const drift = [...status.files, ...status.edits].filter(item => !healthy.has(item.state)).length
     + (status.orphaned?.length ?? 0);
   return drift
     ? check("Dotfiles", "attention", `${drift} entries need inspection`, "mise -C ~ dot status",
@@ -162,13 +175,15 @@ export const dotfilesCheck = (status: DotStatus): Check => {
     : check("Dotfiles", "ok", "Declared dotfiles match");
 };
 
-export const toolsCheck = (selected: Record<string, ReadonlyArray<{ readonly installed?: boolean }>>): Check => {
-  const names = Object.keys(selected);
-  if (names.length === 0) throw new Error("selected tool inventory empty");
-  const missing = names.flatMap(name => selected[name] ?? []).filter(version => !version.installed).length;
+export const SelectedTools = Schema.Record(Schema.String, Schema.NonEmptyArray(Schema.Struct({ installed: Schema.Boolean })));
+export const toolsCheck = (selected: typeof SelectedTools.Type): Check => {
+  const tools = Object.values(selected);
+  if (tools.length === 0) return check("Tools", "unknown", "No selected tools reported",
+    "mise -C ~ ls --current", "Run `mise -C ~ ls --current` to inspect the selected tools.");
+  const missing = tools.flat().filter(version => !version.installed).length;
   return missing
     ? check("Tools", "attention", `${missing} requested installations missing`, "mise -C ~ install", "Run `mise -C ~ install`.")
-    : check("Tools", "ok", `${names.length} selected tools installed`);
+    : check("Tools", "ok", `${tools.length} selected tools installed`);
 };
 
 export const diskFix = (os: "darwin" | "linux") => os === "darwin"
