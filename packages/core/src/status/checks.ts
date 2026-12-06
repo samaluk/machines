@@ -1,0 +1,213 @@
+import { Schema } from "effect";
+
+// Pure health evaluation: native observations in, checks out. Every check that
+// can need attention says what is wrong, how to fix it, and what to inspect.
+
+export const State = Schema.Literals(["ok", "attention", "unknown", "info"]);
+export type State = typeof State.Type;
+
+export const Check = Schema.Struct({
+  name: Schema.String,
+  state: State,
+  detail: Schema.String,
+  /** A command that shows more detail. */
+  action: Schema.String,
+  /** Fix steps, one per line; may contain `code` spans. */
+  fix: Schema.String,
+});
+export type Check = typeof Check.Type;
+
+export const HostSnapshot = Schema.Struct({
+  host: Schema.String,
+  checkedAt: Schema.String,
+  checks: Schema.Array(Check),
+  versions: Schema.Record(Schema.String, Schema.String),
+  disks: Schema.Array(Schema.Struct({ path: Schema.String, percent: Schema.Finite, freeGib: Schema.Finite })),
+  recent: Schema.Array(Schema.Struct({ startedAt: Schema.String, status: Schema.String })),
+});
+export type HostSnapshot = typeof HostSnapshot.Type;
+
+export const Report = Schema.Struct({ checkedAt: Schema.String, hosts: Schema.Array(HostSnapshot) });
+export type Report = typeof Report.Type;
+
+export const check = (name: string, state: State, detail: string, action = "", fix = ""): Check =>
+  ({ name, state, detail, action, fix });
+
+export const needsAttention = (item: Check) => item.state !== "ok" && item.state !== "info";
+export const overall = (snapshot: HostSnapshot): "ok" | "attention" =>
+  snapshot.checks.length > 0 && !snapshot.checks.some(needsAttention) ? "ok" : "attention";
+
+export const MAX_AGE_SECONDS = 45 * 60;
+
+/** Python-style truthiness for native JSON: empty lists, objects and strings mean "none". */
+export const present = (value: unknown): boolean =>
+  Array.isArray(value) ? value.length > 0
+    : value !== null && typeof value === "object" ? Object.keys(value).length > 0
+      : Boolean(value);
+
+export class FutureTimestamp extends Error {}
+
+export const ageSeconds = (value: string, now: Date) => {
+  const age = (now.getTime() - Date.parse(value)) / 1000;
+  if (Number.isNaN(age)) throw new FutureTimestamp("invalid timestamp");
+  if (age < -300) throw new FutureTimestamp("future timestamp");
+  return Math.max(0, age);
+};
+
+export interface ApplyRecord {
+  readonly started_at: string;
+  readonly status: string;
+  readonly exit_code?: number | null;
+  readonly duration_ms?: number;
+}
+
+export const applyCheck = (records: ReadonlyArray<ApplyRecord>, now: Date, task: string, maxAge = MAX_AGE_SECONDS): Check => {
+  const action = `mise -C ~ tasks history ${task}; mise -C ~ tasks log ${task}`;
+  if (records.length === 0) return check("Apply", "unknown", "No recorded apply yet", action, `Run \`mise -C ~ ${task}\` once to record an apply.`);
+  const latest = records.reduce((a, b) => (a.started_at >= b.started_at ? a : b));
+  const age = ageSeconds(latest.started_at, now);
+  if (latest.status !== "ok" || latest.exit_code !== 0) {
+    return check("Apply", "attention", `Last apply ${latest.status}; exit ${latest.exit_code ?? "none"}`, action,
+      `Read the failing step with \`mise -C ~ tasks log ${task}\`, fix it, then run \`mise -C ~ ${task}\`.`);
+  }
+  if (age > maxAge) {
+    return check("Apply", "attention", `Last successful apply ${Math.floor(age / 60)}m ago; expected every 15m`, action,
+      `Check the Schedule row first, then run \`mise -C ~ ${task}\` once.`);
+  }
+  return check("Apply", "ok", `Applied ${Math.floor(age / 60)}m ago; ${((latest.duration_ms ?? 0) / 1000).toFixed(1)}s`);
+};
+
+export interface DotHistory {
+  readonly enabled?: boolean;
+  readonly watcher?: string;
+  readonly unsaved?: unknown;
+  readonly sync?: {
+    readonly origin?: string; readonly branch?: string; readonly conflicts?: unknown; readonly last_error?: unknown;
+    readonly application_failure?: unknown; readonly validation_error?: unknown; readonly last_fetch?: string;
+    readonly pending_applications?: unknown; readonly declarations_changed?: unknown;
+  };
+  readonly health?: { readonly watcher?: { readonly consecutive_failures?: number; readonly degraded?: unknown; readonly last_reconcile?: string } };
+}
+
+const watcherFix = "Restart the history watcher: `launchctl kickstart -k gui/$(id -u)/dev.mise.mise-history` on macOS, "
+  + "`systemctl --user restart dev.mise.mise-history.service` on Linux.";
+
+export const syncFixes = (origin?: { readonly url: string; readonly branch: string }): Record<string, string> => ({
+  "history watcher not running": watcherFix,
+  "watcher degraded": watcherFix,
+  "watcher heartbeat stale/missing": watcherFix,
+  "unexpected sync origin/branch": origin
+    ? `Reconnect this host: \`mise -C ~ dot origin set --yes ${origin.url}\`.`
+    : "Reconnect this host with `mise -C ~ dot origin set --yes URL`.",
+  "sync conflicts": "`mise -C ~ dot status` lists each conflicted path; keep one side per path with `mise -C ~ dot pull --take-remote PATH` or `--keep-local PATH`.",
+  "sync error": "Run `mise -C ~ dot sync` to see the error; for network or login problems check `gh auth status`.",
+  "publication blocked by secret-safety scan; review locally":
+    "Run `mise -C ~ dot sync` to see the flagged file and line. A real secret: remove it and rotate it. "
+    + "Not a secret: add the exact value to `history.allow_secret_values` in your mise config.",
+  "native apply failure": "Run `mise -C ~ dot pull` to see which file failed to apply, fix it, then pull again.",
+  "invalid declarations": "Run `mise -C ~ dot status` to see the error. Fix the TOML in the named file, or update mise (`mise self-update`) if the key is newer than this host's version.",
+  "origin fetch stale/missing": "Run `mise -C ~ dot sync`; if it fails, check the network and `gh auth status`.",
+  "source changes pending": "Run `mise -C ~ dot pull` to apply them now, or wait for the next 15-minute apply.",
+});
+
+export const syncCheck = (history: DotHistory, now: Date, origin?: { readonly url: string; readonly branch: string },
+  maxAge = MAX_AGE_SECONDS): Check => {
+  const sync = history.sync ?? {};
+  const watcher = history.health?.watcher ?? {};
+  const issues: Array<string> = [];
+  if (!history.enabled || history.watcher !== "running") issues.push("history watcher not running");
+  if (origin && (sync.origin !== origin.url || sync.branch !== origin.branch)) issues.push("unexpected sync origin/branch");
+  for (const [key, label] of [["conflicts", "sync conflicts"], ["last_error", "sync error"],
+    ["application_failure", "native apply failure"], ["validation_error", "invalid declarations"]] as const) {
+    const value = sync[key];
+    if (present(value)) issues.push(key === "last_error" && String(value).includes("looks like a secret")
+      ? "publication blocked by secret-safety scan; review locally" : label);
+  }
+  if (present(watcher.consecutive_failures) || present(watcher.degraded)) issues.push("watcher degraded");
+  const stale = (value?: string) => !value || ageSeconds(value, now) > maxAge;
+  if (stale(watcher.last_reconcile)) issues.push("watcher heartbeat stale/missing");
+  if (stale(sync.last_fetch)) issues.push("origin fetch stale/missing");
+  if (present(history.unsaved) || present(sync.pending_applications)) issues.push("source changes pending");
+  const fixes = syncFixes(origin);
+  const steps = [...new Set(issues.map(issue => fixes[issue]).filter((fix): fix is string => !!fix))];
+  return issues.length
+    ? check("Sync", "attention", issues.join("; "), "mise -C ~ dot status", steps.join("\n"))
+    : check("Sync", "ok", "Watcher and origin current; no conflicts");
+};
+
+export const declarationsCheck = (history: DotHistory): Check => {
+  const changed = history.sync?.declarations_changed;
+  const action = "mise -C ~ bootstrap --dry-run";
+  if (typeof changed !== "boolean") return check("Declarations", "unknown", "Native declaration-review state unavailable", action,
+    "Run `mise -C ~ dot status` on this host to see why the state is missing.");
+  return changed
+    ? check("Declarations", "info", "Configuration changed since full bootstrap; informational reminder, not detected drift", action,
+      "Review with `mise -C ~ bootstrap --dry-run`; nothing is broken.")
+    : check("Declarations", "ok", "No native declaration-review marker");
+};
+
+export interface DotStatus {
+  readonly files?: ReadonlyArray<{ readonly state?: string }>;
+  readonly edits?: ReadonlyArray<{ readonly state?: string }>;
+  readonly orphaned?: ReadonlyArray<unknown>;
+}
+
+export const dotfilesCheck = (status: DotStatus): Check => {
+  const healthy = new Set(["applied", "tracked", "absent", "not_on_machine"]);
+  const drift = [...(status.files ?? []), ...(status.edits ?? [])].filter(item => !healthy.has(item.state ?? "")).length
+    + (status.orphaned?.length ?? 0);
+  return drift
+    ? check("Dotfiles", "attention", `${drift} entries need inspection`, "mise -C ~ dot status",
+      "Run `mise -C ~ dot status` to see each entry, then `mise -C ~ dot apply PATH` to restore the declared version.")
+    : check("Dotfiles", "ok", "Declared dotfiles match");
+};
+
+export const toolsCheck = (selected: Record<string, ReadonlyArray<{ readonly installed?: boolean }>>): Check => {
+  const names = Object.keys(selected);
+  if (names.length === 0) throw new Error("selected tool inventory empty");
+  const missing = names.flatMap(name => selected[name] ?? []).filter(version => !version.installed).length;
+  return missing
+    ? check("Tools", "attention", `${missing} requested installations missing`, "mise -C ~ install", "Run `mise -C ~ install`.")
+    : check("Tools", "ok", `${names.length} selected tools installed`);
+};
+
+export const diskFix = (os: "darwin" | "linux") => os === "darwin"
+  ? "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nCheck large folders with `du -sh ~/Library/Caches ~/dev/*/*/tmp`.\nEmpty the Trash."
+  : "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nClear package caches with `sudo apt-get clean`.";
+
+export const diskCheck = (label: string, percent: number, freeGib: number, threshold: number, os: "darwin" | "linux"): Check =>
+  percent >= threshold
+    ? check(label, "attention", `${percent}% allocated; ${freeGib} GiB free`, "df -h", diskFix(os))
+    : check(label, "ok", `${percent}% allocated; ${freeGib} GiB free`);
+
+export const launchdScheduleCheck = (output: string, label: string): Check => {
+  const loaded = /run interval = \d+ seconds/.test(output);
+  const failure = /last exit code = (\d+)/.exec(output);
+  const failed = failure !== null && Number(failure[1]) !== 0;
+  return loaded && !failed
+    ? check("Schedule", "ok", "Scheduled LaunchAgent loaded")
+    : check("Schedule", "attention", "Apply LaunchAgent needs inspection", `launchctl print gui/$(id -u)/${label}`,
+      `Restart it with \`launchctl kickstart -k gui/$(id -u)/${label}\`. If it is not loaded, review \`mise -C ~ bootstrap --dry-run\` and apply its services part.`);
+};
+
+export const systemdScheduleCheck = (output: string, unit: string): Check => {
+  const properties = Object.fromEntries(output.split("\n").filter(line => line.includes("=")).map(line => {
+    const index = line.indexOf("=");
+    return [line.slice(0, index), line.slice(index + 1)];
+  }));
+  const active = properties.LoadState === "loaded" && properties.ActiveState === "active" && properties.UnitFileState === "enabled";
+  return active
+    ? check("Schedule", "ok", "Scheduled systemd timer enabled and active")
+    : check("Schedule", "attention", "Apply timer stopped, disabled or missing", `systemctl --user status ${unit}`,
+      `Enable it with \`systemctl --user enable --now ${unit}\`.`);
+};
+
+/** Parse `df -kP PATH` output into percent allocated and free GiB. */
+export const parseDf = (output: string) => {
+  const fields = output.trim().split("\n").at(-1)?.trim().split(/\s+/) ?? [];
+  const total = Number(fields[1]);
+  const available = Number(fields[3]);
+  if (!(total > 0) || Number.isNaN(available)) throw new Error("unexpected df output");
+  // Allocated = total - available, so APFS volumes report their shared container, not just their own usage.
+  return { percent: Math.round(100 * (total - available) / total), freeGib: Math.round(available / 2 ** 20) };
+};

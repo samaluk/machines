@@ -1,0 +1,303 @@
+# Machines
+
+Machines is a multi-machine manager for packages and AI harnesses, built as a
+layer on top of [mise](https://mise.jdx.dev). mise installs tools, syncs your
+config between hosts and runs the schedule; Machines adds what mise doesn't
+model: harness homes, their configs and integrations, and inventory for agents.
+
+## Quickstart
+
+Use macOS on Apple silicon or Linux x86-64 with glibc. Install
+[mise](https://mise.jdx.dev/getting-started.html) and put it on your PATH.
+The example uses mise 2026.11.12 or newer for `mise bootstrap`. Machines
+itself runs without Bun or Node.
+
+This walkthrough requires a public GitHub repository with both the tagged
+starter files and the release binaries available without credentials. Until
+that release is public, use the checked-in [starter files](examples/quickstart)
+and follow the [local build instructions](docs/distribution.md#build).
+
+Download the starter files into a temporary setup directory. The example runs
+with a temporary home and mise state.
+
+```sh
+version=0.7.0
+mise_bin=$(env -i PATH="$PATH" /bin/sh -c '
+  bin=$(command -v mise) || exit 1
+  cd -P "$(dirname "$bin")" && printf "%s/%s\n" "$PWD" "$(basename "$bin")"
+')
+demo=$(mktemp -d "${TMPDIR:-/tmp}/machines-demo.XXXXXXXX")
+demo=$(env -i PATH=/usr/bin:/bin /bin/sh -c 'cd -P "$1" && pwd' sh "$demo")
+mkdir "$demo/home" "$demo/setup"
+example="https://raw.githubusercontent.com/samaluk/machines/v$version/examples/quickstart"
+(
+  set -e
+  for file in mise.toml machines.config.toml hello.txt; do
+    curl -fsSL --output "$demo/setup/$file" "$example/$file"
+  done
+)
+
+demo_mise() {
+  env -i HOME="$demo/home" PATH="$(dirname "$mise_bin"):/usr/bin:/bin" \
+    MISE_CEILING_PATHS="$demo" MISE_SYSTEM_CONFIG_DIR="$demo/system" \
+    MACHINES_CONFIG="$demo/setup/machines.config.toml" "$mise_bin" -C "$demo/setup" "$@"
+}
+```
+
+Read both TOML files, trust the mise file, then preview and apply the declared
+scope. The preview should show a single greeting file under the temporary home.
+
+```sh
+demo_mise trust ./mise.toml
+demo_mise exec "github:samaluk/machines@$version" -- machines --version
+demo_mise exec "github:samaluk/machines@$version" -- machines bootstrap describe
+demo_mise exec "github:samaluk/machines@$version" -- machines bootstrap preview
+```
+
+If the greeting is the sole change in the preview, apply it and check the result:
+
+```sh
+demo_mise exec "github:samaluk/machines@$version" -- machines bootstrap apply --yes
+demo_mise exec "github:samaluk/machines@$version" -- machines bootstrap preview
+cat "$demo/home/.config/machines-example/hello.txt"
+```
+
+The second preview should report that the example file is applied. To manage
+your own machines, copy the starter files into your own config repository.
+Put tools and native resources in `mise.toml`, and use
+`machines.config.toml` to select bootstrap scopes and opt-in modules.
+
+### For agents
+
+Start in the user's config directory and check the selected version and
+configuration. Use `bootstrap describe` to confirm the directory and scope,
+then `bootstrap preview` before applying the requested changes. Run the
+same preview again after apply to check convergence. An invalid Machines
+configuration exits with code 2. `--all` can select privileged native resources.
+
+## Layout
+
+| Package | Purpose |
+|---|---|
+| `packages/core` (`@machines/core`) | Generic engine: commands, schemas, bounded subprocesses, the module contract. Its public API is `src/index.ts`. |
+| `packages/modules/*` | Opt-in inventory, file projections and native operations. Modules use public workspace package exports. |
+| `packages/cli` (`@machines/cli`) | The `machines` command: loads your config, validates it, composes enabled modules. |
+
+`boundary.test.ts` fails the build when a package reaches past another's
+public entry. Run `bun install --frozen-lockfile`, then `bun run check` (Effect
+tsgo) and `bun test`. `bun run start -- --help` runs the CLI from source.
+
+## Install
+
+To keep Machines available in your setup, add the release pin to your mise
+configuration:
+
+```toml
+[tools]
+"github:samaluk/machines" = "0.7.0"
+```
+
+`bun run build` builds the executables into `dist/`; pushing a `v<version>` tag
+publishes them. See [docs/distribution.md](docs/distribution.md).
+
+## Configure
+
+Keep desired state in config files and use native mise resources where they
+already cover it. Machines uses Effect v4 for host observations, planning and
+side effects. Modules validate their own options and declare the settings they
+own.
+
+Set `MACHINES_CONFIG` to an absolute path or a path relative to the working
+directory. Otherwise, Machines searches upward from the working directory for
+`machines.config.toml` or `machines.config.ts`. TOML takes precedence when
+both are present in the same directory. Keep the file in your config project.
+Supported path values inside the configuration, such as `bootstrap.directory`,
+can start with `~/`.
+
+```toml
+[bootstrap]
+directory = "~"
+executable = "~/.local/bin/mise"
+defaultScope = "routine"
+
+[bootstrap.scopes]
+routine = "dotfiles,mise-shell-activate,tools,task"
+
+[modules.t3]
+
+[modules.skill-home]
+command = ["~/.local/bin/mise", "-C", "{home}", "skills-home"]
+```
+
+Existing TypeScript configs load as modules. Use a trusted file. The type
+import below points to a Machines source checkout for editor completion and
+type checking. The installed binary erases the import at runtime.
+
+```ts
+import type { MachinesConfig } from "<path to this repo>/packages/cli/src/index.ts";
+
+export default {
+  bootstrap: {
+    directory: "~",
+    executable: "~/.local/bin/mise",
+    scopes: { routine: "dotfiles,mise-shell-activate,tools,task" },
+    defaultScope: "routine",
+  },
+  modules: {
+    t3: {},
+    "skill-home": { command: ["~/.local/bin/mise", "-C", "{home}", "skills-home"] },
+  },
+} satisfies MachinesConfig;
+```
+
+The type import is erased at runtime, so the config folder needs no
+dependencies. Unknown keys, unknown modules and invalid module options stop the
+CLI with exit code 2 before any command runs. Without a config file, the
+commands run with no modules enabled.
+
+## Review and apply harness changes
+
+Declare `homes` by id (`harness`, `path`, `scope`, and optional `role`) and
+enable the applicable modules. File projections only edit the native keys or
+managed text blocks they own. Use `--module NAME` (repeatable) to isolate a
+projection. `plan --check` exits nonzero if edits would be needed.
+
+```sh
+machines plan --json > plan.json
+machines apply --plan plan.json --yes
+```
+
+A plan contains paths, reason labels and content hashes, not file contents.
+Apply locks and recomputes the plan, refuses stale reviews, replaces each file
+atomically, and checks convergence. It is not a cross-file transaction. Native
+operations are separate: `machines run t3 settings-plan` calls the configured
+settings helper, and `machines run cpa refresh --yes` calls the configured
+native CPA client. Neither is part of a file plan. Skill Home bootstrap is
+disabled by default and always requires `--yes` when enabled.
+
+## Bootstrap a host
+
+With a version of mise that supports `mise bootstrap` on PATH, point
+Machines at a directory with your trusted native mise configuration:
+
+```sh
+machines bootstrap describe --directory /path/to/setup --only dotfiles,tools
+machines bootstrap preview --directory /path/to/setup --only dotfiles,tools
+machines bootstrap apply --directory /path/to/setup --only dotfiles,tools --yes
+```
+
+Preview is mise's `bootstrap --dry-run`, not `bootstrap plan`: it covers the
+selected parts and prints hooks and the `bootstrap` task instead of running
+them. Trusted templates can still be evaluated. Apply reads the current
+declarations again; rerun preview if they change. Use `--all` in place of
+`--only` to explicitly select every part, which can include privileged setup.
+Machines doesn't change mise's trust, global config lookup or inheritance rules.
+It doesn't install mise, add retries, or manage history or remote hosts.
+
+`describe` prints the selected directory, executable and exact native preview
+and apply arguments as JSON without running mise. It does not inspect resources
+or pin the config. For native resource diagnostics use `bootstrap status` or
+`bootstrap plan`, optionally with `--json`. These inspect the whole configuration
+and reject scope flags; neither substitutes for a scoped preview of hooks and
+the follow-up task. Use `bootstrap <command> --help` to see which flags that
+command accepts. Keep native diagnostic output local.
+
+Bootstrap installation options bind `directory`, `executable`, and optionally
+named `scopes` (a map of names to comma-separated mise parts) and
+`defaultScope`. Select a named scope with `--scope NAME`; `--only` and `--all`
+are explicit alternatives. Existing launchers can still supply `parts` as
+their default. Every apply requires `--yes` and returns the native exit code.
+
+## Preview Codex features
+
+In your installation, create a TOML policy with only the boolean flags you
+want to own. For example, a `features.toml` file could contain:
+
+```toml
+[features]
+default_mode_request_user_input = true
+```
+
+Run Machines on each host against its actual homes and native executable:
+
+```sh
+machines codex-features preview --policy /path/to/features.toml \
+  --executable "$(mise -C ~ which codex)" --home "$HOME/.codex"
+```
+
+Repeat `--home` for each existing profile. Use the native binary, not a
+shell function or profile launcher that overrides `CODEX_HOME`. The command
+shows only each requested flag, its declared value, what is in `config.toml`,
+and what the local `codex features list` reports. `pending` means the file
+needs a change. Missing homes, removed or unknown flags, and an effective
+value that overrides an already-matching file return a nonzero status.
+Preview does not simulate the proposed config, edit files, or contact peers.
+
+Use your installation's native configuration manager for writes. For mise,
+the same policy can be a `[dotfiles]` source with `merge = true` and a target
+of `path/to/config.toml/your-edit-id`. Select only the homes you previewed.
+Verify with the CLI after applying. Do not use a full Codex config as a source.
+
+## Inspect a checkout
+
+`machines skill-layout` reports shared roots, checkout-relative layouts, and
+configured homes with no known layout. It uses the same harness types as the
+installation's `homes` declarations. The command reads configuration and
+prints JSON without creating directories or claiming placements.
+
+With Bun and Git installed, run from this directory:
+
+```sh
+machines project-inventory --checkout /path/to/checkout
+machines project-plan --checkout /path/to/checkout --config /path/to/skill-home.json --machine workstation
+bun test
+```
+
+`project-inventory` works with Git alone. With adapters it compares declared
+placements, installed receipts, and cached discovery for the selected checkout.
+Both commands can select a draft via `--config` and `--machine`; Machines passes
+those flags to Skill Home without opening the declaration or enrolling it.
+
+`project-plan` needs an intent adapter, not T3 or deployment receipts. It lists
+project destinations across the bound Git worktree group, including current
+Git visibility, path presence, and the exact `info/exclude` path and pattern.
+`present` does not establish who owns a path. `unignored` shows that the path
+is not currently excluded; it does not edit the repository. The preview exits
+nonzero for unavailable intent, tracked destinations, or failed placement
+probes. It is not permission to apply and does not verify the catalog pin's
+contents, availability, or provider discovery.
+
+Unavailable observations distinguish an absent adapter, no response, a failed
+read, and an invalid response without including adapter error text. Failed Git
+probes can report `project.originIssue` or a placement's `gitIssue`. A receipt
+whose recorded repository or organization scope no longer matches the
+declaration is drift, even if the deployed tree is intact.
+
+The commands validate the checkout before calling adapters. The checkout
+module owns worktree identity and Git visibility; the Skill Home
+inventory reconciles resolved intent with local receipts; the T3 inventory joins
+cached discovery with those reconciled paths. If multiple placements share a
+backing path, the report attributes it only when the harness has one matching
+placement. An exact placement path takes precedence.
+
+## Write a module
+
+A module is `defineModule({ name, options, inventory? })` from
+`@machines/core`. `options` is an Effect Schema the CLI validates against the
+user's config before calling the module. `inventory(options, { home, expand })`
+returns any subset of the `InventorySources` readers, with platform services
+captured for later calls:
+
+- `readSkillIntent(home, selection?)` returns Skill Home's version-1 `intent`
+  JSON: resolved machine, enrollment, catalog revision, bindings and placements.
+- `readSkillHome(home)` returns the installed CLI's version-1 `status` JSON.
+- `readT3(home)` returns `environmentId`, `instances` (settings provider
+  instances by ID), `providers` (reported harness availability and cached
+  workspace discovery), and `projects` (registrations with workspace roots).
+
+Effect Schema validates the fields the inventory consumes. Typed adapter
+failures become short diagnostic codes. Register a first-party module in
+`packages/cli/src/modules.ts`; its options then appear in `MachinesConfig`.
+Mutating operations require `machines run MODULE OPERATION --yes`. For example,
+the service modules install user unit files and load them through the host's
+supervisor. Machine-specific declarations stay in the user's config.

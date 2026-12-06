@@ -1,0 +1,109 @@
+name: Release
+
+# Push a tag vX.Y.Z matching packages/cli/package.json to publish
+# machines-X.Y.Z-<os>-<arch>.tar.gz for each target, which mise's github
+# backend selects per platform (see docs/distribution.md).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Tag matches the CLI version
+        run: |
+          version=$(bun -e 'console.log((await Bun.file("packages/cli/package.json").json()).version)')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match packages/cli/package.json version $version" >&2
+            exit 1
+          fi
+      - run: bun run check
+      - run: bun test
+      - name: Prepare notices and relinkable application
+        run: |
+          mkdir -p release
+          bun build --target=bun --packages=bundle --outfile=release/machines-relink.mjs packages/cli/src/main.ts
+          bun release/machines-relink.mjs --version | grep -Fx "machines $GITHUB_REF_NAME"
+          {
+            cat THIRD_PARTY_NOTICES.md
+            for file in LICENSE LICENSES/*; do
+              printf '\n\n--- %s ---\n\n' "$file"
+              cat "$file"
+            done
+          } > release/THIRD_PARTY_NOTICES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machines-relink
+          path: release/
+          if-no-files-found: error
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+          - target: linux-x64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: jdx/mise-action@v3
+        with:
+          version: '2026.11.12'
+          install: false
+          cache: false
+          env: false
+          reshim: false
+      - run: bun install --frozen-lockfile
+      - run: bun run build ${{ matrix.target }}
+      # Each target builds on its own platform, so the executable can be run
+      # here without Bun on PATH.
+      - name: Smoke test
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf dist/machines-*-${{ matrix.target }}.tar.gz -C "$RUNNER_TEMP/smoke"
+          (cd "$RUNNER_TEMP/smoke"
+            env PATH=/usr/bin:/bin ./machines --version | grep -F "${GITHUB_REF_NAME}"
+            env PATH=/usr/bin:/bin ./machines --help > /dev/null
+            env PATH=/usr/bin:/bin ./machines skill-layout | grep -F 'linkAuthoritySettings')
+          bun scripts/smoke-quickstart.ts "$RUNNER_TEMP/smoke/machines"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machines-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: machines-*
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        working-directory: assets
+        run: sha256sum -- *.tar.gz machines-relink.mjs THIRD_PARTY_NOTICES.txt > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

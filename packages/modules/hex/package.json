@@ -1,0 +1,14 @@
+{
+  "name": "@machines/module-hex",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@machines/core": "workspace:*",
+    "@machines/module-opencode-service": "workspace:*",
+    "effect": "4.1.4"
+  }
+}

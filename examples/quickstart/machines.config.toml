@@ -1,0 +1,6 @@
+[bootstrap]
+directory = "."
+defaultScope = "demo"
+
+[bootstrap.scopes]
+demo = "dotfiles"

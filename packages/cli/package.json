@@ -1,0 +1,27 @@
+{
+  "name": "@machines/cli",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "machines": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.4",
+    "@machines/core": "workspace:*",
+    "@machines/module-claude": "workspace:*",
+    "@machines/module-cli-guidance": "workspace:*",
+    "@machines/module-cliproxyapi-discovery": "workspace:*",
+    "@machines/module-codex": "workspace:*",
+    "@machines/module-cpa": "workspace:*",
+    "@machines/module-executor": "workspace:*",
+    "@machines/module-hex": "workspace:*",
+    "@machines/module-opencode-service": "workspace:*",
+    "@machines/module-skill-home": "workspace:*",
+    "@machines/module-t3": "workspace:*",
+    "effect": "4.1.4"
+  }
+}

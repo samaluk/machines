@@ -1,0 +1,190 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@machines/cli",
+      "devDependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@effect/tsgo": "0.70.0",
+        "@types/bun": "1.4.4",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/cli": {
+      "name": "@machines/cli",
+      "version": "0.7.0",
+      "bin": {
+        "machines": "./src/main.ts",
+      },
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "@machines/module-claude": "workspace:*",
+        "@machines/module-cli-guidance": "workspace:*",
+        "@machines/module-cliproxyapi-discovery": "workspace:*",
+        "@machines/module-codex": "workspace:*",
+        "@machines/module-cpa": "workspace:*",
+        "@machines/module-executor": "workspace:*",
+        "@machines/module-hex": "workspace:*",
+        "@machines/module-opencode-service": "workspace:*",
+        "@machines/module-skill-home": "workspace:*",
+        "@machines/module-t3": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/core": {
+      "name": "@machines/core",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/claude": {
+      "name": "@machines/module-claude",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/cli-guidance": {
+      "name": "@machines/module-cli-guidance",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/cliproxyapi-discovery": {
+      "name": "@machines/module-cliproxyapi-discovery",
+      "version": "0.1.0",
+      "dependencies": {
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/codex": {
+      "name": "@machines/module-codex",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/cpa": {
+      "name": "@machines/module-cpa",
+      "version": "0.1.0",
+      "dependencies": {
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/executor": {
+      "name": "@machines/module-executor",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/hex": {
+      "name": "@machines/module-hex",
+      "version": "0.1.0",
+      "dependencies": {
+        "@machines/core": "workspace:*",
+        "@machines/module-opencode-service": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/opencode-service": {
+      "name": "@machines/module-opencode-service",
+      "version": "0.1.0",
+      "dependencies": {
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/skill-home": {
+      "name": "@machines/module-skill-home",
+      "version": "0.1.0",
+      "dependencies": {
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+    "packages/modules/t3": {
+      "name": "@machines/module-t3",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.4",
+        "@machines/core": "workspace:*",
+        "effect": "4.1.4",
+      },
+    },
+  },
+  "packages": {
+    "@effect/platform-bun": ["@effect/platform-bun@4.1.4", "", { "dependencies": { "@effect/platform-node-shared": "4.1.4" }, "peerDependencies": { "effect": "^4.1.4" } }, "sha512-Vdq82GOrD5HVF43aXVwHeX+4uIOrgAnjju9MEyizzFZ3yt3A6x9prtmHej1q/zAOaeNddtkpPr2ExHEvZ13S6Q=="],
+
+    "@effect/platform-node-shared": ["@effect/platform-node-shared@4.1.4", "", { "dependencies": { "@types/ws": "^8.18.2", "ws": "^8.22.1" }, "peerDependencies": { "effect": "^4.1.4" } }, "sha512-DWdfphHGOFJNj/mYadgpT3jIm8aRXDcPrQiGXFBH4p2H4XmA7iYMrPsI8NxVgZ7kNX0q1+FGJZJama0tINHRAg=="],
+
+    "@effect/tsgo": ["@effect/tsgo@0.70.0", "", { "optionalDependencies": { "@effect/tsgo-darwin-arm64": "0.70.0", "@effect/tsgo-darwin-x64": "0.70.0", "@effect/tsgo-linux-arm": "0.70.0", "@effect/tsgo-linux-arm64": "0.70.0", "@effect/tsgo-linux-x64": "0.70.0", "@effect/tsgo-win32-arm64": "0.70.0", "@effect/tsgo-win32-x64": "0.70.0" }, "bin": { "effect-tsgo": "dist/effect-tsgo.cjs" } }, "sha512-kZwLZaAT4of8wu1sTRnk2IZpbjHGQSBKGvfw+nYw2iuvJlkIS0BNYcwA0ohoLPRffUKUP6PY7iBW5Ag4DUxh+Q=="],
+
+    "@effect/tsgo-darwin-arm64": ["@effect/tsgo-darwin-arm64@0.70.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-U4mT3LGxxFy6pgypLn8Syv7KKdFpbm5+RMNRimgPZkRyiuQRlk5K2REqKcHti3WtVmTLzdUrqWvd0X8xLIyC9A=="],
+
+    "@effect/tsgo-darwin-x64": ["@effect/tsgo-darwin-x64@0.70.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-XUg35L9e1j1pw8dTV1gc18KVXoPUuhLUAxHCGE6XJrLLKjcQR1WnVJEd50kWgsrA79X0EQl0c9E7cS1jssMpmQ=="],
+
+    "@effect/tsgo-linux-arm": ["@effect/tsgo-linux-arm@0.70.0", "", { "os": "linux", "cpu": "arm" }, "sha512-gfirkmxqBCLcWBad3FbRetVIsL/1Zk4rb4mip3bPov+HtZHYCV6/XSmoIR7iRXPrj6j9D8Ee6XfiwcjvJRE5og=="],
+
+    "@effect/tsgo-linux-arm64": ["@effect/tsgo-linux-arm64@0.70.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-uFb26cfAS565wSN3oJidcmFkEcCremn0OP3emctu1JwLSeEMPWNipIX2ne5d2LfXShnIxF9ZAYguS8L0tyoJ1w=="],
+
+    "@effect/tsgo-linux-x64": ["@effect/tsgo-linux-x64@0.70.0", "", { "os": "linux", "cpu": "x64" }, "sha512-UweXaMA6BX/5EceCnJuOtmqRBuul8IiD3d6Mf7qAVnNVcFAyVTqx1sdm/ofI+Xy7acDPBCFXJAltRrycCPWa0w=="],
+
+    "@effect/tsgo-win32-arm64": ["@effect/tsgo-win32-arm64@0.70.0", "", { "os": "win32", "cpu": "arm64" }, "sha512-68rjEm8YXg1kE6Qfue+hilRix2sFAI2kbJMP8DwUTtYEcIJlzy2VswOYvEykvZtjFxPjNZEjuIFTKLwaKwRdig=="],
+
+    "@effect/tsgo-win32-x64": ["@effect/tsgo-win32-x64@0.70.0", "", { "os": "win32", "cpu": "x64" }, "sha512-ijk45EZNKAsDIzGYeZAEH1jOTy6WamP5mSJj4zujOY3qUYJLHrKQTZ9MOBUvekGZextSd9s8Gpwbi5FExNwiFA=="],
+
+    "@machines/cli": ["@machines/cli@workspace:packages/cli"],
+
+    "@machines/core": ["@machines/core@workspace:packages/core"],
+
+    "@machines/module-claude": ["@machines/module-claude@workspace:packages/modules/claude"],
+
+    "@machines/module-cli-guidance": ["@machines/module-cli-guidance@workspace:packages/modules/cli-guidance"],
+
+    "@machines/module-cliproxyapi-discovery": ["@machines/module-cliproxyapi-discovery@workspace:packages/modules/cliproxyapi-discovery"],
+
+    "@machines/module-codex": ["@machines/module-codex@workspace:packages/modules/codex"],
+
+    "@machines/module-cpa": ["@machines/module-cpa@workspace:packages/modules/cpa"],
+
+    "@machines/module-executor": ["@machines/module-executor@workspace:packages/modules/executor"],
+
+    "@machines/module-hex": ["@machines/module-hex@workspace:packages/modules/hex"],
+
+    "@machines/module-opencode-service": ["@machines/module-opencode-service@workspace:packages/modules/opencode-service"],
+
+    "@machines/module-skill-home": ["@machines/module-skill-home@workspace:packages/modules/skill-home"],
+
+    "@machines/module-t3": ["@machines/module-t3@workspace:packages/modules/t3"],
+
+    "@types/bun": ["@types/bun@1.4.4", "", { "dependencies": { "bun-types": "1.4.4" } }, "sha512-9wkRDXUXK124pEnAutE6n/l18j+i9GC5IAHK8TmX/2nlySETmky0OU6yL5U8pW1AoKh++AN9auDCr647BfurjQ=="],
+
+    "@types/node": ["@types/node@26.6.6", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog=="],
+
+    "@types/ws": ["@types/ws@8.18.2", "", { "dependencies": { "@types/node": "*" } }, "sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w=="],
+
+    "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
+
+    "effect": ["effect@4.1.4", "", {}, "sha512-Tgrv/9FN+TZYyOn8XSli+fVqAfwDrDAkiX5Uu9vztINb675VTQdhD0gWI5Kzvhlh9QqzjZvw72iugqw5pwoghQ=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+
+    "ws": ["ws@8.23.0", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ=="],
+  }
+}

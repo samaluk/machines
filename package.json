@@ -1,0 +1,25 @@
+{
+  "name": "machines",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "workspaces": [
+    "packages/core",
+    "packages/cli",
+    "packages/modules/*"
+  ],
+  "scripts": {
+    "start": "bun packages/cli/src/main.ts",
+    "build": "bun scripts/build.ts",
+    "check": "bun --bun run effect-tsgo tsc@7.0.2 --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "4.1.4",
+    "@effect/tsgo": "0.70.0",
+    "@types/bun": "1.4.4",
+    "effect": "4.1.4"
+  }
+}
