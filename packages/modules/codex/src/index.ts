@@ -31,16 +31,34 @@ const projectConfig = Effect.fn("codex.projectConfig")(function*(context: PlanCo
   yield* context.files.propose(MODULE, file, yield* editToml(text, edits), `${label}: ${changed.join(", ")}`);
 });
 
+const resolveFeatures = Effect.fn("codex.resolveFeatures")(function*(options: CodexOptions, homes: ReadonlyArray<HarnessHome>) {
+  const byHome = new Map<HarnessHome, Map<string, boolean>>();
+  for (const { homes: selectors, flags } of options.features ?? []) {
+    for (const home of selectHomes(homes, selectors, ["codex"])) {
+      const desired = byHome.get(home) ?? new Map<string, boolean>();
+      for (const [flag, value] of Object.entries(flags)) {
+        if (desired.has(flag) && desired.get(flag) !== value) {
+          return yield* refuse(`${home.id}: conflicting declarations for features.${flag}.`);
+        }
+        desired.set(flag, value);
+      }
+      byHome.set(home, desired);
+    }
+  }
+  return byHome;
+});
+
 const plan = Effect.fn("codex.plan")(function*(options: CodexOptions, context: PlanContext) {
   yield* validate(options);
   const { files, homes, expand } = context;
-  const gatewayHomes = yield* gatewayCatalogHomes(options, context);
-  const gatewayIds = new Set(gatewayHomes.map(home => home.id));
-  const root = options.cpa ? expand(options.cpa.root).replace(/\/+$/, "") : undefined;
   for (const selectors of [options.homes, ...(options.features ?? []).map(set => set.homes)]) {
     const unmatched = unmatchedSelectors(homes, selectors);
     if (unmatched.length) return yield* refuse(`no declared home matches ${unmatched.join(", ")}.`);
   }
+  const features = yield* resolveFeatures(options, homes);
+  const gatewayHomes = yield* gatewayCatalogHomes(options, context);
+  const gatewayIds = new Set(gatewayHomes.map(home => home.id));
+  const root = options.cpa ? expand(options.cpa.root).replace(/\/+$/, "") : undefined;
   const gateway: Gateway | null = root ? yield* readGateway(root, files) : null;
   const managed = !root || gateway !== null;
   if (!managed) files.note(MODULE, "cpa", "deferred", "no CPA profiles on this host");
@@ -97,18 +115,16 @@ const plan = Effect.fn("codex.plan")(function*(options: CodexOptions, context: P
 
   for (const home of gatewayHomes) yield* projectGatewayCatalog(home, files);
 
-  for (const set of options.features ?? []) {
-    const flags = Object.entries(set.flags);
-    for (const home of selectHomes(homes, set.homes, ["codex"])) {
-      const file = `${home.path}/config.toml`;
-      const text = yield* files.readText(file);
-      if (text === null) {
-        files.note(MODULE, home.id, "deferred", "config.toml is not provisioned");
-        continue;
-      }
-      const after = yield* editToml(text, flags.map(([flag, value]) => ({ op: "set", path: ["features", flag], value })));
-      yield* files.propose(MODULE, file, after, `features: ${flags.map(([flag]) => flag).join(", ")}`);
+  for (const [home, flags] of features) {
+    const file = `${home.path}/config.toml`;
+    const text = yield* files.readText(file);
+    if (text === null) {
+      files.note(MODULE, home.id, "deferred", "config.toml is not provisioned");
+      continue;
     }
+    const edits = Array.from(flags, ([flag, value]) => ({ op: "set" as const, path: ["features", flag], value }));
+    const after = yield* editToml(text, edits);
+    yield* files.propose(MODULE, file, after, `features: ${[...flags.keys()].join(", ")}`);
   }
 });
 

@@ -56,6 +56,27 @@ const setup = (overrides: Record<string, unknown> = {}, withDescriptor = true) =
 };
 const installation = (fixture: ReturnType<typeof setup>): Installation => ({ modules: [{ module: codex as never, options: fixture.options }], context: fixture.context });
 
+test("refuses contradictory flags when Codex home selectors overlap", async () => {
+  const fixture = setup({ features: [
+    { homes: ["personal/*"], flags: { demo_flag: true } },
+    { homes: ["personal/codex"], flags: { demo_flag: false } },
+  ] }, false);
+  await expect(run(computePlan(installation(fixture)))).rejects.toThrow("personal/codex: conflicting declarations for features.demo_flag");
+});
+
+test("combines matching declarations and allows different values on separate homes", async () => {
+  const fixture = setup({ features: [
+    { homes: ["personal/*"], flags: { demo_flag: true } },
+    { homes: ["personal/codex"], flags: { demo_flag: true, another_flag: false } },
+    { homes: ["work/codex"], flags: { demo_flag: false } },
+  ] }, false);
+  await run(applyPlan(installation(fixture), {}));
+  const personal = Bun.TOML.parse(readFileSync(fixture.config, "utf8")) as { features: unknown };
+  const work = Bun.TOML.parse(readFileSync(join(fixture.root, "work/codex/config.toml"), "utf8")) as { features: unknown };
+  expect(personal.features).toEqual({ demo_flag: true, another_flag: false });
+  expect(work.features).toEqual({ demo_flag: false });
+});
+
 test("generates a probe-verified catalog privately without touching profiles", async () => {
   const fixture = setup();
   const before = readFileSync(fixture.config, "utf8");
