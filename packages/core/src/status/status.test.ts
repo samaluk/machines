@@ -17,6 +17,7 @@ const minutesAgo = (minutes: number) => new Date(NOW.getTime() - minutes * 60_00
 const origin = { url: "https://example.invalid/history.git", branch: "main" };
 const healthyHistory = {
   enabled: true, watcher: "running",
+  unsaved: [],
   sync: { origin: origin.url, branch: "main", last_fetch: minutesAgo(5), declarations_changed: false },
   health: { watcher: { last_reconcile: minutesAgo(2) } },
 };
@@ -56,6 +57,10 @@ test("sync reports each native problem with a specific fix", () => {
     health: { watcher: { ...healthyHistory.health.watcher, consecutive_failures: 0, degraded: [] } } };
   expect(syncCheck(empty, NOW, origin).state).toBe("ok");
   expect(syncCheck({ ...empty, sync: { ...empty.sync, conflicts: [["a", "both modified"]] } }, NOW, origin).detail).toContain("sync conflicts");
+  const unverified = syncCheck({ ...healthyHistory, unsaved: null, sync: { ...healthyHistory.sync, conflicts: [["a", "both modified"]] } }, NOW, origin);
+  expect(unverified.state).toBe("attention");
+  expect(unverified.detail).toContain("sync conflicts");
+  expect(unverified.detail).toContain("tracked changes unverified");
   const stale = syncCheck({ enabled: true, watcher: "stopped", sync: {} }, NOW);
   expect(stale.detail).toContain("history watcher not running");
   expect(stale.fix.split("\n").length).toBeGreaterThan(1);
@@ -123,8 +128,12 @@ test("local status decodes native replies before declaring checks healthy", asyn
   const malformed = await run();
   expect(malformed.checks.filter(check => check.state === "unknown").map(check => check.name)).toEqual(["Apply", "Sync/dotfiles", "Tools"]);
   writeFileSync(`${mise}.ls.json`, JSON.stringify({ jq: [{ installed: true, version: "1.7.1" }] }));
-  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: healthyHistory, files: [], edits: [] }));
   writeFileSync(`${mise}.tasks.json`, JSON.stringify([{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 }]));
+  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: { ...healthyHistory, unsaved: null }, files: [], edits: [] }));
+  expect((await run()).checks.find(check => check.name === "Sync")).toMatchObject({
+    state: "attention", detail: "tracked changes unverified",
+  });
+  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: healthyHistory, files: [], edits: [] }));
   expect((await run()).checks.every(check => check.state === "ok")).toBe(true);
 });
 

@@ -117,6 +117,7 @@ export const syncFixes = (origin?: { readonly url: string; readonly branch: stri
   "native apply failure": "Run `mise -C ~ dot pull` to see which file failed to apply, fix it, then pull again.",
   "invalid declarations": "Run `mise -C ~ dot status` to see the error. Fix the TOML in the named file, or update mise (`mise self-update`) if the key is newer than this host's version.",
   "origin fetch stale/missing": "Run `mise -C ~ dot sync`; if it fails, check the network and `gh auth status`.",
+  "tracked changes unverified": "Run `mise -C ~ dot status` and check that mise can read the tracked files.",
   "source changes pending": "Run `mise -C ~ dot pull` to apply them now, or wait for the next 15-minute apply.",
 });
 
@@ -137,6 +138,7 @@ export const syncCheck = (history: DotHistory, now: Date, origin?: { readonly ur
   const stale = (value?: string | null) => !value || ageSeconds(value, now) > maxAge;
   if (stale(watcher.last_reconcile)) issues.push("watcher heartbeat stale/missing");
   if (stale(sync.last_fetch)) issues.push("origin fetch stale/missing");
+  if (history.unsaved === null || history.unsaved === undefined) issues.push("tracked changes unverified");
   if (present(history.unsaved) || present(sync.pending_applications)) issues.push("source changes pending");
   const fixes = syncFixes(origin);
   const steps = [...new Set(issues.map(issue => fixes[issue]).filter((fix): fix is string => !!fix))];
