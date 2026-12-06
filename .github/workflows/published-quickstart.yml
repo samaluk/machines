@@ -1,0 +1,45 @@
+name: Published quickstart
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (for example v0.7.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: jdx/mise-action@v3
+        with:
+          version: '2026.11.12'
+          install: false
+          cache: false
+          env: false
+          reshim: false
+      - run: bun install --frozen-lockfile
+      - name: Install the public release and apply the tagged quickstart
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: bun scripts/smoke-quickstart.ts --published "$GITHUB_REPOSITORY" "$RELEASE_TAG"
