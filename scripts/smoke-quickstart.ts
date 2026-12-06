@@ -53,7 +53,10 @@ const smoke = Effect.gen(function*() {
 
   const expectedTag = published ? tag : `v${version}`;
   const executable = published ? "mise" : yield* fs.realPath(source);
-  const prefix = published ? ["exec", `github:${repository}@${tag.slice(1)}`, "--", "machines"] : [];
+  // mise also accepts releases tagged without "v" for a plain version request.
+  const prefix = published
+    ? ["exec", `github:${repository}[version_regex=^${tag.replace(/[.+]/g, "\\$&")}$]@${tag.slice(1)}`, "--", "machines"]
+    : [];
   const machines = (args: string[], expected = 0) => run(executable, [...prefix, ...args], expected);
   if (published) {
     yield* fs.makeDirectory(setup);
