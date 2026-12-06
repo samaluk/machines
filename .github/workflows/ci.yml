@@ -28,11 +28,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Report new code quality findings
-        uses: fallow-rs/fallow@85d490ce31ada36388dd59f7860716b261b48694 # v3.20.0
+      - uses: oven-sh/setup-bun@v2
         with:
-          version: '3.20.0'
-          command: audit
-          changed-since: ${{ github.event.pull_request.base.sha }}
-          fail-on-issues: false
-          branded-token: false
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Install Fallow
+        run: npm install --prefix "$RUNNER_TEMP/fallow" --no-audit --no-fund fallow@3.54.0
+      - name: Report new code quality findings
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Audit against the base without limiting findings to added lines.
+        # A removed call can make an export in an unchanged file unused.
+        run: |
+          "$RUNNER_TEMP/fallow/node_modules/.bin/fallow" audit --base "$PR_BASE_SHA" \
+            --format github-summary >> "$GITHUB_STEP_SUMMARY" || test "$?" -eq 1
