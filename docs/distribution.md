@@ -12,7 +12,8 @@ Add Machines to a mise config (global or a project's `mise.toml`):
 "github:samaluk/machines" = "0.7.0"
 ```
 
-or run `mise use -g github:samaluk/machines@0.7.0`. No `asset_pattern`,
+or run `MISE_USE_VERSIONS_HOST=false mise use -g github:samaluk/machines@0.7.0`
+to install directly from GitHub. No `asset_pattern`,
 `bin`, `bin_path` or `rename_exe` is needed: each archive holds a single
 `machines` at its root, which mise puts on `PATH`. The executable needs no Bun
 or Node. Private release mirrors require a GitHub token with read access.

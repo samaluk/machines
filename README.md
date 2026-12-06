@@ -39,7 +39,7 @@ example="https://raw.githubusercontent.com/samaluk/machines/v$version/examples/q
 
 demo_mise() {
   env -i HOME="$demo/home" PATH="$(dirname "$mise_bin"):/usr/bin:/bin" \
-    MISE_CEILING_PATHS="$demo" MISE_SYSTEM_CONFIG_DIR="$demo/system" \
+    MISE_CEILING_PATHS="$demo" MISE_SYSTEM_CONFIG_DIR="$demo/system" MISE_USE_VERSIONS_HOST=false \
     MACHINES_CONFIG="$demo/setup/machines.config.toml" "$mise_bin" -C "$demo/setup" "$@"
 }
 ```
@@ -96,6 +96,10 @@ configuration:
 [tools]
 "github:samaluk/machines" = "0.7.0"
 ```
+
+For the first download, run
+`MISE_USE_VERSIONS_HOST=false mise install github:samaluk/machines@0.7.0`
+to fetch the release directly from GitHub.
 
 `bun run build` builds the executables into `dist/`; pushing a `v<version>` tag
 publishes them. See [docs/distribution.md](docs/distribution.md).
