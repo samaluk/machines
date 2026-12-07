@@ -33,6 +33,8 @@ const options = Schema.decodeSync(executor.options)({
   optional: ["antigravity/*"],
 });
 const url = (context: string) => serverUrl(options, context);
+/** URLs that earlier releases wrote before the mode was declarable. */
+const browserUrl = (context: string) => serverUrl({ ...options, elicitation: "browser" }, context);
 const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 const profiles = ".config/cpa/profiles";
 const instance = (name: string) =>
@@ -77,13 +79,13 @@ const fixture: Record<string, string> = {
     model: "x",
   }),
   [`${profiles}/personal/fx-home/.fx/mcp.json`]: json({
-    mcpServers: { "executor-personal": { url: url("personal"), type: "http" } },
+    mcpServers: { "executor-personal": { url: browserUrl("personal"), type: "http" } },
   }),
-  [`${profiles}/work/codex/config.toml`]: `model = "work/x"\n\n[mcp_servers.executor-personal]\nurl = "${url("personal")}"\n\n[features]\napps = false\n`,
+  [`${profiles}/work/codex/config.toml`]: `model = "work/x"\n\n[mcp_servers.executor-personal]\nurl = "${browserUrl("personal")}"\n\n[features]\napps = false\n`,
   [`${profiles}/work/claude/.claude.json`]: json({
     mcpServers: {
-      "executor-personal": { type: "http", url: url("personal") },
-      "executor-work": { type: "http", url: url("work") },
+      "executor-personal": { type: "http", url: browserUrl("personal") },
+      "executor-work": { type: "http", url: browserUrl("work") },
       local: { command: "x" },
     },
   }),
@@ -91,7 +93,7 @@ const fixture: Record<string, string> = {
   [`${profiles}/work/config/opencode/opencode.json`]: json({
     mcp: {
       servers: {
-        "executor-university": { url: url("university"), type: "remote", enabled: false },
+        "executor-university": { url: browserUrl("university"), type: "remote", enabled: false },
       },
     },
   }),
@@ -130,7 +132,7 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
   expect(personal).toContain("startup_timeout_sec = 30");
   expect(personal).toContain('trust_level = "trusted"');
   expect(personal).toContain(url("university"));
-  expect(plan.notes).toEqual([
+  expect(plan.notes.filter(note => note.state === "skipped")).toEqual([
     {
       module: "executor",
       target: "antigravity/work",
@@ -144,6 +146,123 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
     readFileSync(join(root, `${profiles}/work/codex/config.toml`), "utf8"),
   ) as { mcp_servers: object };
   expect(Object.keys(work.mcp_servers)).toEqual(["executor-work"]);
+});
+
+test("new registrations default to automatic, a declared mode is kept, unknown modes refuse", () => {
+  expect(new URL(url("work")).searchParams.get("elicitation_mode")).toBe("automatic");
+  expect(new URL(browserUrl("work")).searchParams.get("elicitation_mode")).toBe("browser");
+  expect(() =>
+    Schema.decodeUnknownSync(executor.options)({ ...options, elicitation: "silent" }),
+  ).toThrow();
+});
+
+const workClaude = (root: string) => join(root, `${profiles}/work/claude/.claude.json`);
+const servers = (path: string) =>
+  (JSON.parse(readFileSync(path, "utf8")) as { mcpServers: Record<string, { url: string }> })
+    .mcpServers;
+const modeOf = (address: string) => new URL(address).searchParams.get("elicitation_mode");
+
+test("an omitted mode never rewrites an existing URL, so URL-keyed sign-ins survive an upgrade", async () => {
+  const root = make();
+  const plan = await run(computePlan(installation(root)));
+  expect(plan.notes.filter(note => note.state === "reauthorize")).toEqual([]);
+  await run(applyPlan(installation(root), {}));
+  // Existing browser and parameterless URLs are untouched; new registrations are automatic.
+  expect(servers(workClaude(root))["executor-work"]!.url).toBe(browserUrl("work"));
+  const personal = Bun.TOML.parse(
+    readFileSync(join(root, `${profiles}/personal/codex/config.toml`), "utf8"),
+  ) as { mcp_servers: Record<string, { url: string }> };
+  expect(modeOf(personal.mcp_servers["executor-work"]!.url)).toBeNull();
+  expect(modeOf(personal.mcp_servers["executor-university"]!.url)).toBe("automatic");
+  expect((await run(computePlan(installation(root)))).changes).toEqual([]);
+});
+
+test("a validated URL whose mode already matches is kept byte for byte", async () => {
+  const reordered = `${declaration.origin}/mcp?elicitation_mode=automatic&connection=${declaration.connections.work}`;
+  for (const overrides of [{}, { elicitation: "automatic" as const }]) {
+    const root = make();
+    writeFileSync(
+      workClaude(root),
+      json({ mcpServers: { "executor-work": { type: "http", url: reordered } } }),
+    );
+    const plan = await run(computePlan(installation(root, overrides)));
+    expect(plan.changes.map(change => change.path)).not.toContain(workClaude(root));
+    expect(plan.notes.filter(note => note.target === "work/claude")).toEqual([]);
+  }
+});
+
+test("a declared mode converges in one apply, notes only rewritten servers, and exposes reverted drift", async () => {
+  const root = make();
+  const automatic = installation(root, { elicitation: "automatic" });
+  const plan = await run(computePlan(automatic));
+  const work = workClaude(root);
+  const after = JSON.parse(
+    Buffer.from(plan.changes.find(change => change.path === work)!.after).toString(),
+  );
+  expect(modeOf(after.mcpServers["executor-work"].url)).toBe("automatic");
+  const notes = plan.notes.filter(note => note.state === "reauthorize");
+  expect(notes).toContainEqual({
+    module: "executor",
+    target: "work/claude",
+    state: "reauthorize",
+    detail: expect.stringMatching(
+      /^executor-work now preselects automatic \(was browser\);.*Connections → Connected agents/,
+    ),
+  });
+  // A parameterless legacy URL is a rewrite too.
+  expect(notes).toContainEqual(
+    expect.objectContaining({
+      target: "personal/codex",
+      detail: expect.stringContaining("was unset"),
+    }),
+  );
+  // executor-personal is removed from work homes in the same plan: no instruction for it.
+  expect(
+    notes.filter(
+      note => note.detail?.startsWith("executor-personal") && note.target.startsWith("work/"),
+    ),
+  ).toEqual([]);
+
+  await run(applyPlan(automatic, {}));
+  const second = await run(computePlan(automatic));
+  expect(second.changes).toEqual([]);
+  expect(second.notes.filter(note => note.state === "reauthorize")).toEqual([]);
+
+  // A writer that restores the old mode is drift the next plan rewrites.
+  writeFileSync(work, readFileSync(work, "utf8").replaceAll("automatic", "browser"));
+  const drift = await run(computePlan(automatic));
+  expect(drift.changes.map(change => change.path)).toEqual([work]);
+});
+
+test("only explicitly optional homes may skip a missing configuration file", async () => {
+  const root = make();
+  rmSync(join(root, `${profiles}/work/codex/config.toml`));
+  const { optional: _omitted, ...required } = options;
+  const refusal = (overrides: Record<string, unknown>) =>
+    run(
+      Effect.flip(
+        computePlan({
+          ...installation(root),
+          modules: [{ module: executor as never, options: { ...required, ...overrides } }],
+        }),
+      ),
+    ).then(error => error.message);
+  // Omitted and empty lists both make every selected home required.
+  expect(await refusal({ homes: ["work/codex"] })).toMatch(
+    /work\/codex configuration file is missing/,
+  );
+  expect(await refusal({ homes: ["work/codex"], optional: [] })).toMatch(
+    /work\/codex configuration file is missing/,
+  );
+  const plan = await run(
+    computePlan(installation(root, { optional: ["antigravity/*", "work/codex"] })),
+  );
+  expect(plan.notes).toContainEqual({
+    module: "executor",
+    target: "work/codex",
+    state: "skipped",
+    detail: "configuration file does not exist",
+  });
 });
 
 test("fails closed on reserved names with foreign endpoints, grants or credentials, and on missing homes", async () => {

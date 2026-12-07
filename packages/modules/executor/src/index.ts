@@ -39,10 +39,22 @@ const Uuid = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
 );
 const Context = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/));
+/** Approval modes Executor Connect can preselect when a client first authorizes. */
+export const Elicitation = Schema.Literals(["automatic", "browser"]);
+type Elicitation = typeof Elicitation.Type;
+const DEFAULT_ELICITATION: Elicitation = "automatic";
 
 export const ExecutorOptions = Schema.Struct({
   /** Credential-free HTTPS origin of the Executor service. */
   origin: Schema.String,
+  /**
+   * Approval mode the managed URLs preselect on Executor's consent screen. When omitted,
+   * new registrations use `automatic` and existing ones keep their current URL, so an
+   * upgrade never invalidates a client sign-in keyed by URL. Declaring a mode rewrites
+   * existing URLs; each grant still keeps the mode it was approved with until it is
+   * revoked in Executor and the client signs in again.
+   */
+  elicitation: Schema.optionalKey(Elicitation),
   /** Connection id per Executor context, e.g. `{ personal: "<uuid>", work: "<uuid>" }`. */
   connections: Schema.Record(Context, Uuid),
   /**
@@ -52,7 +64,10 @@ export const ExecutorOptions = Schema.Struct({
   access: Schema.Record(Context, Schema.Array(Context)),
   /** Home selectors; defaults to every home of a supported harness. */
   homes: Schema.optionalKey(Schema.Array(Schema.String)),
-  /** Selected homes that are skipped while missing; others must exist. */
+  /**
+   * Selected homes that are skipped while they are not set up (no home directory, or
+   * no configuration file for a harness that must already have one); others must exist.
+   */
   optional: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type Options = typeof ExecutorOptions.Type;
@@ -89,13 +104,25 @@ const validate = (options: Options) =>
   });
 
 const serverName = (context: string) => `executor-${context}`;
-export const serverUrl = (options: Options, context: string) =>
-  `${options.origin}/mcp?${new URLSearchParams({ connection: options.connections[context]!, elicitation_mode: "browser" })}`;
+export const serverUrl = (
+  options: Options,
+  context: string,
+  mode: string = options.elicitation ?? DEFAULT_ELICITATION,
+) =>
+  `${options.origin}/mcp?${new URLSearchParams({
+    connection: options.connections[context]!,
+    elicitation_mode: mode,
+  })}`;
 
-/** Reserved names must point at their own grant; nothing else may reach the endpoint. */
+/**
+ * Reserved names must point at their own grant; nothing else may reach the endpoint.
+ * Returns each existing reserved name's validated URL and approval-mode parameter
+ * (null when absent).
+ */
 const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
   Effect.gen(function* () {
-    if (servers === undefined) return;
+    const modes = new Map<string, { readonly url: string; readonly mode: string | null }>();
+    if (servers === undefined) return modes;
     if (typeof servers !== "object" || servers === null || Array.isArray(servers))
       return yield* refuse("native MCP configuration is not an object.");
     const reserved = new Map(
@@ -134,6 +161,10 @@ const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
             "a reserved Executor name has an alternate authentication override.",
           );
         }
+        modes.set(name, {
+          url: entry.url as string,
+          mode: parsed.searchParams.get("elicitation_mode"),
+        });
       } else if (
         parsed &&
         parsed.host === origin.host &&
@@ -144,6 +175,7 @@ const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
         );
       }
     }
+    return modes;
   });
 
 const planHome = Effect.fn("executor.planHome")(function* (
@@ -166,18 +198,42 @@ const planHome = Effect.fn("executor.planHome")(function* (
     return yield* refuse(`the ${home.id} home is missing; set it up first.`);
   }
   const text = yield* files.readText(file);
-  if (text === null && native.existing)
+  if (text === null && native.existing) {
+    if (optional)
+      return files.note(MODULE, home.id, "skipped", "configuration file does not exist");
     return yield* refuse(`the ${home.id} configuration file is missing.`);
-  const wanted = contexts.map(
-    context => [serverName(context), serverUrl(options, context)] as const,
-  );
+  }
+  const wantedNames = contexts.map(serverName);
   const unwanted = Object.keys(options.connections)
     .map(serverName)
-    .filter(name => !wanted.some(([wantedName]) => wantedName === name));
+    .filter(name => !wantedNames.includes(name));
+  /**
+   * Retained servers keep their exact URL string (a client may key its sign-in by it)
+   * unless a declared mode differs; notes cover those declared changes.
+   */
+  const project = (
+    existing: ReadonlyMap<string, { readonly url: string; readonly mode: string | null }>,
+  ) =>
+    contexts.map(context => {
+      const name = serverName(context);
+      const previous = existing.get(name);
+      const current = previous?.mode;
+      const declared = options.elicitation;
+      if (previous && (declared === undefined || current === declared))
+        return [name, previous.url] as const;
+      if (declared && previous)
+        files.note(
+          MODULE,
+          home.id,
+          "reauthorize",
+          `${name} now preselects ${declared} (was ${current ?? "unset"}); its grant keeps the mode it was approved with until you revoke it in Executor under Connections → Connected agents and sign in again`,
+        );
+      return [name, serverUrl(options, context, declared ?? DEFAULT_ELICITATION)] as const;
+    });
   let after: string;
   if (native.format === "toml") {
     const document = yield* parseToml(text ?? "");
-    yield* verifyExisting(document[native.keys[0]!], options, origin);
+    const wanted = project(yield* verifyExisting(document[native.keys[0]!], options, origin));
     const operations: TomlOperation[] = [
       ...unwanted.map(name => ({ op: "delete", path: [...native.keys, name] }) as const),
       // Sorted like the setup this replaces, so new tables keep a stable order.
@@ -197,7 +253,7 @@ const planHome = Effect.fn("executor.planHome")(function* (
     let servers: unknown = document;
     for (const key of native.keys)
       servers = servers === undefined ? undefined : (servers as Record<string, unknown>)[key];
-    yield* verifyExisting(servers, options, origin);
+    const wanted = project(yield* verifyExisting(servers, options, origin));
     const operations: JsonOperation[] = [
       ...unwanted.map(name => ({ op: "delete", path: [...native.keys, name] }) as const),
       ...wanted.flatMap(([name, url]) => [
@@ -233,7 +289,8 @@ export const executor = defineModule({
         return yield* refuse(`no declared home matches ${unmatched.join(", ")}.`);
       const selected = selectHomes(homes, options.homes, Object.keys(NATIVE));
       if (!selected.length) return yield* refuse("no harness homes are selected.");
-      const optional = new Set(selectHomes(homes, options.optional).map(home => home.id));
+      // An omitted list makes no home optional (an undefined selector list selects all).
+      const optional = new Set(selectHomes(homes, options.optional ?? []).map(home => home.id));
       for (const home of selected)
         yield* planHome(home, options, origin, optional.has(home.id), files);
     }),
