@@ -1,0 +1,3 @@
+[test]
+# Keep Git fixtures out of the repository that invoked the tests (hooks export GIT_DIR).
+preload = ["./scripts/test-isolation.ts"]

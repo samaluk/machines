@@ -77,10 +77,19 @@ afterEach(() => {
   }
 });
 
+// Fixtures must never reach the repository that runs the tests, even from a package-local
+// `bun test` that skips the root preload. These are Git's repository-local variables
+// (`git rev-parse --local-env-vars`); hooks export GIT_DIR.
+const repositoryLocal =
+  /^GIT_(?:ALTERNATE_OBJECT_DIRECTORIES|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|OBJECT_DIRECTORY|DIR|WORK_TREE|IMPLICIT_WORK_TREE|GRAFT_FILE|INDEX_FILE|NO_REPLACE_OBJECTS|REPLACE_REF_BASE|PREFIX|SHALLOW_FILE|COMMON_DIR)$/;
+const fixtureEnv = () =>
+  Object.fromEntries(Object.entries(process.env).filter(([name]) => !repositoryLocal.test(name)));
+
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    env: fixtureEnv(),
   });
 }
 
