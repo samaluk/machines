@@ -8,7 +8,7 @@ import { ChildProcess, ChildProcessSpawner } from 'effect/process';
 import { SourceReadFailure } from './errors.js';
 import { resolveHomes, skillLayout } from './harness.js';
 import { collectInventory, collectProjectPlan, inventory as inspectInventory, InventorySources } from './project-inventory.js';
-import { BunServices } from './runtime.js';
+import { BunServices } from '@effect/platform-bun';
 
 const inventory = (input: Parameters<typeof inspectInventory>[0]) => Effect.runPromise(inspectInventory(input).pipe(Effect.provide(BunServices.layer)));
 
@@ -351,7 +351,7 @@ test('a standalone Machines launcher routes commands with installation options',
   const launcher = join(home, 'machines.ts');
   write(launcher, `import { runMachines } from ${JSON.stringify(new URL('./machines.ts', import.meta.url).href)};
 import { InventorySources } from ${JSON.stringify(new URL('./project-inventory.ts', import.meta.url).href)};
-import { Effect, Layer } from ${JSON.stringify(new URL('./runtime.ts', import.meta.url).href)};
+import { Effect, Layer } from ${JSON.stringify(import.meta.resolve("effect"))};
 runMachines(process.argv.slice(2), { bootstrap: { directory: ${JSON.stringify(home)}, parts: 'task' }, inventory: Layer.succeed(InventorySources, { readSkillHome: () => Effect.succeed(${JSON.stringify(status)}), readSkillIntent: () => Effect.succeed(${JSON.stringify(intent)}) }) });`);
   const run = (...args: string[]) => Bun.spawnSync([process.execPath, launcher, ...args]);
   expect(run('--help').stdout.toString()).toContain('project-inventory');
