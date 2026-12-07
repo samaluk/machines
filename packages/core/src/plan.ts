@@ -372,9 +372,16 @@ export const applyCommand = (installation: Installation) =>
         ...(expected ? { expected } : {}),
       });
       yield* Console.log(
-        report.changes.length
-          ? report.changes.map(change => `applied ${change.path}`).join("\n")
-          : "No changes.",
+        [
+          ...(report.changes.length
+            ? report.changes.map(change => `applied ${change.path}`)
+            : ["No changes."]),
+          // Notes carry migration state a scheduled apply must not hide.
+          ...report.notes.map(
+            note =>
+              `note ${note.module} ${note.target}: ${note.state}${note.detail ? ` (${note.detail})` : ""}`,
+          ),
+        ].join("\n"),
       );
     }),
   ).pipe(Command.withDescription("Write planned changes atomically under a lock and verify them"));

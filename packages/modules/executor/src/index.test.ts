@@ -130,7 +130,7 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
   expect(personal).toContain("startup_timeout_sec = 30");
   expect(personal).toContain('trust_level = "trusted"');
   expect(personal).toContain(url("university"));
-  expect(plan.notes).toEqual([
+  expect(plan.notes.filter(note => note.state === "skipped")).toEqual([
     {
       module: "executor",
       target: "antigravity/work",
@@ -144,6 +144,64 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
     readFileSync(join(root, `${profiles}/work/codex/config.toml`), "utf8"),
   ) as { mcp_servers: object };
   expect(Object.keys(work.mcp_servers)).toEqual(["executor-work"]);
+});
+
+test("defaults to browser elicitation and accepts only known modes", () => {
+  expect(new URL(url("work")).searchParams.get("elicitation_mode")).toBe("browser");
+  expect(() =>
+    Schema.decodeUnknownSync(executor.options)({ ...options, elicitation: "silent" }),
+  ).toThrow();
+});
+
+test("a declared mode converges in one apply, reports grant migration, and exposes reverted drift", async () => {
+  const root = make();
+  const automatic = installation(root, { elicitation: "automatic" });
+  const plan = await run(computePlan(automatic));
+  const work = join(root, `${profiles}/work/claude/.claude.json`);
+  const after = JSON.parse(
+    Buffer.from(plan.changes.find(change => change.path === work)!.after).toString(),
+  );
+  expect(new URL(after.mcpServers["executor-work"].url).searchParams.get("elicitation_mode")).toBe(
+    "automatic",
+  );
+  // Existing browser URLs are migration state: the plan names each one to reconnect.
+  expect(plan.notes).toContainEqual({
+    module: "executor",
+    target: "work/claude",
+    state: "reauthorize",
+    detail: expect.stringContaining("executor-work elicitation browser → automatic"),
+  });
+  // The fixture's legacy URL without a mode is reported too.
+  expect(plan.notes).toContainEqual(
+    expect.objectContaining({ target: "personal/codex", state: "reauthorize" }),
+  );
+
+  await run(applyPlan(automatic, {}));
+  const second = await run(computePlan(automatic));
+  expect(second.changes).toEqual([]);
+  expect(second.notes.filter(note => note.state === "reauthorize")).toEqual([]);
+
+  // A writer that restores the old mode is drift the next plan rewrites.
+  writeFileSync(work, readFileSync(work, "utf8").replaceAll("automatic", "browser"));
+  const drift = await run(computePlan(automatic));
+  expect(drift.changes.map(change => change.path)).toEqual([work]);
+});
+
+test("optional homes without their configuration file are skipped, required ones refuse", async () => {
+  const root = make();
+  rmSync(join(root, `${profiles}/work/codex/config.toml`));
+  expect((await run(Effect.flip(computePlan(installation(root))))).message).toMatch(
+    /work\/codex configuration file is missing/,
+  );
+  const plan = await run(
+    computePlan(installation(root, { optional: ["antigravity/*", "work/codex"] })),
+  );
+  expect(plan.notes).toContainEqual({
+    module: "executor",
+    target: "work/codex",
+    state: "skipped",
+    detail: "configuration file does not exist",
+  });
 });
 
 test("fails closed on reserved names with foreign endpoints, grants or credentials, and on missing homes", async () => {
