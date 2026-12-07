@@ -54,10 +54,12 @@ export const ExecutorOptions = Schema.Struct({
   origin: Schema.String,
   /**
    * Approval mode the managed URLs preselect on Executor's consent screen. When omitted,
-   * new registrations use `automatic` and existing ones keep their current URL, so an
-   * upgrade never invalidates a client sign-in keyed by URL. Declaring a mode rewrites
-   * existing URLs; each grant still keeps the mode it was approved with until it is
-   * revoked in Executor and the client signs in again.
+   * new registrations use `automatic`, and existing `browser`, `native` or parameterless
+   * URLs keep their exact string, so an upgrade does not invalidate a client sign-in keyed
+   * by URL. A URL with an explicit `elicitation_mode=automatic`, which Executor cannot
+   * authorize, is always rewritten to the bare URL. Declaring a mode rewrites existing URLs
+   * that select another mode; each grant still keeps the mode it was approved with until
+   * it is revoked in Executor and the client signs in again.
    */
   elicitation: Schema.optionalKey(Elicitation),
   /** Connection id per Executor context, e.g. `{ personal: "<uuid>", work: "<uuid>" }`. */

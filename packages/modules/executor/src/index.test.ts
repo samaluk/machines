@@ -163,7 +163,7 @@ const servers = (path: string) =>
     .mcpServers;
 const modeOf = (address: string) => new URL(address).searchParams.get("elicitation_mode");
 
-test("an omitted mode never rewrites an existing URL, so URL-keyed sign-ins survive an upgrade", async () => {
+test("an omitted mode keeps existing browser and bare URLs, so URL-keyed sign-ins survive an upgrade", async () => {
   const root = make();
   const plan = await run(computePlan(installation(root)));
   expect(plan.notes.filter(note => note.state === "reauthorize")).toEqual([]);
