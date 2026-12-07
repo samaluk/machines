@@ -22,6 +22,8 @@ const invoking = () => {
     "user.name=Owner",
     "-c",
     "user.email=owner@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
     "commit",
     "-q",
     "--allow-empty",
@@ -34,7 +36,8 @@ const invoking = () => {
 const probeFrom = (cwd: string, gitDir: string) =>
   spawnSync(process.execPath, ["test", probe], {
     cwd,
-    env: { ...env, GIT_DIR: gitDir },
+    // The flag enables the probe, which ordinary test runs skip.
+    env: { ...env, GIT_DIR: gitDir, MACHINES_ISOLATION_PROBE: "1" },
     encoding: "utf8",
   });
 
