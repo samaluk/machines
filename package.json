@@ -4,22 +4,28 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "packageManager": "bun@1.4.4",
-  "workspaces": [
-    "packages/core",
-    "packages/cli",
-    "packages/modules/*"
-  ],
   "scripts": {
     "start": "bun packages/cli/src/main.ts",
     "build": "bun scripts/build.ts",
-    "check": "bun --bun run effect-tsgo tsc@7.0.2 --noEmit",
-    "test": "bun test"
+    "build:relink": "bun build --target=bun --packages=bundle --outfile=release/machines-relink.mjs packages/cli/src/main.ts",
+    "effect:diagnostics": "effect-tsgo tsc@7.0.2 --noEmit",
+    "fallow": "fallow audit",
+    "fallow:ci": "fallow audit --base \"${PR_BASE_SHA:?}\" --format github-summary >> \"${GITHUB_STEP_SUMMARY:?}\" || test \"$?\" -eq 1",
+    "smoke:quickstart": "bun scripts/smoke-quickstart.ts",
+    "test:bun": "bun test"
   },
   "devDependencies": {
     "@effect/platform-bun": "4.1.4",
     "@effect/tsgo": "0.70.0",
     "@types/bun": "1.4.4",
-    "effect": "4.1.4"
-  }
+    "effect": "4.1.4",
+    "vite-plus": "catalog:"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.13.1"
+    }
+  },
+  "packageManager": "pnpm@12.26.0"
 }

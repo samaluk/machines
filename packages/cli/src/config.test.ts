@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,7 +23,9 @@ const withConfig = (body: string) => {
 };
 const runWithEnv = (cwd: string, env: Record<string, string>, ...args: string[]) => {
   const result = Bun.spawnSync([process.execPath, main, ...args], {
-    cwd, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: cwd, ...env }, timeout: 20_000,
+    cwd,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: cwd, ...env },
+    timeout: 20_000,
   });
   return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
 };
@@ -36,7 +46,9 @@ test("applies bootstrap settings from the nearest config and expands ~/", () => 
 
 test("prefers declarative config in the same directory without importing TypeScript", () => {
   const root = withConfig('throw new Error("should not run");');
-  writeFileSync(join(root, "machines.config.toml"), `
+  writeFileSync(
+    join(root, "machines.config.toml"),
+    `
 [bootstrap]
 directory = "~"
 executable = "~/bin/mise"
@@ -44,7 +56,8 @@ defaultScope = "routine"
 [bootstrap.scopes]
 routine = "dotfiles,tools"
 [modules.t3]
-`);
+`,
+  );
   const child = join(root, "child");
   mkdirSync(child);
   const result = run(child, "bootstrap", "describe");
@@ -58,14 +71,25 @@ routine = "dotfiles,tools"
 
 test("uses the nearest directory before checking format, with MACHINES_CONFIG taking precedence", () => {
   const root = withConfig('throw new Error("should not run");');
-  writeFileSync(join(root, "machines.config.toml"), '[bootstrap]\ndirectory = "~"\nparts = "parent"\n');
+  writeFileSync(
+    join(root, "machines.config.toml"),
+    '[bootstrap]\ndirectory = "~"\nparts = "parent"\n',
+  );
   const child = join(root, "child");
   mkdirSync(child);
-  writeFileSync(join(child, "machines.config.ts"), 'export default { bootstrap: { directory: "~", parts: "child" } };');
+  writeFileSync(
+    join(child, "machines.config.ts"),
+    'export default { bootstrap: { directory: "~", parts: "child" } };',
+  );
   const discovered = run(child, "bootstrap", "describe");
   expect(discovered.code).toBe(0);
   expect(JSON.parse(discovered.out).selection.parts).toBe("child");
-  const explicit = runWithEnv(child, { MACHINES_CONFIG: "../machines.config.toml" }, "bootstrap", "describe");
+  const explicit = runWithEnv(
+    child,
+    { MACHINES_CONFIG: "../machines.config.toml" },
+    "bootstrap",
+    "describe",
+  );
   expect(explicit.code).toBe(0);
   expect(JSON.parse(explicit.out).selection.parts).toBe("parent");
 });
@@ -109,7 +133,10 @@ test("directs users to their active config when status settings are missing", ()
 test("refuses unknown modules, invalid module options and unknown keys", () => {
   for (const [body, message] of [
     [`export default { modules: { nope: {} } };`, 'Unknown module "nope"'],
-    [`export default { modules: { "skill-home": {} } };`, 'Module "skill-home" options are invalid'],
+    [
+      `export default { modules: { "skill-home": {} } };`,
+      'Module "skill-home" options are invalid',
+    ],
     [`export default { modules: { t3: { port: 1 } } };`, 'Module "t3" options are invalid'],
     [`export default { extra: true };`, "is invalid"],
   ] as const) {
@@ -128,7 +155,9 @@ test("runs without a config file", () => {
 test("reports the CLI package version", async () => {
   const root = mkdtempSync(join(tmpdir(), "machines-version-"));
   roots.push(root);
-  const { version } = await Bun.file(join(import.meta.dir, "../package.json")).json() as { version: string };
+  const { version } = (await Bun.file(join(import.meta.dir, "../package.json")).json()) as {
+    version: string;
+  };
   const result = run(root, "--version");
   expect(result.code).toBe(0);
   expect(result.out).toContain(version);
@@ -148,7 +177,9 @@ test("guidance plan and reviewed apply touch only the active override, without p
   const plan = run(root, "plan", "--json");
   expect(plan.code).toBe(0);
   expect(plan.out).not.toContain("synthetic private body");
-  expect(JSON.parse(plan.out).changes.map((change: { path: string }) => change.path)).toEqual([override]);
+  expect(JSON.parse(plan.out).changes.map((change: { path: string }) => change.path)).toEqual([
+    override,
+  ]);
   expect(readFileSync(override, "utf8")).toBe("keep override\n");
   const denied = run(root, "apply");
   expect(denied.code).not.toBe(0);
@@ -173,12 +204,28 @@ test("native module operations preserve arguments and require consent before app
   const denied = run(root, "run", "t3", "settings-apply");
   expect(denied.code).not.toBe(0);
   expect(denied.err).toContain("rerun with --yes");
-  expect(JSON.parse(run(root, "run", "t3", "settings-apply", "--yes").out)).toEqual(["apply", "--refresh-models"]);
-  expect(JSON.parse(run(root, "run", "skill-home", "bootstrap", "--yes").out)).toEqual(["bootstrap"]);
-  writeFileSync(join(root, "cpa.js"), `console.log(JSON.stringify({mode: process.argv.includes('--apply') ? 'apply' : 'preview',
-    changedFiles: 1, profiles: ['fixture-only'], sharedSettings: 'not printed'}))\n`);
+  expect(JSON.parse(run(root, "run", "t3", "settings-apply", "--yes").out)).toEqual([
+    "apply",
+    "--refresh-models",
+  ]);
+  expect(JSON.parse(run(root, "run", "skill-home", "bootstrap", "--yes").out)).toEqual([
+    "bootstrap",
+  ]);
+  writeFileSync(
+    join(root, "cpa.js"),
+    `console.log(JSON.stringify({mode: process.argv.includes('--apply') ? 'apply' : 'preview',
+    changedFiles: 1, profiles: ['fixture-only'], sharedSettings: 'not printed'}))\n`,
+  );
   expect(run(root, "run", "cpa", "plan").code).not.toBe(0);
-  expect(JSON.parse(run(root, "run", "cpa", "plan", "--yes").out)).toEqual({ mode: "preview", changedFiles: 1, profiles: 1 });
+  expect(JSON.parse(run(root, "run", "cpa", "plan", "--yes").out)).toEqual({
+    mode: "preview",
+    changedFiles: 1,
+    profiles: 1,
+  });
   expect(run(root, "run", "cpa", "refresh").code).not.toBe(0);
-  expect(JSON.parse(run(root, "run", "cpa", "refresh", "--yes").out)).toEqual({ mode: "apply", changedFiles: 1, profiles: 1 });
+  expect(JSON.parse(run(root, "run", "cpa", "refresh", "--yes").out)).toEqual({
+    mode: "apply",
+    changedFiles: 1,
+    profiles: 1,
+  });
 });

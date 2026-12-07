@@ -22,7 +22,10 @@ export const miseBlockMarkers = (id: string): BlockMarkers => ({
 });
 
 /** HTML comment markers for Markdown files that render comments invisibly. */
-export const htmlBlockMarkers = (id: string): BlockMarkers => ({ begin: `<!-- BEGIN ${id} -->`, end: `<!-- END ${id} -->` });
+export const htmlBlockMarkers = (id: string): BlockMarkers => ({
+  begin: `<!-- BEGIN ${id} -->`,
+  end: `<!-- END ${id} -->`,
+});
 
 const lines = (text: string) => {
   const result: Array<{ start: number; end: number; content: string }> = [];
@@ -37,7 +40,10 @@ const lines = (text: string) => {
 };
 
 /** The current body between markers, or null without a block. */
-export const readBlock = (text: string, markers: BlockMarkers): Effect.Effect<string | null, ConfigEditError> =>
+export const readBlock = (
+  text: string,
+  markers: BlockMarkers,
+): Effect.Effect<string | null, ConfigEditError> =>
   Effect.try({
     try: () => {
       const found = locate(text, markers);
@@ -62,16 +68,31 @@ function locate(text: string, markers: BlockMarkers) {
  * Replace the block body (and normalize its begin line), or append a new block at
  * the end of the file. `text` null means the file does not exist yet.
  */
-export const writeBlock = (text: string | null, markers: BlockMarkers, body: string): Effect.Effect<string, ConfigEditError> =>
+export const writeBlock = (
+  text: string | null,
+  markers: BlockMarkers,
+  body: string,
+): Effect.Effect<string, ConfigEditError> =>
   Effect.try({
     try: () => {
       const source = text ?? "";
       const eol = lineEnding(source);
-      const normalized = body.length === 0 ? "" : (body.replace(/\r?\n/g, eol).replace(new RegExp(`${eol}?$`), "") + eol);
+      const normalized =
+        body.length === 0
+          ? ""
+          : body.replace(/\r?\n/g, eol).replace(new RegExp(`${eol}?$`), "") + eol;
       const found = locate(source, markers);
       if (found) {
-        const beginLine = found.begin.content === markers.begin ? source.slice(found.begin.start, found.begin.end) : markers.begin + eol;
-        return source.slice(0, found.begin.start) + beginLine + normalized + source.slice(found.end.start);
+        const beginLine =
+          found.begin.content === markers.begin
+            ? source.slice(found.begin.start, found.begin.end)
+            : markers.begin + eol;
+        return (
+          source.slice(0, found.begin.start) +
+          beginLine +
+          normalized +
+          source.slice(found.end.start)
+        );
       }
       const block = `${markers.begin}${eol}${normalized}${markers.end}${eol}`;
       if (!source.length) return block;

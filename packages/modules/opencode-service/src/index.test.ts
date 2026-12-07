@@ -8,25 +8,51 @@ import { opencodeService, openCodeCatalog } from "./index.js";
 
 test("renders native service arguments as data and preserves a foreign unit", async () => {
   const program = "/example/A & B/%h/$tool";
-  const mac = userUnit("/home", "launchd", { label: "test.service", program, args: ["serve", "--service"], keepAlive: true });
+  const mac = userUnit("/home", "launchd", {
+    label: "test.service",
+    program,
+    args: ["serve", "--service"],
+    keepAlive: true,
+  });
   expect(mac.contents).toContain("<string>/example/A &amp; B/%h/$tool</string>");
   expect(mac.contents).toContain("<key>KeepAlive</key><true/>");
-  const linux = userUnit("/home", "systemd", { label: "test.service", program, args: ["serve", "--service"], keepAlive: true });
+  const linux = userUnit("/home", "systemd", {
+    label: "test.service",
+    program,
+    args: ["serve", "--service"],
+    keepAlive: true,
+  });
   expect(linux.contents).toContain('ExecStart=:"/example/A & B/%%h/$tool" "serve" "--service"');
   expect(linux.contents).toContain("Restart=always");
 
   if (process.platform !== "darwin" && process.platform !== "linux") return;
   const home = mkdtempSync(join(tmpdir(), "machines-services-"));
   const expand = (path: string) => path.replace(/^~/, home);
-  const homes = resolveHomes({ "test/opencode": { path: "~/config", harness: "opencode", scope: "test" } }, expand);
-  const services = [{ home: "test/opencode", label: "test.service", launcher: "~/bin/opencode", stateHome: "~/state", port: 49374 }] as const;
+  const homes = resolveHomes(
+    { "test/opencode": { path: "~/config", harness: "opencode", scope: "test" } },
+    expand,
+  );
+  const services = [
+    {
+      home: "test/opencode",
+      label: "test.service",
+      launcher: "~/bin/opencode",
+      stateHome: "~/state",
+      port: 49374,
+    },
+  ] as const;
   const expected = userUnit(home, process.platform === "darwin" ? "launchd" : "systemd", {
-    program: expand(services[0].launcher), label: services[0].label, keepAlive: true,
+    program: expand(services[0].launcher),
+    label: services[0].label,
+    keepAlive: true,
     args: ["serve", "--service", "--hostname", "127.0.0.1", "--port", "49374"],
   });
-  const plan = (files: Workspace) => Effect.runPromise(opencodeService.plan!({ services }, { home, homes, expand, files }).pipe(
-    Effect.provide(cliServices),
-  ));
+  const plan = (files: Workspace) =>
+    Effect.runPromise(
+      opencodeService.plan!({ services }, { home, homes, expand, files }).pipe(
+        Effect.provide(cliServices),
+      ),
+    );
   try {
     mkdirSync(join(expected.path, ".."), { recursive: true });
     const workspace = new Workspace();
@@ -47,18 +73,31 @@ test("authenticates to loopback and matches the private native registration befo
   const password = "fixture-placeholder";
   const model = { providerID: "demo", id: "fixture/model" };
   const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
+    hostname: "127.0.0.1",
+    port: 0,
     fetch(request) {
-      if (request.headers.get("authorization") !== `Basic ${btoa(`opencode:${password}`)}`) return new Response(null, { status: 401 });
-      return Response.json(new URL(request.url).pathname === "/api/info"
-        ? { pid: process.pid, version: "fixture" } : { data: [model] });
+      if (request.headers.get("authorization") !== `Basic ${btoa(`opencode:${password}`)}`)
+        return new Response(null, { status: 401 });
+      return Response.json(
+        new URL(request.url).pathname === "/api/info"
+          ? { pid: process.pid, version: "fixture" }
+          : { data: [model] },
+      );
     },
   });
-  const lookup = () => Effect.runPromise(openCodeCatalog({ stateHome, port: server.port! }).pipe(Effect.provide(cliServices)));
+  const lookup = () =>
+    Effect.runPromise(
+      openCodeCatalog({ stateHome, port: server.port! }).pipe(Effect.provide(cliServices)),
+    );
   try {
     mkdirSync(join(stateHome, "opencode"));
     const path = join(stateHome, "opencode/service.json");
-    const register = (pid: number) => writeFileSync(path, JSON.stringify({ url: server.url.origin, password, pid, version: "fixture" }), { mode: 0o600 });
+    const register = (pid: number) =>
+      writeFileSync(
+        path,
+        JSON.stringify({ url: server.url.origin, password, pid, version: "fixture" }),
+        { mode: 0o600 },
+      );
     register(process.pid);
     expect(await lookup()).toEqual([model]);
     register(process.pid + 1);

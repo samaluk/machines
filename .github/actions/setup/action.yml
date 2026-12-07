@@ -1,0 +1,13 @@
+name: Set up Machines tooling
+description: Install repository tools and locked workspace dependencies
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      with:
+        version: "2026.11.12"
+        cache: false
+        env: false
+        reshim: false
+    - shell: bash
+      run: mise exec -- pnpm install --frozen-lockfile

@@ -9,7 +9,16 @@
  * original with only the requested operations applied, or the edit fails closed.
  */
 import { Effect } from "effect";
-import { ConfigEditError, deepEqual, deleteIn, fail, getIn, lineEnding, pruneEmpty, setIn } from "./shared.js";
+import {
+  ConfigEditError,
+  deepEqual,
+  deleteIn,
+  fail,
+  getIn,
+  lineEnding,
+  pruneEmpty,
+  setIn,
+} from "./shared.js";
 
 export type TomlScalar = string | number | boolean;
 export type TomlValue = TomlScalar | ReadonlyArray<TomlScalar>;
@@ -18,19 +27,34 @@ export type TomlOperation =
   /** Removes an assignment, or a table with its subtables, in any layout. */
   | { readonly op: "delete"; readonly path: ReadonlyArray<string> };
 
-interface Table { readonly path: ReadonlyArray<string>; readonly array: boolean }
-interface Header extends Table { readonly kind: "header"; readonly start: number; readonly end: number }
+interface Table {
+  readonly path: ReadonlyArray<string>;
+  readonly array: boolean;
+}
+interface Header extends Table {
+  readonly kind: "header";
+  readonly start: number;
+  readonly end: number;
+}
 interface Assignment {
   readonly kind: "assignment";
-  readonly start: number; readonly end: number;
+  readonly start: number;
+  readonly end: number;
   readonly indent: string;
   readonly table: Table;
   readonly key: ReadonlyArray<string>;
   readonly path: ReadonlyArray<string>;
-  readonly valueStart: number; readonly valueEnd: number;
+  readonly valueStart: number;
+  readonly valueEnd: number;
   readonly inline: boolean;
 }
-interface Trivia { readonly kind: "trivia"; readonly start: number; readonly end: number; readonly blank: boolean; readonly table: Table }
+interface Trivia {
+  readonly kind: "trivia";
+  readonly start: number;
+  readonly end: number;
+  readonly blank: boolean;
+  readonly table: Table;
+}
 type Statement = Header | Assignment | Trivia;
 
 const BARE = /^[A-Za-z0-9_-]+$/;
@@ -43,10 +67,22 @@ const startsWith = (path: ReadonlyArray<string>, prefix: ReadonlyArray<string>) 
 class Scanner {
   index = 0;
   constructor(readonly text: string) {}
-  c() { return this.text[this.index]; }
-  unsupported(): never { return fail("Unsupported TOML layout; edit this file manually."); }
-  spaces() { while (this.c() === " " || this.c() === "\t") this.index++; }
-  atLineEnd() { return this.index >= this.text.length || this.c() === "\n" || this.text.startsWith("\r\n", this.index); }
+  c() {
+    return this.text[this.index];
+  }
+  unsupported(): never {
+    return fail("Unsupported TOML layout; edit this file manually.");
+  }
+  spaces() {
+    while (this.c() === " " || this.c() === "\t") this.index++;
+  }
+  atLineEnd() {
+    return (
+      this.index >= this.text.length ||
+      this.c() === "\n" ||
+      this.text.startsWith("\r\n", this.index)
+    );
+  }
   lineEnd() {
     this.spaces();
     if (this.c() === "#") while (!this.atLineEnd()) this.index++;
@@ -85,7 +121,10 @@ class Scanner {
     this.index += 3;
     while (true) {
       if (this.index >= this.text.length) this.unsupported();
-      if (quote === '"' && this.c() === "\\") { this.index += 2; continue; }
+      if (quote === '"' && this.c() === "\\") {
+        this.index += 2;
+        continue;
+      }
       if (this.text.startsWith(quote.repeat(3), this.index)) {
         this.index += 3;
         for (let extra = 0; extra < 2 && this.c() === quote; extra++) this.index++;
@@ -121,7 +160,10 @@ class Scanner {
       this.index++;
       while (true) {
         this.gap();
-        if (this.c() === "]") { this.index++; break; }
+        if (this.c() === "]") {
+          this.index++;
+          break;
+        }
         if (this.index >= this.text.length) this.unsupported();
         this.value(true);
         this.gap();
@@ -132,7 +174,10 @@ class Scanner {
       this.index++;
       while (true) {
         this.gap();
-        if (this.c() === "}") { this.index++; break; }
+        if (this.c() === "}") {
+          this.index++;
+          break;
+        }
         if (this.index >= this.text.length) this.unsupported();
         this.key();
         if (this.c() !== "=") this.unsupported();
@@ -157,8 +202,18 @@ class Scanner {
 
 function decodeBasic(raw: string): string {
   return raw.replace(/\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)/g, (_, escape: string) => {
-    const simple: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
-    if (escape[0] === "u" || escape[0] === "U") return String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
+    const simple: Record<string, string> = {
+      b: "\b",
+      t: "\t",
+      n: "\n",
+      f: "\f",
+      r: "\r",
+      e: "\x1b",
+      '"': '"',
+      "\\": "\\",
+    };
+    if (escape[0] === "u" || escape[0] === "U")
+      return String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
     return simple[escape] ?? fail("Unsupported TOML string escape; edit this file manually.");
   });
 }
@@ -193,24 +248,48 @@ function scan(text: string): Statement[] {
       const inline = scanner.value();
       const valueEnd = scanner.index;
       scanner.lineEnd();
-      statements.push({ kind: "assignment", start, end: scanner.index, indent, table, key, path: [...table.path, ...key], valueStart, valueEnd, inline });
+      statements.push({
+        kind: "assignment",
+        start,
+        end: scanner.index,
+        indent,
+        table,
+        key,
+        path: [...table.path, ...key],
+        valueStart,
+        valueEnd,
+        inline,
+      });
     }
   }
   return statements;
 }
 
-const quoteKey = (segment: string) => BARE.test(segment) ? segment : basic(segment);
-const basic = (value: string) => `"${value.replace(/[\\"\u0000-\u001f\u007f]/g, char => {
-  const named: Record<string, string> = { "\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r" };
-  return named[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
-})}"`;
+const quoteKey = (segment: string) => (BARE.test(segment) ? segment : basic(segment));
+const basic = (value: string) =>
+  `"${value.replace(/[\\"\u0000-\u001f\u007f]/g, char => {
+    const named: Record<string, string> = {
+      "\\": "\\\\",
+      '"': '\\"',
+      "\b": "\\b",
+      "\t": "\\t",
+      "\n": "\\n",
+      "\f": "\\f",
+      "\r": "\\r",
+    };
+    return named[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  })}"`;
 
 export const formatTomlValue = (value: TomlValue): string => {
   if (typeof value === "string") return basic(value);
   if (typeof value === "boolean") return String(value);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return fail("Only finite numbers can be written to TOML.");
-    return Number.isInteger(value) ? String(value) : String(value).includes(".") || String(value).includes("e") ? String(value) : `${value}.0`;
+    return Number.isInteger(value)
+      ? String(value)
+      : String(value).includes(".") || String(value).includes("e")
+        ? String(value)
+        : `${value}.0`;
   }
   return `[${value.map(formatTomlValue).join(", ")}]`;
 };
@@ -223,14 +302,22 @@ const parse = (text: string): unknown => {
   }
 };
 
-const splice = (text: string, start: number, end: number, insert: string) => text.slice(0, start) + insert + text.slice(end);
+const splice = (text: string, start: number, end: number, insert: string) =>
+  text.slice(0, start) + insert + text.slice(end);
 
 function applySet(text: string, path: ReadonlyArray<string>, value: TomlValue): string {
   if (path.length === 0) return fail("A TOML key path cannot be empty.");
   const statements = scan(text);
-  const assignments = statements.filter((statement): statement is Assignment => statement.kind === "assignment");
-  const headers = statements.filter((statement): statement is Header => statement.kind === "header");
-  if (headers.some(header => header.array && startsWith(path, header.path)) || assignments.some(row => row.table.array && startsWith(path, row.table.path))) {
+  const assignments = statements.filter(
+    (statement): statement is Assignment => statement.kind === "assignment",
+  );
+  const headers = statements.filter(
+    (statement): statement is Header => statement.kind === "header",
+  );
+  if (
+    headers.some(header => header.array && startsWith(path, header.path)) ||
+    assignments.some(row => row.table.array && startsWith(path, row.table.path))
+  ) {
     return fail(`${path.join(".")} is inside an array of tables; edit this file manually.`);
   }
   const existing = assignments.filter(row => same(row.path, path));
@@ -250,7 +337,11 @@ function applySet(text: string, path: ReadonlyArray<string>, value: TomlValue): 
   const sectionEnd = (from: number) => {
     // The last assignment of the section that starts at statement `from` (or the header).
     let last = statements[from]!;
-    for (let index = from + 1; index < statements.length && statements[index]!.kind !== "header"; index++) {
+    for (
+      let index = from + 1;
+      index < statements.length && statements[index]!.kind !== "header";
+      index++
+    ) {
       if (statements[index]!.kind === "assignment") last = statements[index]!;
     }
     return last;
@@ -261,30 +352,46 @@ function applySet(text: string, path: ReadonlyArray<string>, value: TomlValue): 
   };
 
   // An explicit [parent] table (or the root table): append after its last assignment.
-  const ownIndex = parent.length === 0 ? -1 : statements.findIndex(row => row.kind === "header" && !row.array && same(row.path, parent));
+  const ownIndex =
+    parent.length === 0
+      ? -1
+      : statements.findIndex(row => row.kind === "header" && !row.array && same(row.path, parent));
   if (parent.length === 0 || ownIndex >= 0) {
-    const last = parent.length === 0 ? assignments.filter(row => row.table === ROOT).at(-1) : sectionEnd(ownIndex);
+    const last =
+      parent.length === 0
+        ? assignments.filter(row => row.table === ROOT).at(-1)
+        : sectionEnd(ownIndex);
     if (last) return after(last, line(parent, last.kind === "assignment" ? last.indent : ""));
     // No root assignments: insert at the top, separated from a following table.
     const next = statements.find(row => row.kind !== "trivia" || !row.blank);
     return line([], "") + (next?.kind === "header" ? eol : "") + text;
   }
   // Dotted keys already define the parent inside some table: add another dotted key next to them.
-  const dotted = assignments.filter(row => row.table.path.length < parent.length && startsWith(row.path, parent) && !row.table.array);
+  const dotted = assignments.filter(
+    row =>
+      row.table.path.length < parent.length && startsWith(row.path, parent) && !row.table.array,
+  );
   if (dotted.length) {
     const last = dotted.at(-1)!;
     return after(last, line(last.table.path, last.indent));
   }
   // A new [parent] table: before its first subtable, else after its closest relative, else at the end.
   const block = `[${parent.map(quoteKey).join(".")}]${eol}${line(parent, "")}`;
-  const descendant = statements.findIndex(row => row.kind === "header" && startsWith(row.path, parent));
-  if (descendant >= 0) return splice(text, statements[descendant]!.start, statements[descendant]!.start, block + eol);
-  let best = -1, bestShared = 0;
+  const descendant = statements.findIndex(
+    row => row.kind === "header" && startsWith(row.path, parent),
+  );
+  if (descendant >= 0)
+    return splice(text, statements[descendant]!.start, statements[descendant]!.start, block + eol);
+  let best = -1,
+    bestShared = 0;
   statements.forEach((row, index) => {
     if (row.kind !== "header") return;
     let shared = 0;
     while (shared < parent.length - 1 && row.path[shared] === parent[shared]) shared++;
-    if (shared > 0 && shared >= bestShared) { best = index; bestShared = shared; }
+    if (shared > 0 && shared >= bestShared) {
+      best = index;
+      bestShared = shared;
+    }
   });
   if (best >= 0) return after(sectionEnd(best), eol + block);
   const trimmed = text.replace(/(?:\r?\n)+$/, "");
@@ -295,28 +402,48 @@ function applyDelete(text: string, path: ReadonlyArray<string>): string {
   const statements = scan(text);
   const removals: Array<[number, number]> = [];
   statements.forEach((row, index) => {
-    if (row.kind === "assignment" && startsWith(row.path, path) && !startsWith(row.table.path, path) && !row.table.array) {
+    if (
+      row.kind === "assignment" &&
+      startsWith(row.path, path) &&
+      !startsWith(row.table.path, path) &&
+      !row.table.array
+    ) {
       removals.push([row.start, row.end]);
     } else if (row.kind === "header" && startsWith(row.path, path)) {
       if (row.array) fail(`${path.join(".")} is an array of tables; edit this file manually.`);
       // The header, its assignments and directly following blank lines; trailing
       // comments may introduce the next table and are kept.
       let end = row.end;
-      for (let next = index + 1; next < statements.length && statements[next]!.kind !== "header"; next++) {
+      for (
+        let next = index + 1;
+        next < statements.length && statements[next]!.kind !== "header";
+        next++
+      ) {
         if (statements[next]!.kind === "assignment") end = statements[next]!.end;
       }
       let after = statements.findIndex(candidate => candidate.start === end);
-      while (after >= 0 && after < statements.length && statements[after]!.kind === "trivia" && (statements[after] as Trivia).blank) {
+      while (
+        after >= 0 &&
+        after < statements.length &&
+        statements[after]!.kind === "trivia" &&
+        (statements[after] as Trivia).blank
+      ) {
         end = statements[after]!.end;
         after++;
       }
       removals.push([row.start, end]);
-    } else if (row.kind === "assignment" && row.inline && startsWith(path, row.path) && row.path.length < path.length) {
+    } else if (
+      row.kind === "assignment" &&
+      row.inline &&
+      startsWith(path, row.path) &&
+      row.path.length < path.length
+    ) {
       fail(`${path.join(".")} is inside an inline table; edit this file manually.`);
     }
   });
   let result = text;
-  for (const [start, end] of removals.sort((left, right) => right[0] - left[0])) result = splice(result, start, end, "");
+  for (const [start, end] of removals.sort((left, right) => right[0] - left[0]))
+    result = splice(result, start, end, "");
   // A removed final table should not leave trailing blank lines behind.
   if (removals.some(([, end]) => end === text.length)) {
     const trimmed = result.replace(/(?:\r?\n)+$/, "");
@@ -326,7 +453,10 @@ function applyDelete(text: string, path: ReadonlyArray<string>): string {
 }
 
 /** Apply operations to TOML text; unchanged values leave the text byte-identical. */
-export const editToml = (text: string, operations: ReadonlyArray<TomlOperation>): Effect.Effect<string, ConfigEditError> =>
+export const editToml = (
+  text: string,
+  operations: ReadonlyArray<TomlOperation>,
+): Effect.Effect<string, ConfigEditError> =>
   Effect.try({
     try: () => {
       const original = parse(text);
@@ -344,12 +474,19 @@ export const editToml = (text: string, operations: ReadonlyArray<TomlOperation>)
           expected = deleteIn(expected, operation.path);
         }
       }
-      if (!deepEqual(pruneEmpty(parse(result)), pruneEmpty(expected))) fail("A TOML edit would change unowned content; edit this file manually.");
+      if (!deepEqual(pruneEmpty(parse(result)), pruneEmpty(expected)))
+        fail("A TOML edit would change unowned content; edit this file manually.");
       return result;
     },
-    catch: error => error instanceof ConfigEditError ? error : new ConfigEditError({ message: "Could not edit the TOML file." }),
+    catch: error =>
+      error instanceof ConfigEditError
+        ? error
+        : new ConfigEditError({ message: "Could not edit the TOML file." }),
   });
 
 /** Parse TOML text, failing without echoing its contents. */
 export const parseToml = (text: string): Effect.Effect<Record<string, unknown>, ConfigEditError> =>
-  Effect.try({ try: () => parse(text) as Record<string, unknown>, catch: error => error as ConfigEditError });
+  Effect.try({
+    try: () => parse(text) as Record<string, unknown>,
+    catch: error => error as ConfigEditError,
+  });

@@ -9,23 +9,49 @@
  * Every result is parsed and compared with the expected document.
  */
 import { Effect } from "effect";
-import { ConfigEditError, deepEqual, deleteIn, fail, getIn, lineEnding, pruneEmpty, setIn } from "./shared.js";
+import {
+  ConfigEditError,
+  deepEqual,
+  deleteIn,
+  fail,
+  getIn,
+  lineEnding,
+  pruneEmpty,
+  setIn,
+} from "./shared.js";
 
 export type JsonPath = ReadonlyArray<string | number>;
 export type JsonOperation =
   | { readonly op: "set"; readonly path: JsonPath; readonly value: unknown }
   | { readonly op: "delete"; readonly path: JsonPath };
 
-interface Member { readonly key: string; readonly keyStart: number; readonly keyEnd: number; readonly value: Node }
+interface Member {
+  readonly key: string;
+  readonly keyStart: number;
+  readonly keyEnd: number;
+  readonly value: Node;
+}
 type Node =
-  | { readonly type: "object"; readonly start: number; readonly end: number; readonly members: ReadonlyArray<Member> }
-  | { readonly type: "array"; readonly start: number; readonly end: number; readonly items: ReadonlyArray<Node> }
+  | {
+      readonly type: "object";
+      readonly start: number;
+      readonly end: number;
+      readonly members: ReadonlyArray<Member>;
+    }
+  | {
+      readonly type: "array";
+      readonly start: number;
+      readonly end: number;
+      readonly items: ReadonlyArray<Node>;
+    }
   | { readonly type: "scalar"; readonly start: number; readonly end: number };
 
 function parseTree(text: string): Node {
   let index = 0;
   const invalid = (): never => fail("The JSON file could not be parsed; inspect it locally.");
-  const space = () => { while (index < text.length && " \t\r\n".includes(text[index]!)) index++; };
+  const space = () => {
+    while (index < text.length && " \t\r\n".includes(text[index]!)) index++;
+  };
   const string = () => {
     const start = index++;
     while (text[index] !== '"') {
@@ -43,7 +69,10 @@ function parseTree(text: string): Node {
       index++;
       const members: Member[] = [];
       space();
-      if (text[index] === "}") { index++; return { type: "object", start, end: index, members }; }
+      if (text[index] === "}") {
+        index++;
+        return { type: "object", start, end: index, members };
+      }
       while (true) {
         space();
         if (text[index] !== '"') invalid();
@@ -53,8 +82,14 @@ function parseTree(text: string): Node {
         const item = value();
         members.push({ key: key.value, keyStart: key.start, keyEnd: key.end, value: item });
         space();
-        if (text[index] === ",") { index++; continue; }
-        if (text[index] === "}") { index++; return { type: "object", start, end: index, members }; }
+        if (text[index] === ",") {
+          index++;
+          continue;
+        }
+        if (text[index] === "}") {
+          index++;
+          return { type: "object", start, end: index, members };
+        }
         invalid();
       }
     }
@@ -62,17 +97,31 @@ function parseTree(text: string): Node {
       index++;
       const items: Node[] = [];
       space();
-      if (text[index] === "]") { index++; return { type: "array", start, end: index, items }; }
+      if (text[index] === "]") {
+        index++;
+        return { type: "array", start, end: index, items };
+      }
       while (true) {
         items.push(value());
         space();
-        if (text[index] === ",") { index++; continue; }
-        if (text[index] === "]") { index++; return { type: "array", start, end: index, items }; }
+        if (text[index] === ",") {
+          index++;
+          continue;
+        }
+        if (text[index] === "]") {
+          index++;
+          return { type: "array", start, end: index, items };
+        }
         invalid();
       }
     }
-    if (char === '"') { string(); return { type: "scalar", start, end: index }; }
-    const match = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(index, index + 400));
+    if (char === '"') {
+      string();
+      return { type: "scalar", start, end: index };
+    }
+    const match = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(
+      text.slice(index, index + 400),
+    );
     if (!match) invalid();
     index += match![0].length;
     return { type: "scalar", start, end: index };
@@ -91,18 +140,40 @@ const parse = (text: string): unknown => {
   }
 };
 
-interface Style { readonly unit: string; readonly eol: string; readonly multiline: boolean }
+interface Style {
+  readonly unit: string;
+  readonly eol: string;
+  readonly multiline: boolean;
+}
 
 function style(text: string, root: Node): Style {
   const indented = /\n([ \t]+)\S/.exec(text);
   const containers: Node[] = [];
   const walk = (node: Node) => {
-    if (node.type === "object") { if (node.members.length) containers.push(node); node.members.forEach(member => walk(member.value)); }
-    if (node.type === "array") { if (node.items.length) containers.push(node); node.items.forEach(walk); }
+    if (node.type === "object") {
+      if (node.members.length) containers.push(node);
+      node.members.forEach(member => walk(member.value));
+    }
+    if (node.type === "array") {
+      if (node.items.length) containers.push(node);
+      node.items.forEach(walk);
+    }
   };
   walk(root);
-  const multiline = containers.length === 0 || containers.some(node => text.slice(node.start, node.end).includes("\n"));
-  return { unit: indented ? indented[1]!.startsWith("\t") ? "\t" : indented[1]!.length >= 2 ? " ".repeat(Math.min(indented[1]!.length, 8)) : "  " : "  ", eol: lineEnding(text), multiline };
+  const multiline =
+    containers.length === 0 ||
+    containers.some(node => text.slice(node.start, node.end).includes("\n"));
+  return {
+    unit: indented
+      ? indented[1]!.startsWith("\t")
+        ? "\t"
+        : indented[1]!.length >= 2
+          ? " ".repeat(Math.min(indented[1]!.length, 8))
+          : "  "
+      : "  ",
+    eol: lineEnding(text),
+    multiline,
+  };
 }
 
 const lineIndent = (text: string, offset: number) => {
@@ -111,26 +182,34 @@ const lineIndent = (text: string, offset: number) => {
 };
 
 const serialize = (value: unknown, format: Style, indent: string) => {
-  if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) return fail("Only JSON values can be written.");
+  if (value === undefined || (typeof value === "number" && !Number.isFinite(value)))
+    return fail("Only JSON values can be written.");
   if (!format.multiline) return JSON.stringify(value);
-  return JSON.stringify(value, null, format.unit).split("\n").join(format.eol + indent);
+  return JSON.stringify(value, null, format.unit)
+    .split("\n")
+    .join(format.eol + indent);
 };
 
-const splice = (text: string, start: number, end: number, insert: string) => text.slice(0, start) + insert + text.slice(end);
+const splice = (text: string, start: number, end: number, insert: string) =>
+  text.slice(0, start) + insert + text.slice(end);
 
 function locate(root: Node, path: JsonPath) {
   let node = root;
   for (const [depth, segment] of path.entries()) {
     if (node.type === "object" && typeof segment === "string") {
       const matches = node.members.filter(member => member.key === segment);
-      if (matches.length > 1) fail(`Duplicate JSON key ${JSON.stringify(segment)}; edit this file manually.`);
+      if (matches.length > 1)
+        fail(`Duplicate JSON key ${JSON.stringify(segment)}; edit this file manually.`);
       if (!matches.length) return { node, missing: path.slice(depth) };
       node = matches[0]!.value;
     } else if (node.type === "array" && typeof segment === "number") {
-      if (!Number.isInteger(segment) || segment < 0 || segment >= node.items.length) return fail("A JSON array index is out of range.");
+      if (!Number.isInteger(segment) || segment < 0 || segment >= node.items.length)
+        return fail("A JSON array index is out of range.");
       node = node.items[segment]!;
     } else {
-      return fail(`${path.slice(0, depth).join(".") || "The document"} is not a JSON ${typeof segment === "string" ? "object" : "array"}.`);
+      return fail(
+        `${path.slice(0, depth).join(".") || "The document"} is not a JSON ${typeof segment === "string" ? "object" : "array"}.`,
+      );
     }
   }
   return { node, missing: [] as JsonPath };
@@ -140,8 +219,15 @@ function applySet(text: string, path: JsonPath, value: unknown): string {
   const root = parseTree(text);
   const format = style(text, root);
   const { node, missing } = locate(root, path);
-  if (!missing.length) return splice(text, node.start, node.end, serialize(value, format, lineIndent(text, node.start)));
-  if (node.type !== "object" || typeof missing[0] !== "string") return fail("A missing JSON container must be an object.");
+  if (!missing.length)
+    return splice(
+      text,
+      node.start,
+      node.end,
+      serialize(value, format, lineIndent(text, node.start)),
+    );
+  if (node.type !== "object" || typeof missing[0] !== "string")
+    return fail("A missing JSON container must be an object.");
   const nested = missing.slice(1).reduceRight<unknown>((inner, segment) => {
     if (typeof segment !== "string") return fail("A missing JSON container must be an object.");
     return { [segment]: inner };
@@ -159,29 +245,44 @@ function applySet(text: string, path: JsonPath, value: unknown): string {
   const colon = text.slice(last.keyEnd, last.value.start);
   const opening = text.slice(node.start + 1, last.keyStart);
   // A single-line object with one member: follow its colon spacing (`"a": 1` -> `, "b": 2`).
-  const separator = node.members.length > 1
-    ? text.slice(text.indexOf(",", node.members.at(-2)!.value.end) + 1, last.keyStart)
-    : opening.includes("\n") ? opening : colon.includes(" ") ? " " : "";
+  const separator =
+    node.members.length > 1
+      ? text.slice(text.indexOf(",", node.members.at(-2)!.value.end) + 1, last.keyStart)
+      : opening.includes("\n")
+        ? opening
+        : colon.includes(" ")
+          ? " "
+          : "";
   const indent = separator.includes("\n") ? lineIndent(text, last.keyStart) : "";
-  return splice(text, last.value.end, last.value.end, `,${separator}${key}${colon}${serialize(nested, format, indent)}`);
+  return splice(
+    text,
+    last.value.end,
+    last.value.end,
+    `,${separator}${key}${colon}${serialize(nested, format, indent)}`,
+  );
 }
 
 function applyDelete(text: string, path: JsonPath): string {
   const root = parseTree(text);
   const parent = locate(root, path.slice(0, -1));
   const key = path.at(-1);
-  if (parent.missing.length || parent.node.type !== "object" || typeof key !== "string") return text;
+  if (parent.missing.length || parent.node.type !== "object" || typeof key !== "string")
+    return text;
   const members = parent.node.members;
   const index = members.findIndex(member => member.key === key);
   if (index < 0) return text;
-  if (members.filter(member => member.key === key).length > 1) return fail(`Duplicate JSON key ${JSON.stringify(key)}; edit this file manually.`);
+  if (members.filter(member => member.key === key).length > 1)
+    return fail(`Duplicate JSON key ${JSON.stringify(key)}; edit this file manually.`);
   if (members.length === 1) return splice(text, parent.node.start, parent.node.end, "{}");
   if (index === 0) return splice(text, members[0]!.keyStart, members[1]!.keyStart, "");
   return splice(text, members[index - 1]!.value.end, members[index]!.value.end, "");
 }
 
 /** Apply operations to JSON text; unchanged values leave the text byte-identical. */
-export const editJson = (text: string, operations: ReadonlyArray<JsonOperation>): Effect.Effect<string, ConfigEditError> =>
+export const editJson = (
+  text: string,
+  operations: ReadonlyArray<JsonOperation>,
+): Effect.Effect<string, ConfigEditError> =>
   Effect.try({
     try: () => {
       let expected = parse(text);
@@ -198,10 +299,14 @@ export const editJson = (text: string, operations: ReadonlyArray<JsonOperation>)
           expected = deleteIn(expected, operation.path);
         }
       }
-      if (!deepEqual(pruneEmpty(parse(result)), pruneEmpty(expected))) fail("A JSON edit would change unowned content; edit this file manually.");
+      if (!deepEqual(pruneEmpty(parse(result)), pruneEmpty(expected)))
+        fail("A JSON edit would change unowned content; edit this file manually.");
       return result;
     },
-    catch: error => error instanceof ConfigEditError ? error : new ConfigEditError({ message: "Could not edit the JSON file." }),
+    catch: error =>
+      error instanceof ConfigEditError
+        ? error
+        : new ConfigEditError({ message: "Could not edit the JSON file." }),
   });
 
 export const parseJson = (text: string): Effect.Effect<unknown, ConfigEditError> =>

@@ -1,8 +1,8 @@
 // Builds the standalone `machines` executable for each release target with
 // `bun build --compile`, then packs each into a release archive.
 //
-//   bun run build                 # every target
-//   bun run build darwin-arm64    # only the named targets
+//   vp run build                 # every target
+//   vp run build darwin-arm64    # only the named targets
 //
 // Output in dist/: machines-<os>-<arch> (the executable) and
 // machines-<version>-<os>-<arch>.tar.gz (holding a single `machines`), plus
@@ -20,12 +20,15 @@ const targets = {
 } as const;
 type Target = keyof typeof targets;
 
-class BuildFailure extends Schema.TaggedError<BuildFailure, { readonly brand: unique symbol }>()("BuildFailure", {
-  message: Schema.String,
-  exitCode: Schema.Literals([1, 2]),
-}) {}
+class BuildFailure extends Schema.TaggedError<BuildFailure, { readonly brand: unique symbol }>()(
+  "BuildFailure",
+  {
+    message: Schema.String,
+    exitCode: Schema.Literals([1, 2]),
+  },
+) {}
 
-const build = Effect.fn("release.build")(function*(requested: string[]) {
+const build = Effect.fn("release.build")(function* (requested: string[]) {
   const unknown = requested.filter(name => !Object.hasOwn(targets, name));
   if (unknown.length > 0) {
     return yield* new BuildFailure({
@@ -40,14 +43,23 @@ const build = Effect.fn("release.build")(function*(requested: string[]) {
   const root = paths.join(import.meta.dir, "..");
   const dist = paths.join(root, "dist");
 
-  const run = Effect.fn("release.command")(function*(executable: string, args: string[]) {
+  const run = Effect.fn("release.command")(function* (executable: string, args: string[]) {
     // COPYFILE_DISABLE and --no-xattrs keep macOS metadata out of the archives.
-    const code = yield* spawner.exitCode(ChildProcess.make(executable, args, {
-      cwd: root, extendEnv: true, env: { COPYFILE_DISABLE: "1" },
-      stdin: "inherit", stdout: "inherit", stderr: "inherit",
-    }));
+    const code = yield* spawner.exitCode(
+      ChildProcess.make(executable, args, {
+        cwd: root,
+        extendEnv: true,
+        env: { COPYFILE_DISABLE: "1" },
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      }),
+    );
     if (code !== 0) {
-      return yield* new BuildFailure({ message: `Failed (${code}): ${[executable, ...args].join(" ")}`, exitCode: 1 });
+      return yield* new BuildFailure({
+        message: `Failed (${code}): ${[executable, ...args].join(" ")}`,
+        exitCode: 1,
+      });
     }
   });
 
@@ -57,30 +69,44 @@ const build = Effect.fn("release.build")(function*(requested: string[]) {
   for (const name of selected) {
     const executable = paths.join(dist, `machines-${name}`);
     yield* run(process.execPath, [
-      "build", "packages/cli/src/main.ts", "--compile", `--target=${targets[name]}`,
+      "build",
+      "packages/cli/src/main.ts",
+      "--compile",
+      `--target=${targets[name]}`,
       // The executable runs in the user's folders: don't read their .env or bunfig.toml.
-      "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--outfile", executable,
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
+      "--outfile",
+      executable,
     ]);
     const archive = `machines-${version}-${name}.tar.gz`;
     const destination = paths.join(dist, archive);
-    yield* Effect.scoped(Effect.gen(function*() {
-      const stage = yield* fs.makeTempDirectoryScoped({ prefix: "machines-stage-" });
-      const staged = paths.join(stage, "machines");
-      yield* fs.copyFile(executable, staged);
-      yield* fs.chmod(staged, 0o755);
-      yield* run("tar", ["--no-xattrs", "-czf", destination, "-C", stage, "machines"]);
-    }));
-    const hash = createHash("sha256").update(yield* fs.readFile(destination)).digest("hex");
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const stage = yield* fs.makeTempDirectoryScoped({ prefix: "machines-stage-" });
+        const staged = paths.join(stage, "machines");
+        yield* fs.copyFile(executable, staged);
+        yield* fs.chmod(staged, 0o755);
+        yield* run("tar", ["--no-xattrs", "-czf", destination, "-C", stage, "machines"]);
+      }),
+    );
+    const hash = createHash("sha256")
+      .update(yield* fs.readFile(destination))
+      .digest("hex");
     sums.push(`${hash}  ${archive}`);
   }
   yield* fs.writeFileString(paths.join(dist, "SHA256SUMS"), `${sums.join("\n")}\n`);
   yield* Console.log(`Built machines ${version} for ${selected.join(", ")} in dist/.`);
 });
 
-BunRuntime.runMain(build(process.argv.slice(2)).pipe(
-  Effect.catchTag("BuildFailure", error => Effect.gen(function*() {
-    yield* Console.error(error.message);
-    process.exitCode = error.exitCode;
-  })),
-  Effect.provide(BunServices.layer),
-));
+BunRuntime.runMain(
+  build(process.argv.slice(2)).pipe(
+    Effect.catchTag("BuildFailure", error =>
+      Effect.gen(function* () {
+        yield* Console.error(error.message);
+        process.exitCode = error.exitCode;
+      }),
+    ),
+    Effect.provide(BunServices.layer),
+  ),
+);

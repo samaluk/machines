@@ -1,5 +1,12 @@
 import {
-  defineModule, htmlBlockMarkers, miseBlockMarkers, Refusal, selectHomes, unmatchedSelectors, writeBlock, type HarnessHome,
+  defineModule,
+  htmlBlockMarkers,
+  miseBlockMarkers,
+  Refusal,
+  selectHomes,
+  unmatchedSelectors,
+  writeBlock,
+  type HarnessHome,
 } from "@machines/core";
 import { Effect, FileSystem, Path, Schema } from "effect";
 
@@ -9,7 +16,9 @@ const MODULE = "cli-guidance";
  * The global instruction file a harness loads. Codex and Pi prefer a nonempty
  * `AGENTS.override.md` over `AGENTS.md`.
  */
-const INSTRUCTIONS: Readonly<Record<string, { readonly file: string; readonly override?: string }>> = {
+const INSTRUCTIONS: Readonly<
+  Record<string, { readonly file: string; readonly override?: string }>
+> = {
   codex: { file: "AGENTS.md", override: "AGENTS.override.md" },
   pi: { file: "AGENTS.md", override: "AGENTS.override.md" },
   claude: { file: "CLAUDE.md" },
@@ -27,7 +36,7 @@ const Block = Schema.Struct({
   markers: Schema.optionalKey(Schema.Literals(["mise", "html"])),
 });
 
-const instructionFile = Effect.fn("cliGuidance.instructionFile")(function*(home: HarnessHome) {
+const instructionFile = Effect.fn("cliGuidance.instructionFile")(function* (home: HarnessHome) {
   const fs = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const target = INSTRUCTIONS[home.harness]!;
@@ -47,24 +56,32 @@ const instructionFile = Effect.fn("cliGuidance.instructionFile")(function*(home:
 export const cliGuidance = defineModule({
   name: MODULE,
   options: Schema.Struct({ blocks: Schema.NonEmptyArray(Block) }),
-  plan: (options, { files, homes, expand }) => Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem;
-    for (const block of options.blocks) {
-      const unmatched = unmatchedSelectors(homes, block.homes);
-      if (unmatched.length) return yield* new Refusal({ message: `${MODULE}: no declared home matches ${unmatched.join(", ")}.` });
-      const body = yield* files.readText(expand(block.source));
-      if (body === null) return yield* new Refusal({ message: `${MODULE}: the source for ${block.id} does not exist.` });
-      const markers = block.markers === "html" ? htmlBlockMarkers(block.id) : miseBlockMarkers(block.id);
-      for (const home of selectHomes(homes, block.homes, Object.keys(INSTRUCTIONS))) {
-        const directory = yield* fs.stat(home.path).pipe(Effect.option);
-        if (directory._tag === "None" || directory.value.type !== "Directory") {
-          files.note(MODULE, home.id, "skipped", "home does not exist");
-          continue;
+  plan: (options, { files, homes, expand }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      for (const block of options.blocks) {
+        const unmatched = unmatchedSelectors(homes, block.homes);
+        if (unmatched.length)
+          return yield* new Refusal({
+            message: `${MODULE}: no declared home matches ${unmatched.join(", ")}.`,
+          });
+        const body = yield* files.readText(expand(block.source));
+        if (body === null)
+          return yield* new Refusal({
+            message: `${MODULE}: the source for ${block.id} does not exist.`,
+          });
+        const markers =
+          block.markers === "html" ? htmlBlockMarkers(block.id) : miseBlockMarkers(block.id);
+        for (const home of selectHomes(homes, block.homes, Object.keys(INSTRUCTIONS))) {
+          const directory = yield* fs.stat(home.path).pipe(Effect.option);
+          if (directory._tag === "None" || directory.value.type !== "Directory") {
+            files.note(MODULE, home.id, "skipped", "home does not exist");
+            continue;
+          }
+          const target = yield* instructionFile(home);
+          const after = yield* writeBlock(yield* files.readText(target), markers, body);
+          yield* files.propose(MODULE, target, after, `${block.id} block`);
         }
-        const target = yield* instructionFile(home);
-        const after = yield* writeBlock(yield* files.readText(target), markers, body);
-        yield* files.propose(MODULE, target, after, `${block.id} block`);
       }
-    }
-  }),
+    }),
 });

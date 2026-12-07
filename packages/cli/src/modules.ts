@@ -10,4 +10,15 @@ import { skillHome } from "@machines/module-skill-home";
 import { t3 } from "@machines/module-t3";
 
 /** First-party modules built into the binary; a config enables them by name. */
-export const modules = [t3, skillHome, cpa, codex, claude, executor, cliGuidance, cliproxyapiDiscovery, opencodeService, hex] as const;
+export const modules = [
+  t3,
+  skillHome,
+  cpa,
+  codex,
+  claude,
+  executor,
+  cliGuidance,
+  cliproxyapiDiscovery,
+  opencodeService,
+  hex,
+] as const;
