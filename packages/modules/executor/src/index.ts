@@ -39,7 +39,12 @@ const Uuid = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
 );
 const Context = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/));
-/** Approval modes Executor Connect can preselect when a client first authorizes. */
+/**
+ * Approval modes Executor Connect can preselect when a client first authorizes. Executor
+ * preselects Automatic when the URL has no `elicitation_mode`, and its authorization
+ * server rejects `elicitation_mode=automatic` as an unconfigured resource, so Automatic
+ * is written as the bare connection URL.
+ */
 export const Elicitation = Schema.Literals(["automatic", "browser"]);
 type Elicitation = typeof Elicitation.Type;
 const DEFAULT_ELICITATION: Elicitation = "automatic";
@@ -111,7 +116,7 @@ export const serverUrl = (
 ) =>
   `${options.origin}/mcp?${new URLSearchParams({
     connection: options.connections[context]!,
-    elicitation_mode: mode,
+    ...(mode === "automatic" ? {} : { elicitation_mode: mode }),
   })}`;
 
 /**
@@ -209,7 +214,8 @@ const planHome = Effect.fn("executor.planHome")(function* (
     .filter(name => !wantedNames.includes(name));
   /**
    * Retained servers keep their exact URL string (a client may key its sign-in by it)
-   * unless a declared mode differs; notes cover those declared changes.
+   * unless a declared mode differs or the URL spells Automatic as an explicit parameter,
+   * which Executor cannot authorize; notes cover declared mode changes.
    */
   const project = (
     existing: ReadonlyMap<string, { readonly url: string; readonly mode: string | null }>,
@@ -217,18 +223,22 @@ const planHome = Effect.fn("executor.planHome")(function* (
     contexts.map(context => {
       const name = serverName(context);
       const previous = existing.get(name);
-      const current = previous?.mode;
+      const current = previous ? (previous.mode ?? "automatic") : undefined;
+      const canonical = previous?.mode !== "automatic";
       const declared = options.elicitation;
-      if (previous && (declared === undefined || current === declared))
+      if (previous && canonical && (declared === undefined || current === declared))
         return [name, previous.url] as const;
-      if (declared && previous)
+      if (declared && current !== undefined && current !== declared)
         files.note(
           MODULE,
           home.id,
           "reauthorize",
-          `${name} now preselects ${declared} (was ${current ?? "unset"}); its grant keeps the mode it was approved with until you revoke it in Executor under Connections → Connected agents and sign in again`,
+          `${name} now preselects ${declared} (was ${current}); its grant keeps the mode it was approved with until you revoke it in Executor under Connections → Connected agents and sign in again`,
         );
-      return [name, serverUrl(options, context, declared ?? DEFAULT_ELICITATION)] as const;
+      return [
+        name,
+        serverUrl(options, context, declared ?? current ?? DEFAULT_ELICITATION),
+      ] as const;
     });
   let after: string;
   if (native.format === "toml") {

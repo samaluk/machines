@@ -149,7 +149,8 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
 });
 
 test("new registrations default to automatic, a declared mode is kept, unknown modes refuse", () => {
-  expect(new URL(url("work")).searchParams.get("elicitation_mode")).toBe("automatic");
+  // Executor preselects Automatic for a bare URL and cannot authorize an explicit automatic.
+  expect(url("work")).toBe(`${declaration.origin}/mcp?connection=${declaration.connections.work}`);
   expect(new URL(browserUrl("work")).searchParams.get("elicitation_mode")).toBe("browser");
   expect(() =>
     Schema.decodeUnknownSync(executor.options)({ ...options, elicitation: "silent" }),
@@ -173,13 +174,13 @@ test("an omitted mode never rewrites an existing URL, so URL-keyed sign-ins surv
     readFileSync(join(root, `${profiles}/personal/codex/config.toml`), "utf8"),
   ) as { mcp_servers: Record<string, { url: string }> };
   expect(modeOf(personal.mcp_servers["executor-work"]!.url)).toBeNull();
-  expect(modeOf(personal.mcp_servers["executor-university"]!.url)).toBe("automatic");
+  expect(personal.mcp_servers["executor-university"]!.url).toBe(url("university"));
   expect((await run(computePlan(installation(root)))).changes).toEqual([]);
 });
 
 test("a validated URL whose mode already matches is kept byte for byte", async () => {
-  const reordered = `${declaration.origin}/mcp?elicitation_mode=automatic&connection=${declaration.connections.work}`;
-  for (const overrides of [{}, { elicitation: "automatic" as const }]) {
+  const reordered = `${declaration.origin}/mcp?elicitation_mode=browser&connection=${declaration.connections.work}`;
+  for (const overrides of [{}, { elicitation: "browser" as const }]) {
     const root = make();
     writeFileSync(
       workClaude(root),
@@ -187,6 +188,24 @@ test("a validated URL whose mode already matches is kept byte for byte", async (
     );
     const plan = await run(computePlan(installation(root, overrides)));
     expect(plan.changes.map(change => change.path)).not.toContain(workClaude(root));
+    expect(plan.notes.filter(note => note.target === "work/claude")).toEqual([]);
+  }
+});
+
+test("an explicit automatic parameter, which Executor cannot authorize, becomes the bare URL", async () => {
+  const explicit = `${declaration.origin}/mcp?connection=${declaration.connections.work}&elicitation_mode=automatic`;
+  for (const overrides of [{}, { elicitation: "automatic" as const }]) {
+    const root = make();
+    writeFileSync(
+      workClaude(root),
+      json({ mcpServers: { "executor-work": { type: "http", url: explicit } } }),
+    );
+    const plan = await run(computePlan(installation(root, overrides)));
+    const after = JSON.parse(
+      Buffer.from(plan.changes.find(change => change.path === workClaude(root))!.after).toString(),
+    );
+    expect(after.mcpServers["executor-work"].url).toBe(url("work"));
+    // The mode is unchanged, so there is no grant to migrate.
     expect(plan.notes.filter(note => note.target === "work/claude")).toEqual([]);
   }
 });
@@ -199,7 +218,7 @@ test("a declared mode converges in one apply, notes only rewritten servers, and 
   const after = JSON.parse(
     Buffer.from(plan.changes.find(change => change.path === work)!.after).toString(),
   );
-  expect(modeOf(after.mcpServers["executor-work"].url)).toBe("automatic");
+  expect(after.mcpServers["executor-work"].url).toBe(url("work"));
   const notes = plan.notes.filter(note => note.state === "reauthorize");
   expect(notes).toContainEqual({
     module: "executor",
@@ -209,13 +228,12 @@ test("a declared mode converges in one apply, notes only rewritten servers, and 
       /^executor-work now preselects automatic \(was browser\);.*Connections → Connected agents/,
     ),
   });
-  // A parameterless legacy URL is a rewrite too.
-  expect(notes).toContainEqual(
-    expect.objectContaining({
-      target: "personal/codex",
-      detail: expect.stringContaining("was unset"),
-    }),
-  );
+  // A parameterless legacy URL already preselects Automatic: no rewrite, no note.
+  expect(
+    notes.filter(
+      note => note.target === "personal/codex" && note.detail?.startsWith("executor-work"),
+    ),
+  ).toEqual([]);
   // executor-personal is removed from work homes in the same plan: no instruction for it.
   expect(
     notes.filter(
@@ -229,7 +247,7 @@ test("a declared mode converges in one apply, notes only rewritten servers, and 
   expect(second.notes.filter(note => note.state === "reauthorize")).toEqual([]);
 
   // A writer that restores the old mode is drift the next plan rewrites.
-  writeFileSync(work, readFileSync(work, "utf8").replaceAll("automatic", "browser"));
+  writeFileSync(work, readFileSync(work, "utf8").replace(url("work"), browserUrl("work")));
   const drift = await run(computePlan(automatic));
   expect(drift.changes.map(change => change.path)).toEqual([work]);
 });
