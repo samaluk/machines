@@ -9,7 +9,7 @@ import {
   systemdScheduleCheck, toolsCheck, type HostSnapshot, type Report,
 } from "./checks.js";
 import { notify, selectLocal } from "./command.js";
-import { collectPeer } from "./probe.js";
+import { collectLocal, collectPeer } from "./probe.js";
 import { renderHtml, renderText } from "./render.js";
 
 const NOW = new Date("2026-11-24T03:00:00Z");
@@ -17,6 +17,7 @@ const minutesAgo = (minutes: number) => new Date(NOW.getTime() - minutes * 60_00
 const origin = { url: "https://example.invalid/history.git", branch: "main" };
 const healthyHistory = {
   enabled: true, watcher: "running",
+  unsaved: [],
   sync: { origin: origin.url, branch: "main", last_fetch: minutesAgo(5), declarations_changed: false },
   health: { watcher: { last_reconcile: minutesAgo(2) } },
 };
@@ -36,6 +37,10 @@ test("apply needs a fresh successful run and explains how to fix failures", () =
   expect(failed.state).toBe("attention");
   expect(failed.fix).toContain("mise -C ~ tasks log environment-install");
   expect(applyCheck([{ started_at: minutesAgo(90), status: "ok", exit_code: 0 }], NOW, "x").state).toBe("attention");
+  expect(applyCheck([
+    { started_at: "2026-11-24T02:50:00Z", status: "ok", exit_code: 0 },
+    { started_at: "2026-11-23T21:55:00-05:00", status: "failed", exit_code: 1 },
+  ], NOW, "x").state).toBe("attention");
   expect(applyCheck([], NOW, "x").state).toBe("unknown");
   expect(() => applyCheck([{ started_at: minutesAgo(-60), status: "ok", exit_code: 0 }], NOW, "x")).toThrow();
 });
@@ -51,7 +56,11 @@ test("sync reports each native problem with a specific fix", () => {
   const empty = { ...healthyHistory, unsaved: [], sync: { ...healthyHistory.sync, conflicts: [], pending_applications: [] },
     health: { watcher: { ...healthyHistory.health.watcher, consecutive_failures: 0, degraded: [] } } };
   expect(syncCheck(empty, NOW, origin).state).toBe("ok");
-  expect(syncCheck({ ...empty, sync: { ...empty.sync, conflicts: ["a"] } }, NOW, origin).detail).toContain("sync conflicts");
+  expect(syncCheck({ ...empty, sync: { ...empty.sync, conflicts: [["a", "both modified"]] } }, NOW, origin).detail).toContain("sync conflicts");
+  const unverified = syncCheck({ ...healthyHistory, unsaved: null, sync: { ...healthyHistory.sync, conflicts: [["a", "both modified"]] } }, NOW, origin);
+  expect(unverified.state).toBe("attention");
+  expect(unverified.detail).toContain("sync conflicts");
+  expect(unverified.detail).toContain("tracked changes unverified");
   const stale = syncCheck({ enabled: true, watcher: "stopped", sync: {} }, NOW);
   expect(stale.detail).toContain("history watcher not running");
   expect(stale.fix.split("\n").length).toBeGreaterThan(1);
@@ -68,9 +77,9 @@ test("declaration reminders are informational and never mask problems", () => {
 });
 
 test("dotfile drift, missing tools, full disks and scheduler state", () => {
-  expect(dotfilesCheck({ files: [{ state: "applied" }, { state: "modified" }], orphaned: [1] }).detail).toBe("2 entries need inspection");
+  expect(dotfilesCheck({ files: [{ state: "applied" }, { state: "modified" }], edits: [], orphaned: [1] }).detail).toBe("2 entries need inspection");
   expect(toolsCheck({ a: [{ installed: true }], b: [{ installed: false }] }).state).toBe("attention");
-  expect(() => toolsCheck({})).toThrow();
+  expect(toolsCheck({}).state).toBe("unknown");
   expect(diskCheck("Disk", 90, 80, 85, "darwin").fix).toContain("mise -C ~ prune --dry-run");
   expect(diskCheck("Disk", 50, 400, 85, "linux").state).toBe("ok");
   expect(parseDf("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 900000 100000 90% /\n")).toEqual({ percent: 90, freeGib: 0 });
@@ -86,6 +95,46 @@ test("the local host is the one declared for this operating system", () => {
   const options = { applyTask: "x", hosts: [{ name: "mac", os: "darwin" as const }, { name: "deb", os: "linux" as const, ssh: "deb" }] };
   expect(selectLocal(options, "darwin")?.name).toBe("mac");
   expect(selectLocal(options, "linux")?.name).toBe("deb");
+});
+
+test("a shared config distinguishes hosts on the same OS by their hostname", () => {
+  const first = { name: "First Mac", os: "darwin" as const, hostname: "first.local" };
+  const second = { name: "Second Mac", os: "darwin" as const, hostname: "second.local", ssh: "second" };
+  const options = { applyTask: "demo", hosts: [first, second] };
+  expect(selectLocal(options, "darwin", "first.local")).toBe(first);
+  expect(selectLocal(options, "darwin", "second.local")).toBe(second);
+  expect(selectLocal(options, "darwin", "other.local")).toBeUndefined();
+  expect(selectLocal({ ...options, hosts: [first, { ...second, hostname: first.hostname }] }, "darwin", first.hostname)).toBeUndefined();
+});
+
+test("local status decodes native replies before declaring checks healthy", async () => {
+  const home = temp();
+  const mise = join(home, "mise");
+  // The fixture serves the same native command arguments as the real mise runner.
+  writeFileSync(mise, '#!/bin/sh\ncase "$3" in\n  ls|dot|tasks) cat "$0.$3.json" ;;\n  *) echo "mise 2026.11.12" ;;\nesac\n', { mode: 0o755 });
+  const host = { name: "fixture", os: "darwin" as const };
+  const context = { home, mise, expand: (path: string) => path, now: () => NOW };
+  const run = () => Effect.runPromise(collectLocal({ applyTask: "demo", hosts: [host], origin }, host, context).pipe(
+    Effect.provide(BunServices.layer),
+  ));
+  writeFileSync(`${mise}.ls.json`, JSON.stringify({ jq: null }));
+  writeFileSync(`${mise}.dot.json`, JSON.stringify({
+    files: [], edits: [], history: { ...healthyHistory, sync: { ...healthyHistory.sync, conflicts: false } },
+  }));
+  writeFileSync(`${mise}.tasks.json`, JSON.stringify([
+    { started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 },
+    { started_at: "!", status: "failed", exit_code: 1, duration_ms: 100 },
+  ]));
+  const malformed = await run();
+  expect(malformed.checks.filter(check => check.state === "unknown").map(check => check.name)).toEqual(["Apply", "Sync/dotfiles", "Tools"]);
+  writeFileSync(`${mise}.ls.json`, JSON.stringify({ jq: [{ installed: true, version: "1.7.1" }] }));
+  writeFileSync(`${mise}.tasks.json`, JSON.stringify([{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 }]));
+  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: { ...healthyHistory, unsaved: null }, files: [], edits: [] }));
+  expect((await run()).checks.find(check => check.name === "Sync")).toMatchObject({
+    state: "attention", detail: "tracked changes unverified",
+  });
+  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: healthyHistory, files: [], edits: [] }));
+  expect((await run()).checks.every(check => check.state === "ok")).toBe(true);
 });
 
 test("dashboard escapes data, leads with what to fix and focuses #attention", () => {

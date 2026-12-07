@@ -212,6 +212,34 @@ named `scopes` (a map of names to comma-separated mise parts) and
 are explicit alternatives. Existing launchers can still supply `parts` as
 their default. Every apply requires `--yes` and returns the native exit code.
 
+## Inspect machine health
+
+`machines status` reads `[status]` from your Machines config. Set
+`applyTask` to the mise task that applies your setup and declare each
+machine under `[[status.hosts]]`. With a single entry for an OS, a hostname
+is optional. For multiple machines on the same OS, set each entry's
+`hostname` to the exact output of `hostname` on that machine. The optional
+`ssh` field tells peers how to reach it.
+
+```toml
+[status]
+applyTask = "environment-install"
+
+[[status.hosts]]
+name = "Laptop"
+os = "darwin"
+hostname = "laptop.local"
+ssh = "laptop"
+
+[[status.hosts]]
+name = "Desktop"
+os = "darwin"
+hostname = "desktop.local"
+ssh = "desktop"
+```
+
+Use `machines status --local` to check only the current host.
+
 ## Preview Codex features
 
 In your installation, create a TOML policy with only the boolean flags you

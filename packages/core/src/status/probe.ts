@@ -3,8 +3,8 @@ import { Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess } from "effect/process";
 import { capture } from "../process.js";
 import {
-  applyCheck, check, declarationsCheck, diskCheck, dotfilesCheck, HostSnapshot, launchdScheduleCheck, parseDf, syncCheck,
-  systemdScheduleCheck, toolsCheck, type ApplyRecord, type Check, type DotHistory, type DotStatus,
+  ApplyRecord, applyCheck, check, declarationsCheck, diskCheck, DotStatus, dotfilesCheck, HostSnapshot, launchdScheduleCheck,
+  parseDf, SelectedTools, syncCheck, systemdScheduleCheck, toolsCheck, type Check,
 } from "./checks.js";
 
 const Os = Schema.Literals(["darwin", "linux"]);
@@ -13,6 +13,8 @@ export const StatusHost = Schema.Struct({
   /** Display name, e.g. "personal Mac". */
   name: Schema.String,
   os: Os,
+  /** Exact hostname as printed by `hostname`, required to distinguish same-OS hosts. */
+  hostname: Schema.optionalKey(Schema.NonEmptyString),
   /** SSH destination used to probe this host from another one. */
   ssh: Schema.optionalKey(Schema.String),
   /** Scheduler that runs the apply task: a launchd label (macOS) or a systemd user unit (Linux). */
@@ -66,8 +68,10 @@ const run = (context: StatusContext, executable: string, args: ReadonlyArray<str
   );
 
 const native = (context: StatusContext, ...args: ReadonlyArray<string>) => run(context, context.mise, ["-C", context.home, ...args]);
-const parse = <A>(text: string) => Effect.try({ try: () => JSON.parse(text) as A, catch: () => new ProbeFailure({ message: "malformed native output" }) });
 const evaluate = <A>(f: () => A) => Effect.try({ try: f, catch: () => new ProbeFailure({ message: "unexpected native output" }) });
+const ApplyHistory = Schema.fromJsonString(Schema.Array(ApplyRecord));
+const DotStatusReply = Schema.fromJsonString(DotStatus);
+const SelectedToolsReply = Schema.fromJsonString(SelectedTools);
 
 const tcpAccepts = (address: string, port: number) => Effect.callback<"ok" | "refused" | "unreachable">(resume => {
   const socket = createConnection({ host: address, port, timeout: 5000 });
@@ -100,7 +104,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function*(options: 
 
   let recent: Array<{ startedAt: string; status: string }> = [];
   const history = yield* native(context, "tasks", "history", options.applyTask, "--json").pipe(
-    Effect.flatMap(text => parse<Array<ApplyRecord>>(text)),
+    Effect.flatMap(Schema.decodeEffect(ApplyHistory)),
     Effect.flatMap(records => evaluate(() => ({
       applied: applyCheck(records, now, options.applyTask),
       recent: records.filter(record => (now.getTime() - Date.parse(record.started_at)) / 1000 <= 86400)
@@ -129,7 +133,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function*(options: 
   }
 
   const dot = yield* native(context, "dot", "status", "--json").pipe(
-    Effect.flatMap(text => parse<DotStatus & { history: DotHistory }>(text)),
+    Effect.flatMap(Schema.decodeEffect(DotStatusReply)),
     Effect.flatMap(status => evaluate(() => [syncCheck(status.history, now, options.origin), declarationsCheck(status.history), dotfilesCheck(status)])),
     Effect.option,
   );
@@ -139,8 +143,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function*(options: 
   }
 
   const tools = yield* native(context, "ls", "--global", "--current", "--json").pipe(
-    Effect.flatMap(text => parse<Record<string, ReadonlyArray<{ readonly installed?: boolean }>>>(text)),
-    Effect.flatMap(selected => evaluate(() => toolsCheck(selected))),
+    Effect.flatMap(Schema.decodeEffect(SelectedToolsReply)),
+    Effect.map(toolsCheck),
     Effect.option,
   );
   if (tools._tag === "Some") checks.push(tools.value);
