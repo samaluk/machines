@@ -5,8 +5,20 @@ import { join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { Effect } from "effect";
 import {
-  applyCheck, check, declarationsCheck, diskCheck, dotfilesCheck, launchdScheduleCheck, needsAttention, overall, parseDf, syncCheck,
-  systemdScheduleCheck, toolsCheck, type HostSnapshot, type Report,
+  applyCheck,
+  check,
+  declarationsCheck,
+  diskCheck,
+  dotfilesCheck,
+  launchdScheduleCheck,
+  needsAttention,
+  overall,
+  parseDf,
+  syncCheck,
+  systemdScheduleCheck,
+  toolsCheck,
+  type HostSnapshot,
+  type Report,
 } from "./checks.js";
 import { notify, selectLocal } from "./command.js";
 import { collectLocal, collectPeer } from "./probe.js";
@@ -16,9 +28,15 @@ const NOW = new Date("2026-11-24T03:00:00Z");
 const minutesAgo = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000).toISOString();
 const origin = { url: "https://example.invalid/history.git", branch: "main" };
 const healthyHistory = {
-  enabled: true, watcher: "running",
+  enabled: true,
+  watcher: "running",
   unsaved: [],
-  sync: { origin: origin.url, branch: "main", last_fetch: minutesAgo(5), declarations_changed: false },
+  sync: {
+    origin: origin.url,
+    branch: "main",
+    last_fetch: minutesAgo(5),
+    declarations_changed: false,
+  },
   health: { watcher: { last_reconcile: minutesAgo(2) } },
 };
 const roots: Array<string> = [];
@@ -28,36 +46,93 @@ const temp = () => {
   roots.push(root);
   return root;
 };
-const snapshot = (checks: HostSnapshot["checks"], host = "mac"): HostSnapshot =>
-  ({ host, checkedAt: NOW.toISOString(), checks, versions: { mise: "2026.11.12" }, disks: [], recent: [] });
+const snapshot = (checks: HostSnapshot["checks"], host = "mac"): HostSnapshot => ({
+  host,
+  checkedAt: NOW.toISOString(),
+  checks,
+  versions: { mise: "2026.11.12" },
+  disks: [],
+  recent: [],
+});
 
 test("apply needs a fresh successful run and explains how to fix failures", () => {
-  expect(applyCheck([{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 1200 }], NOW, "environment-install").state).toBe("ok");
-  const failed = applyCheck([{ started_at: minutesAgo(5), status: "failed", exit_code: 1 }], NOW, "environment-install");
+  expect(
+    applyCheck(
+      [{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 1200 }],
+      NOW,
+      "environment-install",
+    ).state,
+  ).toBe("ok");
+  const failed = applyCheck(
+    [{ started_at: minutesAgo(5), status: "failed", exit_code: 1 }],
+    NOW,
+    "environment-install",
+  );
   expect(failed.state).toBe("attention");
   expect(failed.fix).toContain("mise -C ~ tasks log environment-install");
-  expect(applyCheck([{ started_at: minutesAgo(90), status: "ok", exit_code: 0 }], NOW, "x").state).toBe("attention");
-  expect(applyCheck([
-    { started_at: "2026-11-24T02:50:00Z", status: "ok", exit_code: 0 },
-    { started_at: "2026-11-23T21:55:00-05:00", status: "failed", exit_code: 1 },
-  ], NOW, "x").state).toBe("attention");
+  expect(
+    applyCheck([{ started_at: minutesAgo(90), status: "ok", exit_code: 0 }], NOW, "x").state,
+  ).toBe("attention");
+  expect(
+    applyCheck(
+      [
+        { started_at: "2026-11-24T02:50:00Z", status: "ok", exit_code: 0 },
+        { started_at: "2026-11-23T21:55:00-05:00", status: "failed", exit_code: 1 },
+      ],
+      NOW,
+      "x",
+    ).state,
+  ).toBe("attention");
   expect(applyCheck([], NOW, "x").state).toBe("unknown");
-  expect(() => applyCheck([{ started_at: minutesAgo(-60), status: "ok", exit_code: 0 }], NOW, "x")).toThrow();
+  expect(() =>
+    applyCheck([{ started_at: minutesAgo(-60), status: "ok", exit_code: 0 }], NOW, "x"),
+  ).toThrow();
 });
 
 test("sync reports each native problem with a specific fix", () => {
   expect(syncCheck(healthyHistory, NOW, origin).state).toBe("ok");
-  const moved = syncCheck({ ...healthyHistory, sync: { ...healthyHistory.sync, origin: "https://old.invalid/x.git" } }, NOW, origin);
+  const moved = syncCheck(
+    { ...healthyHistory, sync: { ...healthyHistory.sync, origin: "https://old.invalid/x.git" } },
+    NOW,
+    origin,
+  );
   expect(moved.detail).toContain("unexpected sync origin/branch");
   expect(moved.fix).toContain(`dot origin set --yes ${origin.url}`);
-  const blocked = syncCheck({ ...healthyHistory, sync: { ...healthyHistory.sync, last_error: "line 4 looks like a secret" } }, NOW, origin);
+  const blocked = syncCheck(
+    {
+      ...healthyHistory,
+      sync: { ...healthyHistory.sync, last_error: "line 4 looks like a secret" },
+    },
+    NOW,
+    origin,
+  );
   expect(blocked.detail).toContain("secret-safety scan");
   expect(blocked.fix).toContain("allow_secret_values");
-  const empty = { ...healthyHistory, unsaved: [], sync: { ...healthyHistory.sync, conflicts: [], pending_applications: [] },
-    health: { watcher: { ...healthyHistory.health.watcher, consecutive_failures: 0, degraded: [] } } };
+  const empty = {
+    ...healthyHistory,
+    unsaved: [],
+    sync: { ...healthyHistory.sync, conflicts: [], pending_applications: [] },
+    health: {
+      watcher: { ...healthyHistory.health.watcher, consecutive_failures: 0, degraded: [] },
+    },
+  };
   expect(syncCheck(empty, NOW, origin).state).toBe("ok");
-  expect(syncCheck({ ...empty, sync: { ...empty.sync, conflicts: [["a", "both modified"]] } }, NOW, origin).detail).toContain("sync conflicts");
-  const unverified = syncCheck({ ...healthyHistory, unsaved: null, sync: { ...healthyHistory.sync, conflicts: [["a", "both modified"]] } }, NOW, origin);
+  expect(
+    syncCheck(
+      { ...empty, sync: { ...empty.sync, conflicts: [["a", "both modified"]] } },
+      NOW,
+      origin,
+    ).detail,
+  ).toContain("sync conflicts");
+  const unverified = syncCheck(
+    {
+      ...healthyHistory,
+      unsaved: null,
+      sync: { ...healthyHistory.sync, conflicts: [["a", "both modified"]] },
+    },
+    NOW,
+    origin,
+  );
   expect(unverified.state).toBe("attention");
   expect(unverified.detail).toContain("sync conflicts");
   expect(unverified.detail).toContain("tracked changes unverified");
@@ -77,70 +152,142 @@ test("declaration reminders are informational and never mask problems", () => {
 });
 
 test("dotfile drift, missing tools, full disks and scheduler state", () => {
-  expect(dotfilesCheck({ files: [{ state: "applied" }, { state: "modified" }], edits: [], orphaned: [1] }).detail).toBe("2 entries need inspection");
-  expect(toolsCheck({ a: [{ installed: true }], b: [{ installed: false }] }).state).toBe("attention");
+  expect(
+    dotfilesCheck({
+      files: [{ state: "applied" }, { state: "modified" }],
+      edits: [],
+      orphaned: [1],
+    }).detail,
+  ).toBe("2 entries need inspection");
+  expect(toolsCheck({ a: [{ installed: true }], b: [{ installed: false }] }).state).toBe(
+    "attention",
+  );
   expect(toolsCheck({}).state).toBe("unknown");
   expect(diskCheck("Disk", 90, 80, 85, "darwin").fix).toContain("mise -C ~ prune --dry-run");
   expect(diskCheck("Disk", 50, 400, 85, "linux").state).toBe("ok");
-  expect(parseDf("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 900000 100000 90% /\n")).toEqual({ percent: 90, freeGib: 0 });
+  expect(
+    parseDf(
+      "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 900000 100000 90% /\n",
+    ),
+  ).toEqual({ percent: 90, freeGib: 0 });
   // APFS: a volume using little space still reports its full shared container.
   expect(parseDf("h\n/dev/disk3s7 1000000 20000 100000 17% /dev\n").percent).toBe(90);
-  expect(launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 0", "dev.x").state).toBe("ok");
-  expect(launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 1", "dev.x").fix).toContain("launchctl kickstart -k");
-  expect(systemdScheduleCheck("LoadState=loaded\nActiveState=active\nUnitFileState=enabled", "t.timer").state).toBe("ok");
-  expect(systemdScheduleCheck("LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled", "t.timer").fix).toContain("enable --now t.timer");
+  expect(
+    launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 0", "dev.x").state,
+  ).toBe("ok");
+  expect(
+    launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 1", "dev.x").fix,
+  ).toContain("launchctl kickstart -k");
+  expect(
+    systemdScheduleCheck("LoadState=loaded\nActiveState=active\nUnitFileState=enabled", "t.timer")
+      .state,
+  ).toBe("ok");
+  expect(
+    systemdScheduleCheck("LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled", "t.timer")
+      .fix,
+  ).toContain("enable --now t.timer");
 });
 
 test("the local host is the one declared for this operating system", () => {
-  const options = { applyTask: "x", hosts: [{ name: "mac", os: "darwin" as const }, { name: "deb", os: "linux" as const, ssh: "deb" }] };
+  const options = {
+    applyTask: "x",
+    hosts: [
+      { name: "mac", os: "darwin" as const },
+      { name: "deb", os: "linux" as const, ssh: "deb" },
+    ],
+  };
   expect(selectLocal(options, "darwin")?.name).toBe("mac");
   expect(selectLocal(options, "linux")?.name).toBe("deb");
 });
 
 test("a shared config distinguishes hosts on the same OS by their hostname", () => {
   const first = { name: "First Mac", os: "darwin" as const, hostname: "first.local" };
-  const second = { name: "Second Mac", os: "darwin" as const, hostname: "second.local", ssh: "second" };
+  const second = {
+    name: "Second Mac",
+    os: "darwin" as const,
+    hostname: "second.local",
+    ssh: "second",
+  };
   const options = { applyTask: "demo", hosts: [first, second] };
   expect(selectLocal(options, "darwin", "first.local")).toBe(first);
   expect(selectLocal(options, "darwin", "second.local")).toBe(second);
   expect(selectLocal(options, "darwin", "other.local")).toBeUndefined();
-  expect(selectLocal({ ...options, hosts: [first, { ...second, hostname: first.hostname }] }, "darwin", first.hostname)).toBeUndefined();
+  expect(
+    selectLocal(
+      { ...options, hosts: [first, { ...second, hostname: first.hostname }] },
+      "darwin",
+      first.hostname,
+    ),
+  ).toBeUndefined();
 });
 
 test("local status decodes native replies before declaring checks healthy", async () => {
   const home = temp();
   const mise = join(home, "mise");
   // The fixture serves the same native command arguments as the real mise runner.
-  writeFileSync(mise, '#!/bin/sh\ncase "$3" in\n  ls|dot|tasks) cat "$0.$3.json" ;;\n  *) echo "mise 2026.11.12" ;;\nesac\n', { mode: 0o755 });
+  writeFileSync(
+    mise,
+    '#!/bin/sh\ncase "$3" in\n  ls|dot|tasks) cat "$0.$3.json" ;;\n  *) echo "mise 2026.11.12" ;;\nesac\n',
+    { mode: 0o755 },
+  );
   const host = { name: "fixture", os: "darwin" as const };
   const context = { home, mise, expand: (path: string) => path, now: () => NOW };
-  const run = () => Effect.runPromise(collectLocal({ applyTask: "demo", hosts: [host], origin }, host, context).pipe(
-    Effect.provide(BunServices.layer),
-  ));
+  const run = () =>
+    Effect.runPromise(
+      collectLocal({ applyTask: "demo", hosts: [host], origin }, host, context).pipe(
+        Effect.provide(BunServices.layer),
+      ),
+    );
   writeFileSync(`${mise}.ls.json`, JSON.stringify({ jq: null }));
-  writeFileSync(`${mise}.dot.json`, JSON.stringify({
-    files: [], edits: [], history: { ...healthyHistory, sync: { ...healthyHistory.sync, conflicts: false } },
-  }));
-  writeFileSync(`${mise}.tasks.json`, JSON.stringify([
-    { started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 },
-    { started_at: "!", status: "failed", exit_code: 1, duration_ms: 100 },
-  ]));
+  writeFileSync(
+    `${mise}.dot.json`,
+    JSON.stringify({
+      files: [],
+      edits: [],
+      history: { ...healthyHistory, sync: { ...healthyHistory.sync, conflicts: false } },
+    }),
+  );
+  writeFileSync(
+    `${mise}.tasks.json`,
+    JSON.stringify([
+      { started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 },
+      { started_at: "!", status: "failed", exit_code: 1, duration_ms: 100 },
+    ]),
+  );
   const malformed = await run();
-  expect(malformed.checks.filter(check => check.state === "unknown").map(check => check.name)).toEqual(["Apply", "Sync/dotfiles", "Tools"]);
+  expect(
+    malformed.checks.filter(check => check.state === "unknown").map(check => check.name),
+  ).toEqual(["Apply", "Sync/dotfiles", "Tools"]);
   writeFileSync(`${mise}.ls.json`, JSON.stringify({ jq: [{ installed: true, version: "1.7.1" }] }));
-  writeFileSync(`${mise}.tasks.json`, JSON.stringify([{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 }]));
-  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: { ...healthyHistory, unsaved: null }, files: [], edits: [] }));
+  writeFileSync(
+    `${mise}.tasks.json`,
+    JSON.stringify([{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 100 }]),
+  );
+  writeFileSync(
+    `${mise}.dot.json`,
+    JSON.stringify({ history: { ...healthyHistory, unsaved: null }, files: [], edits: [] }),
+  );
   expect((await run()).checks.find(check => check.name === "Sync")).toMatchObject({
-    state: "attention", detail: "tracked changes unverified",
+    state: "attention",
+    detail: "tracked changes unverified",
   });
-  writeFileSync(`${mise}.dot.json`, JSON.stringify({ history: healthyHistory, files: [], edits: [] }));
+  writeFileSync(
+    `${mise}.dot.json`,
+    JSON.stringify({ history: healthyHistory, files: [], edits: [] }),
+  );
   expect((await run()).checks.every(check => check.state === "ok")).toBe(true);
 });
 
 test("dashboard escapes data, leads with what to fix and focuses #attention", () => {
-  const report: Report = { checkedAt: NOW.toISOString(), hosts: [snapshot([
-    check("Disk", "attention", "<b>90%</b>", "df -h", "Run `mise prune`\nEmpty <Trash>"), check("Apply", "ok", "fine"),
-  ])] };
+  const report: Report = {
+    checkedAt: NOW.toISOString(),
+    hosts: [
+      snapshot([
+        check("Disk", "attention", "<b>90%</b>", "df -h", "Run `mise prune`\nEmpty <Trash>"),
+        check("Apply", "ok", "fine"),
+      ]),
+    ],
+  };
   const html = renderHtml(report);
   expect(html).toContain('id="attention"');
   expect(html).toContain("Needs attention · 1");
@@ -149,14 +296,19 @@ test("dashboard escapes data, leads with what to fix and focuses #attention", ()
   expect(html).not.toContain("<b>90%</b>");
   expect(html).toContain("location.hash==='#attention'");
   expect(renderText(report)).toContain("1. Run `mise prune`");
-  expect(renderHtml({ checkedAt: NOW.toISOString(), hosts: [snapshot([check("Apply", "ok", "fine")])] })).toContain("Nothing needs attention");
+  expect(
+    renderHtml({ checkedAt: NOW.toISOString(), hosts: [snapshot([check("Apply", "ok", "fine")])] }),
+  ).toContain("Nothing needs attention");
 });
 
 test("notifications are clickable, deduplicated and announce recovery", async () => {
   const root = temp();
   const log = join(root, "notifier.log");
   const notifier = join(root, "terminal-notifier");
-  writeFileSync(notifier, `#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(log)}\nprintf '%s\\n' --- >> ${JSON.stringify(log)}\n`);
+  writeFileSync(
+    notifier,
+    `#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(log)}\nprintf '%s\\n' --- >> ${JSON.stringify(log)}\n`,
+  );
   const mise = join(root, "mise");
   writeFileSync(mise, `#!/bin/sh\necho ${JSON.stringify(notifier)}\n`);
   chmodSync(notifier, 0o755);
@@ -164,13 +316,23 @@ test("notifications are clickable, deduplicated and announce recovery", async ()
   const context = { home: root, mise, expand: (path: string) => path, now: () => NOW };
   const state = join(root, "state.json");
   const page = join(root, "out dir", "machine-health.html");
-  const broken: Report = { checkedAt: NOW.toISOString(), hosts: [snapshot([check("Disk", "attention", "full")])] };
-  const fixed: Report = { checkedAt: NOW.toISOString(), hosts: [snapshot([check("Disk", "ok", "fine")])] };
-  const send = (report: Report) => Effect.runPromise(notify(report, state, page, context).pipe(Effect.provide(BunServices.layer)));
+  const broken: Report = {
+    checkedAt: NOW.toISOString(),
+    hosts: [snapshot([check("Disk", "attention", "full")])],
+  };
+  const fixed: Report = {
+    checkedAt: NOW.toISOString(),
+    hosts: [snapshot([check("Disk", "ok", "fine")])],
+  };
+  const send = (report: Report) =>
+    Effect.runPromise(notify(report, state, page, context).pipe(Effect.provide(BunServices.layer)));
   expect(await send(broken)).toBe("sent");
   expect(await send(broken)).toBe("unchanged");
   expect(await send(fixed)).toBe("sent");
-  const calls = readFileSync(log, "utf8").split("---\n").filter(Boolean).map(call => call.trim().split("\n"));
+  const calls = readFileSync(log, "utf8")
+    .split("---\n")
+    .filter(Boolean)
+    .map(call => call.trim().split("\n"));
   expect(calls).toHaveLength(2);
   expect(calls[0]![calls[0]!.indexOf("-open") + 1]).toBe(`file://${encodeURI(page)}#attention`);
   expect(calls[1]![calls[1]!.indexOf("-open") + 1]).toBe(`file://${encodeURI(page)}`);
@@ -179,24 +341,32 @@ test("notifications are clickable, deduplicated and announce recovery", async ()
 
 test("machines status runs from a config, writes the dashboard and succeeds while reporting problems", () => {
   const root = temp();
-  writeFileSync(join(root, "machines.config.ts"), `export default {
+  writeFileSync(
+    join(root, "machines.config.ts"),
+    `export default {
     status: { applyTask: "nonexistent-task", hosts: [
       { name: "this host", os: "darwin", disks: [{ path: "~", label: "Home disk", threshold: 101 }] },
       { name: "this host", os: "linux", disks: [{ path: "~", label: "Home disk", threshold: 101 }] },
     ] },
     homes: { "personal/codex": { harness: "codex", path: "~/profile", scope: "personal" } },
     modules: { codex: { scopes: {}, gatewayCatalogs: { homes: ["personal/codex"] } } },
-  };`);
+  };`,
+  );
   const main = join(import.meta.dir, "../../../cli/src/main.ts");
-  const run = (...args: Array<string>) => Bun.spawnSync([process.execPath, main, "status", "--local", ...args], {
-    cwd: root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root }, timeout: 60_000,
-  });
+  const run = (...args: Array<string>) =>
+    Bun.spawnSync([process.execPath, main, "status", "--local", ...args], {
+      cwd: root,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root },
+      timeout: 60_000,
+    });
   const plain = run("--json");
   const report = JSON.parse(plain.stdout.toString()) as HostSnapshot;
   expect(report.host).toBe("this host");
   expect(report.checks.find(item => item.name === "Home disk")?.state).toBe("ok");
   expect(report.checks.find(item => item.name === "Apply")?.state).not.toBe("ok");
-  expect(report.checks.find(item => item.name === "Codex personal/codex gateway catalog")?.state).toBe("info");
+  expect(
+    report.checks.find(item => item.name === "Codex personal/codex gateway catalog")?.state,
+  ).toBe("info");
   expect(plain.exitCode).toBe(1);
   const published = run("--dashboard", "out");
   expect(published.exitCode).toBe(0);
@@ -205,16 +375,25 @@ test("machines status runs from a config, writes the dashboard and succeeds whil
 
 test("a peer that needs attention is reported, not shown as unreachable", async () => {
   const root = temp();
-  const peerReport = JSON.stringify(snapshot([check("Reboot", "attention", "OS reports reboot required")], "peer"));
+  const peerReport = JSON.stringify(
+    snapshot([check("Reboot", "attention", "OS reports reboot required")], "peer"),
+  );
   const ssh = join(root, "ssh");
   writeFileSync(ssh, `#!/bin/sh\nprintf '%s' ${JSON.stringify(peerReport)}\nexit 1\n`);
   chmodSync(ssh, 0o755);
-  const context = { home: root, mise: "/usr/bin/false", expand: (path: string) => path, now: () => NOW };
+  const context = {
+    home: root,
+    mise: "/usr/bin/false",
+    expand: (path: string) => path,
+    now: () => NOW,
+  };
   const options = { applyTask: "x", hosts: [{ name: "peer", os: "linux" as const, ssh: "peer" }] };
   const previous = process.env.PATH;
   process.env.PATH = `${root}:${previous}`;
   try {
-    const result = await Effect.runPromise(collectPeer(options, options.hosts[0]!, context).pipe(Effect.provide(BunServices.layer)));
+    const result = await Effect.runPromise(
+      collectPeer(options, options.hosts[0]!, context).pipe(Effect.provide(BunServices.layer)),
+    );
     expect(result.checks.map(item => item.name)).toEqual(["Reboot"]);
   } finally {
     process.env.PATH = previous;

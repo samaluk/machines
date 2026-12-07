@@ -2,10 +2,10 @@
   "name": "@machines/cli",
   "version": "0.7.0",
   "private": true,
-  "type": "module",
   "bin": {
     "machines": "./src/main.ts"
   },
+  "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },

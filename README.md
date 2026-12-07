@@ -77,11 +77,11 @@ configuration exits with code 2. `--all` can select privileged native resources.
 
 ## Layout
 
-| Package | Purpose |
-|---|---|
+| Package                            | Purpose                                                                                                         |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `packages/core` (`@machines/core`) | Generic engine: commands, schemas, bounded subprocesses, the module contract. Its public API is `src/index.ts`. |
-| `packages/modules/*` | Opt-in inventory, file projections and native operations. Modules use public workspace package exports. |
-| `packages/cli` (`@machines/cli`) | The `machines` command: loads your config, validates it, composes enabled modules. |
+| `packages/modules/*`               | Opt-in inventory, file projections and native operations. Modules use public workspace package exports.         |
+| `packages/cli` (`@machines/cli`)   | The `machines` command: loads your config, validates it, composes enabled modules.                              |
 
 `boundary.test.ts` fails the build when a package reaches past another's
 public entry. Run `bun install --frozen-lockfile`, then `bun run check` (Effect

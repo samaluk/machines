@@ -42,10 +42,25 @@ const agentSkills = { provider: "agents", relativeRoot: ".agents/skills" } as co
 const sharedAgentSkills = { shared: "user", user: ".agents/skills", project: agentSkills } as const;
 const discovery = new Map<string, SkillDiscovery>([
   ["codex", { ...sharedAgentSkills, home: "skills" }],
-  ["claude", { home: "skills", shared: "home", project: { provider: "claude", relativeRoot: ".claude/skills" } }],
+  [
+    "claude",
+    {
+      home: "skills",
+      shared: "home",
+      project: { provider: "claude", relativeRoot: ".claude/skills" },
+    },
+  ],
   ["opencode", sharedAgentSkills],
   ["pi", sharedAgentSkills],
-  ["fx", { home: ".fx/skills", shared: "home", project: agentSkills, linkAuthoritySettings: ".fx/settings.json" }],
+  [
+    "fx",
+    {
+      home: ".fx/skills",
+      shared: "home",
+      project: agentSkills,
+      linkAuthoritySettings: ".fx/settings.json",
+    },
+  ],
   ["cursor", sharedAgentSkills],
   ["antigravity", { ...sharedAgentSkills, user: ".gemini/config/skills" }],
 ]);
@@ -64,22 +79,41 @@ export const skillLayout = (home: string, homes: readonly HarnessHome[]) => {
       unsupported.push(target.id);
       continue;
     }
-    shared.add(layout.shared === "user" ? `${home}/${layout.user}` : `${target.path}/${layout.home}`);
+    shared.add(
+      layout.shared === "user" ? `${home}/${layout.user}` : `${target.path}/${layout.home}`,
+    );
     project.set(layout.project.relativeRoot, layout.project);
-    if (layout.linkAuthoritySettings) linkAuthoritySettings.add(`${target.path}/${layout.linkAuthoritySettings}`);
+    if (layout.linkAuthoritySettings)
+      linkAuthoritySettings.add(`${target.path}/${layout.linkAuthoritySettings}`);
   }
-  return { shared: [...shared].sort(), project: [...project.values()], linkAuthoritySettings: [...linkAuthoritySettings].sort(), unsupported: unsupported.sort() };
+  return {
+    shared: [...shared].sort(),
+    project: [...project.values()],
+    linkAuthoritySettings: [...linkAuthoritySettings].sort(),
+    unsupported: unsupported.sort(),
+  };
 };
 
 export const resolveHomes = (
   declarations: Readonly<Record<string, HarnessHomeDeclaration>> | undefined,
   expand: (path: string) => string,
-): ReadonlyArray<HarnessHome> => Object.entries(declarations ?? {}).map(([id, home]) => ({
-  id, harness: home.harness, path: expand(home.path).replace(/\/+$/, ""), scope: home.scope, role: home.role ?? "profile",
-}));
+): ReadonlyArray<HarnessHome> =>
+  Object.entries(declarations ?? {}).map(([id, home]) => ({
+    id,
+    harness: home.harness,
+    path: expand(home.path).replace(/\/+$/, ""),
+    scope: home.scope,
+    role: home.role ?? "profile",
+  }));
 
 /** `*` matches any run of characters in a home id, e.g. `*\/codex` or `personal/*`. */
-const pattern = (selector: string) => new RegExp(`^${selector.split("*").map(part => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+const pattern = (selector: string) =>
+  new RegExp(
+    `^${selector
+      .split("*")
+      .map(part => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*")}$`,
+  );
 
 /**
  * Homes matching any selector (all homes without selectors), optionally limited to
@@ -91,17 +125,25 @@ export const selectHomes = (
   harnesses?: ReadonlyArray<string>,
 ): ReadonlyArray<HarnessHome> => {
   const patterns = selectors?.map(pattern);
-  return homes.filter(home => (!harnesses || harnesses.includes(home.harness)) && (!patterns || patterns.some(regex => regex.test(home.id))));
+  return homes.filter(
+    home =>
+      (!harnesses || harnesses.includes(home.harness)) &&
+      (!patterns || patterns.some(regex => regex.test(home.id))),
+  );
 };
 
 /** Selectors that match no declared home, so a typo is reported instead of ignored. */
-export const unmatchedSelectors = (homes: ReadonlyArray<HarnessHome>, selectors: ReadonlyArray<string> | undefined) =>
-  (selectors ?? []).filter(selector => !homes.some(home => pattern(selector).test(home.id)));
+export const unmatchedSelectors = (
+  homes: ReadonlyArray<HarnessHome>,
+  selectors: ReadonlyArray<string> | undefined,
+) => (selectors ?? []).filter(selector => !homes.some(home => pattern(selector).test(home.id)));
 
 /** Resolve an exact profile home without letting a tool fall back to its default home. */
 export const findScopedHome = (homes: ReadonlyArray<HarnessHome>, id: string, harness: string) => {
   const home = homes.find(entry => entry.id === id);
   return home?.harness === harness && home.role === "profile"
     ? Effect.succeed(home)
-    : Effect.fail(new Refusal({ message: `${id} must be declared as a scoped ${harness} profile.` }));
+    : Effect.fail(
+        new Refusal({ message: `${id} must be declared as a scoped ${harness} profile.` }),
+      );
 };

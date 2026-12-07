@@ -22,16 +22,26 @@ export const HostSnapshot = Schema.Struct({
   checkedAt: Schema.String,
   checks: Schema.Array(Check),
   versions: Schema.Record(Schema.String, Schema.String),
-  disks: Schema.Array(Schema.Struct({ path: Schema.String, percent: Schema.Finite, freeGib: Schema.Finite })),
+  disks: Schema.Array(
+    Schema.Struct({ path: Schema.String, percent: Schema.Finite, freeGib: Schema.Finite }),
+  ),
   recent: Schema.Array(Schema.Struct({ startedAt: Schema.String, status: Schema.String })),
 });
 export type HostSnapshot = typeof HostSnapshot.Type;
 
-export const Report = Schema.Struct({ checkedAt: Schema.String, hosts: Schema.Array(HostSnapshot) });
+export const Report = Schema.Struct({
+  checkedAt: Schema.String,
+  hosts: Schema.Array(HostSnapshot),
+});
 export type Report = typeof Report.Type;
 
-export const check = (name: string, state: State, detail: string, action = "", fix = ""): Check =>
-  ({ name, state, detail, action, fix });
+export const check = (
+  name: string,
+  state: State,
+  detail: string,
+  action = "",
+  fix = "",
+): Check => ({ name, state, detail, action, fix });
 
 export const needsAttention = (item: Check) => item.state !== "ok" && item.state !== "info";
 export const overall = (snapshot: HostSnapshot): "ok" | "attention" =>
@@ -51,7 +61,9 @@ export const ageSeconds = (value: string, now: Date) => {
   return Math.max(0, age);
 };
 
-const Timestamp = Schema.String.check(Schema.makeFilter(value => Number.isFinite(Date.parse(value))));
+const Timestamp = Schema.String.check(
+  Schema.makeFilter(value => Number.isFinite(Date.parse(value))),
+);
 export const ApplyRecord = Schema.Struct({
   started_at: Timestamp,
   status: Schema.NonEmptyString,
@@ -60,20 +72,48 @@ export const ApplyRecord = Schema.Struct({
 });
 type ApplyRecord = typeof ApplyRecord.Type;
 
-export const applyCheck = (records: ReadonlyArray<ApplyRecord>, now: Date, task: string, maxAge = MAX_AGE_SECONDS): Check => {
+export const applyCheck = (
+  records: ReadonlyArray<ApplyRecord>,
+  now: Date,
+  task: string,
+  maxAge = MAX_AGE_SECONDS,
+): Check => {
   const action = `mise -C ~ tasks history ${task}; mise -C ~ tasks log ${task}`;
-  if (records.length === 0) return check("Apply", "unknown", "No recorded apply yet", action, `Run \`mise -C ~ ${task}\` once to record an apply.`);
-  const latest = records.reduce((a, b) => (Date.parse(a.started_at) >= Date.parse(b.started_at) ? a : b));
+  if (records.length === 0)
+    return check(
+      "Apply",
+      "unknown",
+      "No recorded apply yet",
+      action,
+      `Run \`mise -C ~ ${task}\` once to record an apply.`,
+    );
+  const latest = records.reduce((a, b) =>
+    Date.parse(a.started_at) >= Date.parse(b.started_at) ? a : b,
+  );
   const age = ageSeconds(latest.started_at, now);
   if (latest.status !== "ok" || latest.exit_code !== 0) {
-    return check("Apply", "attention", `Last apply ${latest.status}; exit ${latest.exit_code ?? "none"}`, action,
-      `Read the failing step with \`mise -C ~ tasks log ${task}\`, fix it, then run \`mise -C ~ ${task}\`.`);
+    return check(
+      "Apply",
+      "attention",
+      `Last apply ${latest.status}; exit ${latest.exit_code ?? "none"}`,
+      action,
+      `Read the failing step with \`mise -C ~ tasks log ${task}\`, fix it, then run \`mise -C ~ ${task}\`.`,
+    );
   }
   if (age > maxAge) {
-    return check("Apply", "attention", `Last successful apply ${Math.floor(age / 60)}m ago; expected every 15m`, action,
-      `Check the Schedule row first, then run \`mise -C ~ ${task}\` once.`);
+    return check(
+      "Apply",
+      "attention",
+      `Last successful apply ${Math.floor(age / 60)}m ago; expected every 15m`,
+      action,
+      `Check the Schedule row first, then run \`mise -C ~ ${task}\` once.`,
+    );
   }
-  return check("Apply", "ok", `Applied ${Math.floor(age / 60)}m ago; ${((latest.duration_ms ?? 0) / 1000).toFixed(1)}s`);
+  return check(
+    "Apply",
+    "ok",
+    `Applied ${Math.floor(age / 60)}m ago; ${((latest.duration_ms ?? 0) / 1000).toFixed(1)}s`,
+  );
 };
 
 const optionalText = Schema.optionalKey(Schema.NullOr(Schema.String));
@@ -83,65 +123,113 @@ const DotHistory = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
   watcher: optionalText,
   unsaved: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
-  sync: Schema.optionalKey(Schema.NullOr(Schema.Struct({
-    origin: optionalText, branch: optionalText,
-    conflicts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
-    last_error: optionalText, application_failure: optionalText, validation_error: optionalText,
-    last_fetch: optionalTimestamp, pending_applications: optionalPaths,
-    declarations_changed: Schema.optionalKey(Schema.Boolean),
-  }))),
-  health: Schema.optionalKey(Schema.NullOr(Schema.Struct({
-    watcher: Schema.optionalKey(Schema.NullOr(Schema.Struct({
-      consecutive_failures: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-      degraded: optionalPaths, last_reconcile: optionalTimestamp,
-    }))),
-  }))),
+  sync: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        origin: optionalText,
+        branch: optionalText,
+        conflicts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+        last_error: optionalText,
+        application_failure: optionalText,
+        validation_error: optionalText,
+        last_fetch: optionalTimestamp,
+        pending_applications: optionalPaths,
+        declarations_changed: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
+  ),
+  health: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        watcher: Schema.optionalKey(
+          Schema.NullOr(
+            Schema.Struct({
+              consecutive_failures: Schema.optionalKey(
+                Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+              ),
+              degraded: optionalPaths,
+              last_reconcile: optionalTimestamp,
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
 });
 type DotHistory = typeof DotHistory.Type;
 
-const watcherFix = "Restart the history watcher: `launchctl kickstart -k gui/$(id -u)/dev.mise.mise-history` on macOS, "
-  + "`systemctl --user restart dev.mise.mise-history.service` on Linux.";
+const watcherFix =
+  "Restart the history watcher: `launchctl kickstart -k gui/$(id -u)/dev.mise.mise-history` on macOS, " +
+  "`systemctl --user restart dev.mise.mise-history.service` on Linux.";
 
-export const syncFixes = (origin?: { readonly url: string; readonly branch: string }): Record<string, string> => ({
+export const syncFixes = (origin?: {
+  readonly url: string;
+  readonly branch: string;
+}): Record<string, string> => ({
   "history watcher not running": watcherFix,
   "watcher degraded": watcherFix,
   "watcher heartbeat stale/missing": watcherFix,
   "unexpected sync origin/branch": origin
     ? `Reconnect this host: \`mise -C ~ dot origin set --yes ${origin.url}\`.`
     : "Reconnect this host with `mise -C ~ dot origin set --yes URL`.",
-  "sync conflicts": "`mise -C ~ dot status` lists each conflicted path; keep one side per path with `mise -C ~ dot pull --take-remote PATH` or `--keep-local PATH`.",
-  "sync error": "Run `mise -C ~ dot sync` to see the error; for network or login problems check `gh auth status`.",
+  "sync conflicts":
+    "`mise -C ~ dot status` lists each conflicted path; keep one side per path with `mise -C ~ dot pull --take-remote PATH` or `--keep-local PATH`.",
+  "sync error":
+    "Run `mise -C ~ dot sync` to see the error; for network or login problems check `gh auth status`.",
   "publication blocked by secret-safety scan; review locally":
-    "Run `mise -C ~ dot sync` to see the flagged file and line. A real secret: remove it and rotate it. "
-    + "Not a secret: add the exact value to `history.allow_secret_values` in your mise config.",
-  "native apply failure": "Run `mise -C ~ dot pull` to see which file failed to apply, fix it, then pull again.",
-  "invalid declarations": "Run `mise -C ~ dot status` to see the error. Fix the TOML in the named file, or update mise (`mise self-update`) if the key is newer than this host's version.",
-  "origin fetch stale/missing": "Run `mise -C ~ dot sync`; if it fails, check the network and `gh auth status`.",
-  "tracked changes unverified": "Run `mise -C ~ dot status` and check that mise can read the tracked files.",
-  "source changes pending": "Run `mise -C ~ dot pull` to apply them now, or wait for the next 15-minute apply.",
+    "Run `mise -C ~ dot sync` to see the flagged file and line. A real secret: remove it and rotate it. " +
+    "Not a secret: add the exact value to `history.allow_secret_values` in your mise config.",
+  "native apply failure":
+    "Run `mise -C ~ dot pull` to see which file failed to apply, fix it, then pull again.",
+  "invalid declarations":
+    "Run `mise -C ~ dot status` to see the error. Fix the TOML in the named file, or update mise (`mise self-update`) if the key is newer than this host's version.",
+  "origin fetch stale/missing":
+    "Run `mise -C ~ dot sync`; if it fails, check the network and `gh auth status`.",
+  "tracked changes unverified":
+    "Run `mise -C ~ dot status` and check that mise can read the tracked files.",
+  "source changes pending":
+    "Run `mise -C ~ dot pull` to apply them now, or wait for the next 15-minute apply.",
 });
 
-export const syncCheck = (history: DotHistory, now: Date, origin?: { readonly url: string; readonly branch: string },
-  maxAge = MAX_AGE_SECONDS): Check => {
+export const syncCheck = (
+  history: DotHistory,
+  now: Date,
+  origin?: { readonly url: string; readonly branch: string },
+  maxAge = MAX_AGE_SECONDS,
+): Check => {
   const sync = history.sync ?? {};
   const watcher = history.health?.watcher ?? {};
   const issues: Array<string> = [];
   if (!history.enabled || history.watcher !== "running") issues.push("history watcher not running");
-  if (origin && (sync.origin !== origin.url || sync.branch !== origin.branch)) issues.push("unexpected sync origin/branch");
-  for (const [key, label] of [["conflicts", "sync conflicts"], ["last_error", "sync error"],
-    ["application_failure", "native apply failure"], ["validation_error", "invalid declarations"]] as const) {
+  if (origin && (sync.origin !== origin.url || sync.branch !== origin.branch))
+    issues.push("unexpected sync origin/branch");
+  for (const [key, label] of [
+    ["conflicts", "sync conflicts"],
+    ["last_error", "sync error"],
+    ["application_failure", "native apply failure"],
+    ["validation_error", "invalid declarations"],
+  ] as const) {
     const value = sync[key];
-    if (present(value)) issues.push(key === "last_error" && String(value).includes("looks like a secret")
-      ? "publication blocked by secret-safety scan; review locally" : label);
+    if (present(value))
+      issues.push(
+        key === "last_error" && String(value).includes("looks like a secret")
+          ? "publication blocked by secret-safety scan; review locally"
+          : label,
+      );
   }
-  if (present(watcher.consecutive_failures) || present(watcher.degraded)) issues.push("watcher degraded");
+  if (present(watcher.consecutive_failures) || present(watcher.degraded))
+    issues.push("watcher degraded");
   const stale = (value?: string | null) => !value || ageSeconds(value, now) > maxAge;
   if (stale(watcher.last_reconcile)) issues.push("watcher heartbeat stale/missing");
   if (stale(sync.last_fetch)) issues.push("origin fetch stale/missing");
-  if (history.unsaved === null || history.unsaved === undefined) issues.push("tracked changes unverified");
-  if (present(history.unsaved) || present(sync.pending_applications)) issues.push("source changes pending");
+  if (history.unsaved === null || history.unsaved === undefined)
+    issues.push("tracked changes unverified");
+  if (present(history.unsaved) || present(sync.pending_applications))
+    issues.push("source changes pending");
   const fixes = syncFixes(origin);
-  const steps = [...new Set(issues.map(issue => fixes[issue]).filter((fix): fix is string => !!fix))];
+  const steps = [
+    ...new Set(issues.map(issue => fixes[issue]).filter((fix): fix is string => !!fix)),
+  ];
   return issues.length
     ? check("Sync", "attention", issues.join("; "), "mise -C ~ dot status", steps.join("\n"))
     : check("Sync", "ok", "Watcher and origin current; no conflicts");
@@ -150,11 +238,22 @@ export const syncCheck = (history: DotHistory, now: Date, origin?: { readonly ur
 export const declarationsCheck = (history: DotHistory): Check => {
   const changed = history.sync?.declarations_changed;
   const action = "mise -C ~ bootstrap --dry-run";
-  if (typeof changed !== "boolean") return check("Declarations", "unknown", "Native declaration-review state unavailable", action,
-    "Run `mise -C ~ dot status` on this host to see why the state is missing.");
+  if (typeof changed !== "boolean")
+    return check(
+      "Declarations",
+      "unknown",
+      "Native declaration-review state unavailable",
+      action,
+      "Run `mise -C ~ dot status` on this host to see why the state is missing.",
+    );
   return changed
-    ? check("Declarations", "info", "Configuration changed since full bootstrap; informational reminder, not detected drift", action,
-      "Review with `mise -C ~ bootstrap --dry-run`; nothing is broken.")
+    ? check(
+        "Declarations",
+        "info",
+        "Configuration changed since full bootstrap; informational reminder, not detected drift",
+        action,
+        "Review with `mise -C ~ bootstrap --dry-run`; nothing is broken.",
+      )
     : check("Declarations", "ok", "No native declaration-review marker");
 };
 
@@ -169,30 +268,58 @@ type DotStatus = typeof DotStatus.Type;
 
 export const dotfilesCheck = (status: Pick<DotStatus, "files" | "edits" | "orphaned">): Check => {
   const healthy = new Set(["applied", "tracked", "absent", "not_on_machine"]);
-  const drift = [...status.files, ...status.edits].filter(item => !healthy.has(item.state)).length
-    + (status.orphaned?.length ?? 0);
+  const drift =
+    [...status.files, ...status.edits].filter(item => !healthy.has(item.state)).length +
+    (status.orphaned?.length ?? 0);
   return drift
-    ? check("Dotfiles", "attention", `${drift} entries need inspection`, "mise -C ~ dot status",
-      "Run `mise -C ~ dot status` to see each entry, then `mise -C ~ dot apply PATH` to restore the declared version.")
+    ? check(
+        "Dotfiles",
+        "attention",
+        `${drift} entries need inspection`,
+        "mise -C ~ dot status",
+        "Run `mise -C ~ dot status` to see each entry, then `mise -C ~ dot apply PATH` to restore the declared version.",
+      )
     : check("Dotfiles", "ok", "Declared dotfiles match");
 };
 
-export const SelectedTools = Schema.Record(Schema.String, Schema.NonEmptyArray(Schema.Struct({ installed: Schema.Boolean })));
+export const SelectedTools = Schema.Record(
+  Schema.String,
+  Schema.NonEmptyArray(Schema.Struct({ installed: Schema.Boolean })),
+);
 export const toolsCheck = (selected: typeof SelectedTools.Type): Check => {
   const tools = Object.values(selected);
-  if (tools.length === 0) return check("Tools", "unknown", "No selected tools reported",
-    "mise -C ~ ls --current", "Run `mise -C ~ ls --current` to inspect the selected tools.");
+  if (tools.length === 0)
+    return check(
+      "Tools",
+      "unknown",
+      "No selected tools reported",
+      "mise -C ~ ls --current",
+      "Run `mise -C ~ ls --current` to inspect the selected tools.",
+    );
   const missing = tools.flat().filter(version => !version.installed).length;
   return missing
-    ? check("Tools", "attention", `${missing} requested installations missing`, "mise -C ~ install", "Run `mise -C ~ install`.")
+    ? check(
+        "Tools",
+        "attention",
+        `${missing} requested installations missing`,
+        "mise -C ~ install",
+        "Run `mise -C ~ install`.",
+      )
     : check("Tools", "ok", `${tools.length} selected tools installed`);
 };
 
-export const diskFix = (os: "darwin" | "linux") => os === "darwin"
-  ? "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nCheck large folders with `du -sh ~/Library/Caches ~/dev/*/*/tmp`.\nEmpty the Trash."
-  : "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nClear package caches with `sudo apt-get clean`.";
+export const diskFix = (os: "darwin" | "linux") =>
+  os === "darwin"
+    ? "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nCheck large folders with `du -sh ~/Library/Caches ~/dev/*/*/tmp`.\nEmpty the Trash."
+    : "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nClear package caches with `sudo apt-get clean`.";
 
-export const diskCheck = (label: string, percent: number, freeGib: number, threshold: number, os: "darwin" | "linux"): Check =>
+export const diskCheck = (
+  label: string,
+  percent: number,
+  freeGib: number,
+  threshold: number,
+  os: "darwin" | "linux",
+): Check =>
   percent >= threshold
     ? check(label, "attention", `${percent}% allocated; ${freeGib} GiB free`, "df -h", diskFix(os))
     : check(label, "ok", `${percent}% allocated; ${freeGib} GiB free`);
@@ -203,20 +330,38 @@ export const launchdScheduleCheck = (output: string, label: string): Check => {
   const failed = failure !== null && Number(failure[1]) !== 0;
   return loaded && !failed
     ? check("Schedule", "ok", "Scheduled LaunchAgent loaded")
-    : check("Schedule", "attention", "Apply LaunchAgent needs inspection", `launchctl print gui/$(id -u)/${label}`,
-      `Restart it with \`launchctl kickstart -k gui/$(id -u)/${label}\`. If it is not loaded, review \`mise -C ~ bootstrap --dry-run\` and apply its services part.`);
+    : check(
+        "Schedule",
+        "attention",
+        "Apply LaunchAgent needs inspection",
+        `launchctl print gui/$(id -u)/${label}`,
+        `Restart it with \`launchctl kickstart -k gui/$(id -u)/${label}\`. If it is not loaded, review \`mise -C ~ bootstrap --dry-run\` and apply its services part.`,
+      );
 };
 
 export const systemdScheduleCheck = (output: string, unit: string): Check => {
-  const properties = Object.fromEntries(output.split("\n").filter(line => line.includes("=")).map(line => {
-    const index = line.indexOf("=");
-    return [line.slice(0, index), line.slice(index + 1)];
-  }));
-  const active = properties.LoadState === "loaded" && properties.ActiveState === "active" && properties.UnitFileState === "enabled";
+  const properties = Object.fromEntries(
+    output
+      .split("\n")
+      .filter(line => line.includes("="))
+      .map(line => {
+        const index = line.indexOf("=");
+        return [line.slice(0, index), line.slice(index + 1)];
+      }),
+  );
+  const active =
+    properties.LoadState === "loaded" &&
+    properties.ActiveState === "active" &&
+    properties.UnitFileState === "enabled";
   return active
     ? check("Schedule", "ok", "Scheduled systemd timer enabled and active")
-    : check("Schedule", "attention", "Apply timer stopped, disabled or missing", `systemctl --user status ${unit}`,
-      `Enable it with \`systemctl --user enable --now ${unit}\`.`);
+    : check(
+        "Schedule",
+        "attention",
+        "Apply timer stopped, disabled or missing",
+        `systemctl --user status ${unit}`,
+        `Enable it with \`systemctl --user enable --now ${unit}\`.`,
+      );
 };
 
 /** Parse `df -kP PATH` output into percent allocated and free GiB. */
@@ -226,5 +371,8 @@ export const parseDf = (output: string) => {
   const available = Number(fields[3]);
   if (!(total > 0) || Number.isNaN(available)) throw new Error("unexpected df output");
   // Allocated = total - available, so APFS volumes report their shared container, not just their own usage.
-  return { percent: Math.round(100 * (total - available) / total), freeGib: Math.round(available / 2 ** 20) };
+  return {
+    percent: Math.round((100 * (total - available)) / total),
+    freeGib: Math.round(available / 2 ** 20),
+  };
 };

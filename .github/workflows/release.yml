@@ -63,7 +63,7 @@ jobs:
           bun-version-file: package.json
       - uses: jdx/mise-action@v3
         with:
-          version: '2026.11.12'
+          version: "2026.11.12"
           install: false
           cache: false
           env: false

@@ -28,11 +28,11 @@ bun run build linux-x64       # only the named targets
 `scripts/build.ts` reads the version from `packages/cli/package.json` (which
 `machines --version` reports) and writes to `dist/`:
 
-| File | Contents |
-|---|---|
-| `machines-<os>-<arch>` | The executable |
+| File                                    | Contents                               |
+| --------------------------------------- | -------------------------------------- |
+| `machines-<os>-<arch>`                  | The executable                         |
 | `machines-<version>-<os>-<arch>.tar.gz` | A single `machines`; the release asset |
-| `SHA256SUMS` | Checksums of the archives |
+| `SHA256SUMS`                            | Checksums of the archives              |
 
 Targets are `darwin-arm64` (`bun-darwin-arm64`) and `linux-x64`
 (`bun-linux-x64-baseline`, glibc, no AVX2 requirement). Bun cross-compiles

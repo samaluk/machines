@@ -24,12 +24,21 @@ type ClaudeOptions = typeof ClaudeOptions.Type;
 
 const refuse = (message: string) => new Refusal({ message: `${MODULE}: ${message}` });
 
-const plan = Effect.fn("claude.plan")(function*(options: ClaudeOptions, { files, homes }: PlanContext) {
+const plan = Effect.fn("claude.plan")(function* (
+  options: ClaudeOptions,
+  { files, homes }: PlanContext,
+) {
   for (const scope of scopes) {
     const defaults = options.scopes[scope];
     if (!defaults) continue;
     const [namespace, ...route] = defaults.model.split("/");
-    if (namespace !== scope || !route.length || route.some(segment => !segment || segment === "." || segment === ".." || /[\s\\]/.test(segment))) {
+    if (
+      namespace !== scope ||
+      !route.length ||
+      route.some(
+        segment => !segment || segment === "." || segment === ".." || /[\s\\]/.test(segment),
+      )
+    ) {
       return yield* refuse(`the ${scope} model must be a route in the ${scope}/ account scope.`);
     }
   }
@@ -51,11 +60,16 @@ const plan = Effect.fn("claude.plan")(function*(options: ClaudeOptions, { files,
       continue;
     }
 
-    const values = { model: defaults.model, effortLevel: defaults.effort, autoCompactEnabled: defaults.auto_compact };
+    const values = {
+      model: defaults.model,
+      effortLevel: defaults.effort,
+      autoCompactEnabled: defaults.auto_compact,
+    };
     const keys = Object.keys(values).join(", ");
-    const after = yield* editJson(text, Object.entries(values).map(([key, value]) => ({ op: "set", path: [key], value }))).pipe(
-      Effect.mapError(error => refuse(`${file}: ${error.message}`)),
-    );
+    const after = yield* editJson(
+      text,
+      Object.entries(values).map(([key, value]) => ({ op: "set", path: [key], value })),
+    ).pipe(Effect.mapError(error => refuse(`${file}: ${error.message}`)));
     if (after === text) files.note(MODULE, id, "aligned", keys);
     else yield* files.propose(MODULE, file, after, keys);
   }
@@ -68,6 +82,8 @@ export const claude = defineModule({
   locks: (options, { expand }) => {
     if (!options.cpa) return [];
     const root = expand(options.cpa.root).replace(/\/+$/, "");
-    return existsSync(`${root}/gateway.json`) ? [{ path: `${root}/sync-state/lock`, label: "CPA refresh" }] : [];
+    return existsSync(`${root}/gateway.json`)
+      ? [{ path: `${root}/sync-state/lock`, label: "CPA refresh" }]
+      : [];
   },
 });
