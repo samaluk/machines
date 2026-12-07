@@ -1,0 +1,7 @@
+[tools]
+bun = "1.4.4"
+hk = "2.15.0"
+
+[settings]
+idiomatic_version_file_enable_tools = ["node", "pnpm"]
+idiomatic_version_file_disable_files = []

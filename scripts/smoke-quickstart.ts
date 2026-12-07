@@ -22,7 +22,7 @@ const smoke = Effect.gen(function* () {
   ) {
     return yield* new Refusal({
       message:
-        "Put mise on PATH and run bun scripts/smoke-quickstart.ts PATH_TO_MACHINES or --published OWNER/REPO vVERSION.",
+        "Put mise on PATH and run vp run smoke:quickstart PATH_TO_MACHINES or --published OWNER/REPO vVERSION.",
     });
   }
   const fs = yield* FileSystem.FileSystem;

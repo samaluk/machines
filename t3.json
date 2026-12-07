@@ -1,8 +1,12 @@
 {
   "$schema": "https://t3.codes/schema/t3.json",
   "scripts": [
-    { "name": "Install", "command": "bun install --frozen-lockfile", "icon": "configure" },
-    { "name": "Typecheck", "command": "bun run check", "icon": "test" },
-    { "name": "Test", "command": "bun test", "icon": "test" }
+    {
+      "name": "Install",
+      "command": "mise install && mise exec -- pnpm install --frozen-lockfile",
+      "icon": "configure"
+    },
+    { "name": "Check", "command": "mise exec -- hk check --all", "icon": "test" },
+    { "name": "Test", "command": "mise exec -- pnpm exec vp run test:bun", "icon": "test" }
   ]
 }

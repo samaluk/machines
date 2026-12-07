@@ -15,24 +15,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
+      - uses: ./.github/actions/setup
       - name: Tag matches the CLI version
         run: |
-          version=$(bun -e 'console.log((await Bun.file("packages/cli/package.json").json()).version)')
+          version=$(mise exec -- bun -e 'console.log((await Bun.file("packages/cli/package.json").json()).version)')
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "Tag $GITHUB_REF_NAME does not match packages/cli/package.json version $version" >&2
             exit 1
           fi
-      - run: bun run check
-      - run: bun test
+      - run: mise exec -- hk check --all
       - name: Prepare notices and relinkable application
+        shell: bash
         run: |
           mkdir -p release
-          bun build --target=bun --packages=bundle --outfile=release/machines-relink.mjs packages/cli/src/main.ts
-          bun release/machines-relink.mjs --version | grep -Fx "machines $GITHUB_REF_NAME"
+          mise exec -- pnpm exec vp run build:relink
+          mise exec -- bun release/machines-relink.mjs --version | grep -Fx "machines $GITHUB_REF_NAME"
           {
             cat THIRD_PARTY_NOTICES.md
             for file in LICENSE LICENSES/*; do
@@ -58,21 +55,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - uses: jdx/mise-action@v3
-        with:
-          version: "2026.11.12"
-          install: false
-          cache: false
-          env: false
-          reshim: false
-      - run: bun install --frozen-lockfile
-      - run: bun run build ${{ matrix.target }}
+      - uses: ./.github/actions/setup
+      - run: mise exec -- pnpm exec vp run build ${{ matrix.target }}
       # Each target builds on its own platform, so the executable can be run
       # here without Bun on PATH.
       - name: Smoke test
+        shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
           tar -xzf dist/machines-*-${{ matrix.target }}.tar.gz -C "$RUNNER_TEMP/smoke"
@@ -80,7 +68,7 @@ jobs:
             env PATH=/usr/bin:/bin ./machines --version | grep -F "${GITHUB_REF_NAME}"
             env PATH=/usr/bin:/bin ./machines --help > /dev/null
             env PATH=/usr/bin:/bin ./machines skill-layout | grep -F 'linkAuthoritySettings')
-          bun scripts/smoke-quickstart.ts "$RUNNER_TEMP/smoke/machines"
+          mise exec -- pnpm exec vp run smoke:quickstart "$RUNNER_TEMP/smoke/machines"
       - uses: actions/upload-artifact@v4
         with:
           name: machines-${{ matrix.target }}

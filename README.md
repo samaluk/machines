@@ -83,9 +83,28 @@ configuration exits with code 2. `--all` can select privileged native resources.
 | `packages/modules/*`               | Opt-in inventory, file projections and native operations. Modules use public workspace package exports.         |
 | `packages/cli` (`@machines/cli`)   | The `machines` command: loads your config, validates it, composes enabled modules.                              |
 
-`boundary.test.ts` fails the build when a package reaches past another's
-public entry. Run `bun install --frozen-lockfile`, then `bun run check` (Effect
-tsgo) and `bun test`. `bun run start -- --help` runs the CLI from source.
+`boundary.test.ts` fails the test suite when a package reaches past another's
+public entry.
+
+## Develop
+
+With mise and Git installed, run:
+
+```sh
+mise install
+mise exec -- pnpm install --frozen-lockfile
+mise exec -- hk install --mise
+mise exec -- hk check --all
+mise exec -- pnpm exec vp run start --help
+```
+
+The full check runs Vite+ formatting, lint and type checks, Effect compiler
+diagnostics, and the Bun test suite. To run only the suite, use
+`mise exec -- pnpm exec vp run test:bun`. Bun runs the tests that use
+`bun:test`, Bun APIs, and the Effect Bun platform.
+
+To run the PR code quality audit locally, use
+`mise --env fallow exec -- pnpm exec vp run fallow --base origin/main`.
 
 ## Install
 
@@ -101,8 +120,8 @@ For the first download, run
 `MISE_USE_VERSIONS_HOST=false mise install github:samaluk/machines@0.7.0`
 to fetch the release directly from GitHub.
 
-`bun run build` builds the executables into `dist/`; pushing a `v<version>` tag
-publishes them. See [docs/distribution.md](docs/distribution.md).
+`mise exec -- pnpm exec vp run build` builds the executables into `dist/`.
+Pushing a `v<version>` tag publishes them. See [docs/distribution.md](docs/distribution.md).
 
 ## Configure
 
@@ -277,12 +296,12 @@ configured homes with no known layout. It uses the same harness types as the
 installation's `homes` declarations. The command reads configuration and
 prints JSON without creating directories or claiming placements.
 
-With Bun and Git installed, run from this directory:
+Run from this directory:
 
 ```sh
 machines project-inventory --checkout /path/to/checkout
 machines project-plan --checkout /path/to/checkout --config /path/to/skill-home.json --machine workstation
-bun test
+mise exec -- pnpm exec vp run test:bun
 ```
 
 `project-inventory` works with Git alone. With adapters it compares declared

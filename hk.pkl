@@ -1,0 +1,41 @@
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+
+min_hk_version = "2.15.0"
+
+local fullChecks = new Mapping<String, Step> {
+  ["static"] {
+    check = "pnpm exec vp check"
+  }
+  ["effect-diagnostics"] {
+    check = "pnpm exec vp run effect:diagnostics"
+  }
+  ["tests"] {
+    check = "pnpm exec vp run test:bun"
+    depends = List("static", "effect-diagnostics")
+  }
+}
+
+hooks {
+  ["check"] {
+    steps = fullChecks
+  }
+  ["pre-commit"] {
+    stash = "git"
+    steps {
+      ["static"] {
+        glob = List("**/*.ts", "**/*.json", "**/*.yml", "**/*.yaml", "**/*.md")
+        check = "pnpm exec vp check --no-error-on-unmatched-pattern -- {{files}}"
+      }
+    }
+  }
+  ["pre-push"] {
+    steps = fullChecks
+  }
+  ["commit-msg"] {
+    steps {
+      ["conventional-commit"] {
+        check = "hk util check-conventional-commit {{commit_msg_file}}"
+      }
+    }
+  }
+}

@@ -21,8 +21,8 @@ or Node. Private release mirrors require a GitHub token with read access.
 ## Build
 
 ```sh
-bun run build                 # dist/ for darwin-arm64 and linux-x64
-bun run build linux-x64       # only the named targets
+mise exec -- pnpm exec vp run build           # dist/ for darwin-arm64 and linux-x64
+mise exec -- pnpm exec vp run build linux-x64 # only the named target
 ```
 
 `scripts/build.ts` reads the version from `packages/cli/package.json` (which
@@ -43,21 +43,21 @@ executables don't autoload `.env` or `bunfig.toml` from the working directory.
 
 Bump `version` in `packages/cli/package.json`, commit, and push a tag
 `v<version>`. `.github/workflows/release.yml` checks that the tag matches the
-version, runs `bun run check` and `bun test`, builds each target on its own
+version, runs `hk check --all`, builds each target on its own
 runner (macOS arm64 and Linux x64), checks the executable without Bun on
 `PATH`, and runs the checked-in quickstart with mise 2026.11.12 and an isolated
 home. Once those checks pass it publishes the archives, checksums, third-party
 notices, and the JavaScript application bundle for relinking with a modified
 Bun runtime. See the [third-party notices](../THIRD_PARTY_NOTICES.md).
-`.github/workflows/ci.yml` runs check and test on pull requests and `main`.
+`.github/workflows/ci.yml` runs the same hk checks on pull requests and `main`.
 
 To exercise a release candidate before tagging, run the quickstart smoke check
 with the binary for your host:
 
 ```sh
-bun scripts/smoke-quickstart.ts dist/machines-darwin-arm64
+mise exec -- pnpm exec vp run smoke:quickstart dist/machines-darwin-arm64
 # On Linux x86-64:
-bun scripts/smoke-quickstart.ts dist/machines-linux-x64
+mise exec -- pnpm exec vp run smoke:quickstart dist/machines-linux-x64
 ```
 
 After publishing, the release workflow checks the public install on macOS
@@ -68,7 +68,7 @@ applies the setup and checks convergence. To check an existing release, run
 the **Published quickstart** workflow with its tag or run the check locally:
 
 ```sh
-bun scripts/smoke-quickstart.ts --published samaluk/machines v0.7.0
+mise exec -- pnpm exec vp run smoke:quickstart --published samaluk/machines v0.7.0
 ```
 
 ## Asset names and mise

@@ -13,12 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - run: bun run check
-      - run: bun test
+      - uses: ./.github/actions/setup
+      - run: mise exec -- hk check --all
 
   fallow:
     if: github.event_name == 'pull_request'
@@ -28,17 +24,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - name: Install Fallow
-        run: npm install --prefix "$RUNNER_TEMP/fallow" --no-audit --no-fund fallow@3.54.0
+      - uses: ./.github/actions/setup
       - name: Report new code quality findings
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         # Audit against the base without limiting findings to added lines.
         # A removed call can make an export in an unchanged file unused.
-        run: |
-          "$RUNNER_TEMP/fallow/node_modules/.bin/fallow" audit --base "$PR_BASE_SHA" \
-            --format github-summary >> "$GITHUB_STEP_SUMMARY" || test "$?" -eq 1
+        run: mise --env fallow exec -- pnpm exec vp run fallow:ci

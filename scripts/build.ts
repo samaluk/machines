@@ -1,8 +1,8 @@
 // Builds the standalone `machines` executable for each release target with
 // `bun build --compile`, then packs each into a release archive.
 //
-//   bun run build                 # every target
-//   bun run build darwin-arm64    # only the named targets
+//   vp run build                 # every target
+//   vp run build darwin-arm64    # only the named targets
 //
 // Output in dist/: machines-<os>-<arch> (the executable) and
 // machines-<version>-<os>-<arch>.tar.gz (holding a single `machines`), plus
