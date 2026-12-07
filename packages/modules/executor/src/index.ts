@@ -42,13 +42,13 @@ const Context = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/));
 /** Approval modes Executor Connect can preselect when a client first authorizes. */
 export const Elicitation = Schema.Literals(["automatic", "browser"]);
 type Elicitation = typeof Elicitation.Type;
-const DEFAULT_ELICITATION: Elicitation = "browser";
+const DEFAULT_ELICITATION: Elicitation = "automatic";
 
 export const ExecutorOptions = Schema.Struct({
   /** Credential-free HTTPS origin of the Executor service. */
   origin: Schema.String,
   /**
-   * Approval mode written into every managed URL (default `browser`). Executor saves
+   * Approval mode written into every managed URL (default `automatic`). Executor saves
    * the chosen mode in each client's grant, so existing grants keep their mode until
    * that client reconnects.
    */

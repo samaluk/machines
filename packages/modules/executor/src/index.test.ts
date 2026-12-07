@@ -33,6 +33,8 @@ const options = Schema.decodeSync(executor.options)({
   optional: ["antigravity/*"],
 });
 const url = (context: string) => serverUrl(options, context);
+/** URLs that earlier releases wrote before the mode was declarable. */
+const browserUrl = (context: string) => serverUrl({ ...options, elicitation: "browser" }, context);
 const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 const profiles = ".config/cpa/profiles";
 const instance = (name: string) =>
@@ -77,13 +79,13 @@ const fixture: Record<string, string> = {
     model: "x",
   }),
   [`${profiles}/personal/fx-home/.fx/mcp.json`]: json({
-    mcpServers: { "executor-personal": { url: url("personal"), type: "http" } },
+    mcpServers: { "executor-personal": { url: browserUrl("personal"), type: "http" } },
   }),
-  [`${profiles}/work/codex/config.toml`]: `model = "work/x"\n\n[mcp_servers.executor-personal]\nurl = "${url("personal")}"\n\n[features]\napps = false\n`,
+  [`${profiles}/work/codex/config.toml`]: `model = "work/x"\n\n[mcp_servers.executor-personal]\nurl = "${browserUrl("personal")}"\n\n[features]\napps = false\n`,
   [`${profiles}/work/claude/.claude.json`]: json({
     mcpServers: {
-      "executor-personal": { type: "http", url: url("personal") },
-      "executor-work": { type: "http", url: url("work") },
+      "executor-personal": { type: "http", url: browserUrl("personal") },
+      "executor-work": { type: "http", url: browserUrl("work") },
       local: { command: "x" },
     },
   }),
@@ -91,7 +93,7 @@ const fixture: Record<string, string> = {
   [`${profiles}/work/config/opencode/opencode.json`]: json({
     mcp: {
       servers: {
-        "executor-university": { url: url("university"), type: "remote", enabled: false },
+        "executor-university": { url: browserUrl("university"), type: "remote", enabled: false },
       },
     },
   }),
@@ -146,16 +148,17 @@ test("preserves unrelated configuration and confines grants to each scope", asyn
   expect(Object.keys(work.mcp_servers)).toEqual(["executor-work"]);
 });
 
-test("defaults to browser elicitation and accepts only known modes", () => {
-  expect(new URL(url("work")).searchParams.get("elicitation_mode")).toBe("browser");
+test("defaults to automatic elicitation, keeps an explicit browser choice and accepts only known modes", () => {
+  expect(new URL(url("work")).searchParams.get("elicitation_mode")).toBe("automatic");
+  expect(new URL(browserUrl("work")).searchParams.get("elicitation_mode")).toBe("browser");
   expect(() =>
     Schema.decodeUnknownSync(executor.options)({ ...options, elicitation: "silent" }),
   ).toThrow();
 });
 
-test("a declared mode converges in one apply, reports grant migration, and exposes reverted drift", async () => {
+test("the default mode converges in one apply, reports grant migration, and exposes reverted drift", async () => {
   const root = make();
-  const automatic = installation(root, { elicitation: "automatic" });
+  const automatic = installation(root);
   const plan = await run(computePlan(automatic));
   const work = join(root, `${profiles}/work/claude/.claude.json`);
   const after = JSON.parse(
