@@ -177,6 +177,20 @@ test("an omitted mode never rewrites an existing URL, so URL-keyed sign-ins surv
   expect((await run(computePlan(installation(root)))).changes).toEqual([]);
 });
 
+test("a validated URL whose mode already matches is kept byte for byte", async () => {
+  const reordered = `${declaration.origin}/mcp?elicitation_mode=automatic&connection=${declaration.connections.work}`;
+  for (const overrides of [{}, { elicitation: "automatic" as const }]) {
+    const root = make();
+    writeFileSync(
+      workClaude(root),
+      json({ mcpServers: { "executor-work": { type: "http", url: reordered } } }),
+    );
+    const plan = await run(computePlan(installation(root, overrides)));
+    expect(plan.changes.map(change => change.path)).not.toContain(workClaude(root));
+    expect(plan.notes.filter(note => note.target === "work/claude")).toEqual([]);
+  }
+});
+
 test("a declared mode converges in one apply, notes only rewritten servers, and exposes reverted drift", async () => {
   const root = make();
   const automatic = installation(root, { elicitation: "automatic" });

@@ -104,24 +104,24 @@ const validate = (options: Options) =>
   });
 
 const serverName = (context: string) => `executor-${context}`;
-/** `mode` null keeps a URL without the parameter (Executor then preselects Automatic). */
 export const serverUrl = (
   options: Options,
   context: string,
-  mode: string | null = options.elicitation ?? DEFAULT_ELICITATION,
+  mode: string = options.elicitation ?? DEFAULT_ELICITATION,
 ) =>
   `${options.origin}/mcp?${new URLSearchParams({
     connection: options.connections[context]!,
-    ...(mode === null ? {} : { elicitation_mode: mode }),
+    elicitation_mode: mode,
   })}`;
 
 /**
  * Reserved names must point at their own grant; nothing else may reach the endpoint.
- * Returns each existing reserved name's approval-mode parameter (null when absent).
+ * Returns each existing reserved name's validated URL and approval-mode parameter
+ * (null when absent).
  */
 const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
   Effect.gen(function* () {
-    const modes = new Map<string, string | null>();
+    const modes = new Map<string, { readonly url: string; readonly mode: string | null }>();
     if (servers === undefined) return modes;
     if (typeof servers !== "object" || servers === null || Array.isArray(servers))
       return yield* refuse("native MCP configuration is not an object.");
@@ -161,7 +161,10 @@ const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
             "a reserved Executor name has an alternate authentication override.",
           );
         }
-        modes.set(name, parsed.searchParams.get("elicitation_mode"));
+        modes.set(name, {
+          url: entry.url as string,
+          mode: parsed.searchParams.get("elicitation_mode"),
+        });
       } else if (
         parsed &&
         parsed.host === origin.host &&
@@ -204,21 +207,28 @@ const planHome = Effect.fn("executor.planHome")(function* (
   const unwanted = Object.keys(options.connections)
     .map(serverName)
     .filter(name => !wantedNames.includes(name));
-  /** Retained servers keep their URL unless a mode is declared; notes cover declared changes. */
-  const project = (existing: ReadonlyMap<string, string | null>) =>
+  /**
+   * Retained servers keep their exact URL string (a client may key its sign-in by it)
+   * unless a declared mode differs; notes cover those declared changes.
+   */
+  const project = (
+    existing: ReadonlyMap<string, { readonly url: string; readonly mode: string | null }>,
+  ) =>
     contexts.map(context => {
       const name = serverName(context);
-      const current = existing.get(name);
+      const previous = existing.get(name);
+      const current = previous?.mode;
       const declared = options.elicitation;
-      if (declared && current !== undefined && current !== declared)
+      if (previous && (declared === undefined || current === declared))
+        return [name, previous.url] as const;
+      if (declared && previous)
         files.note(
           MODULE,
           home.id,
           "reauthorize",
           `${name} now preselects ${declared} (was ${current ?? "unset"}); its grant keeps the mode it was approved with until you revoke it in Executor under Connections → Connected agents and sign in again`,
         );
-      const mode = declared ?? (current === undefined ? DEFAULT_ELICITATION : current);
-      return [name, serverUrl(options, context, mode)] as const;
+      return [name, serverUrl(options, context, declared ?? DEFAULT_ELICITATION)] as const;
     });
   let after: string;
   if (native.format === "toml") {
