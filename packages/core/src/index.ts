@@ -1,12 +1,6 @@
 // Public API of @machines/core. Modules and the CLI import only from here.
-export { runBootstrap, type BootstrapInstallation } from "./bootstrap.js";
-export {
-  htmlBlockMarkers,
-  miseBlockMarkers,
-  readBlock,
-  writeBlock,
-  type BlockMarkers,
-} from "./edit/block.js";
+export type { BootstrapInstallation } from "./bootstrap.js";
+export { htmlBlockMarkers, miseBlockMarkers, writeBlock, type BlockMarkers } from "./edit/block.js";
 export { editJson, parseJson, type JsonOperation, type JsonPath } from "./edit/json.js";
 export { ConfigEditError, deepEqual } from "./edit/shared.js";
 export {
@@ -60,7 +54,6 @@ export {
 export { capture, captureBytes, collectBytes, runNativeOperation } from "./process.js";
 export {
   InventorySources,
-  runProjectInventory,
   type IntentSelection,
   type InventoryPlatform,
   type InventorySourceSet,

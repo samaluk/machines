@@ -44,7 +44,6 @@ export const SkillStatus = Schema.Struct({
     ),
   ),
 });
-export type SkillStatus = typeof SkillStatus.Type;
 export type Receipt = typeof receipt.Type;
 
 const policyScope = Schema.Struct({

@@ -152,6 +152,9 @@ routine = "dotfiles,mise-shell-activate,tools,task"
 command = ["~/.local/bin/mise", "-C", "{home}", "skills-home"]
 ```
 
+To migrate a config that sets `bootstrap.parts`, put that value under
+`bootstrap.scopes.routine` and set `bootstrap.defaultScope = "routine"`.
+
 Existing TypeScript configs load as modules. Use a trusted file. The type
 import below points to a Machines source checkout for editor completion and
 type checking. The installed binary erases the import at runtime.

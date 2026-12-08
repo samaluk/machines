@@ -2,13 +2,11 @@ import { Console, Effect, FileSystem, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { NativeFailure, Refusal } from "./errors.js";
-import { cliServices, cliOptions, runMain } from "./runtime.js";
 
 export interface BootstrapInstallation {
   readonly directory?: string;
   readonly executable?: string;
   readonly scopes?: Readonly<Record<string, string>>;
-  readonly parts?: string;
   readonly defaultScope?: string;
 }
 
@@ -59,8 +57,6 @@ const selectScope = Effect.fn("bootstrap.selectScope")(function* (
     }
     return { kind: "named", name, parts: yield* selectParts(installation.scopes[name]) } as const;
   }
-  if (installation.parts !== undefined)
-    return { kind: "parts", parts: yield* selectParts(installation.parts) } as const;
   return yield* new Refusal({ message: "Select --only PARTS or explicitly opt in with --all." });
 });
 
@@ -219,12 +215,3 @@ export function bootstrapCommand(installation: BootstrapInstallation = {}) {
     ]),
   );
 }
-
-export function runBootstrap(args: string[], installation?: BootstrapInstallation) {
-  Command.runWith(
-    bootstrapCommand(installation),
-    cliOptions,
-  )(args).pipe(Effect.provide(cliServices), runMain);
-}
-
-if (import.meta.main) runBootstrap(process.argv.slice(2));

@@ -653,7 +653,7 @@ test("a standalone Machines launcher routes commands with installation options",
     `import { runMachines } from ${JSON.stringify(new URL("./machines.ts", import.meta.url).href)};
 import { InventorySources } from ${JSON.stringify(new URL("./project-inventory.ts", import.meta.url).href)};
 import { Effect, Layer } from ${JSON.stringify(import.meta.resolve("effect"))};
-runMachines(process.argv.slice(2), { bootstrap: { directory: ${JSON.stringify(home)}, parts: 'task' }, inventory: Layer.succeed(InventorySources, { readSkillHome: () => Effect.succeed(${JSON.stringify(status)}), readSkillIntent: () => Effect.succeed(${JSON.stringify(intent)}) }) });`,
+runMachines(process.argv.slice(2), { bootstrap: { directory: ${JSON.stringify(home)}, scopes: { routine: 'task' }, defaultScope: 'routine' }, inventory: Layer.succeed(InventorySources, { readSkillHome: () => Effect.succeed(${JSON.stringify(status)}), readSkillIntent: () => Effect.succeed(${JSON.stringify(intent)}) }) });`,
   );
   const run = (...args: string[]) => Bun.spawnSync([process.execPath, launcher, ...args]);
   expect(run("--help").stdout.toString()).toContain("project-inventory");
@@ -664,7 +664,8 @@ runMachines(process.argv.slice(2), { bootstrap: { directory: ${JSON.stringify(ho
     unsupported: [],
   });
   expect(JSON.parse(run("bootstrap", "describe").stdout.toString()).selection).toEqual({
-    kind: "parts",
+    kind: "named",
+    name: "routine",
     parts: "task",
   });
   const report = JSON.parse(run("project-inventory", "--checkout", worktree).stdout.toString());

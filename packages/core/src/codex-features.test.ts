@@ -46,7 +46,7 @@ cat "$CODEX_HOME/listing"
     const result = Bun.spawnSync(
       [
         process.execPath,
-        join(import.meta.dir, "machines.ts"),
+        join(import.meta.dir, "../../cli/src/main.ts"),
         "codex-features",
         "preview",
         "--policy",

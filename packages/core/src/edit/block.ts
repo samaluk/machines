@@ -39,19 +39,6 @@ const lines = (text: string) => {
   return result;
 };
 
-/** The current body between markers, or null without a block. */
-export const readBlock = (
-  text: string,
-  markers: BlockMarkers,
-): Effect.Effect<string | null, ConfigEditError> =>
-  Effect.try({
-    try: () => {
-      const found = locate(text, markers);
-      return found ? text.slice(found.bodyStart, found.bodyEnd) : null;
-    },
-    catch: error => error as ConfigEditError,
-  });
-
 function locate(text: string, markers: BlockMarkers) {
   const all = lines(text);
   const prefix = markers.beginPrefix ?? markers.begin;
@@ -61,7 +48,7 @@ function locate(text: string, markers: BlockMarkers) {
   if (begins.length !== 1 || ends.length !== 1 || ends[0]!.start < begins[0]!.end) {
     return fail("The managed block markers are incomplete or repeated; edit this file manually.");
   }
-  return { begin: begins[0]!, end: ends[0]!, bodyStart: begins[0]!.end, bodyEnd: ends[0]!.start };
+  return { begin: begins[0]!, end: ends[0]! };
 }
 
 /**
@@ -96,7 +83,7 @@ export const writeBlock = (
       }
       const block = `${markers.begin}${eol}${normalized}${markers.end}${eol}`;
       if (!source.length) return block;
-      return source + (/\n$/.test(source) ? "" : eol) + block;
+      return source + (source.endsWith("\n") ? "" : eol) + block;
     },
     catch: error => error as ConfigEditError,
   });

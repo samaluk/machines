@@ -4,7 +4,6 @@ import { Command, Flag } from "effect/cli";
 import type { ChildProcessSpawner } from "effect/process";
 import { openCheckout, type Checkout } from "./checkout.js";
 import { NativeFailure, Refusal, type SourceReadFailure } from "./errors.js";
-import { cliServices, cliOptions, runMain } from "./runtime.js";
 import {
   destinationPresence,
   inspectGitVisibility,
@@ -228,15 +227,3 @@ export const projectPlanCommand = Command.make(
     "Preview declared project skill destinations without preparing an apply review",
   ),
 );
-
-export function runProjectInventory(
-  args: string[],
-  sources: SourceLayer = InventorySources.offline,
-) {
-  Command.runWith(
-    projectInventoryCommand,
-    cliOptions,
-  )(args).pipe(Effect.provide(Layer.provideMerge(sources, cliServices)), runMain);
-}
-
-if (import.meta.main) runProjectInventory(process.argv.slice(2));

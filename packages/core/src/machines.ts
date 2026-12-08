@@ -64,5 +64,3 @@ export function runMachines(
     runMain,
   );
 }
-
-if (import.meta.main) runMachines(process.argv.slice(2));

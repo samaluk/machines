@@ -13,7 +13,7 @@ type Supervisor = "launchd" | "systemd";
 export const userSupervisor = (platform = process.platform): Supervisor | undefined =>
   platform === "darwin" ? "launchd" : platform === "linux" ? "systemd" : undefined;
 
-export interface UserUnit {
+interface UserUnit {
   readonly path: string;
   readonly label: string;
   readonly program: string;
@@ -170,7 +170,7 @@ export const installUserUnit = Effect.fn("userService.install")(function* (
   yield* Console.log(`${unit.label}: unit file installed.`);
 });
 
-export const supervisorCommand = Effect.fn("userService.command")(function* (
+const supervisorCommand = Effect.fn("userService.command")(function* (
   supervisor: Supervisor,
   args: readonly string[],
 ) {

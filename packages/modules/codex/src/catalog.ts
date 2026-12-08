@@ -39,7 +39,7 @@ const CONFLICTS = [
   "model_auto_compact_token_limit_scope",
 ];
 
-export interface CatalogSetup {
+interface CatalogSetup {
   readonly descriptor: Descriptor;
   readonly home: HarnessHome;
   readonly config: string;
@@ -112,7 +112,7 @@ const catalogSetup = Effect.fn("codex.catalog.select")(function* (
 });
 
 /** `codex --version` output, or empty when it cannot run. */
-export const codexVersion = (binary: string | undefined) =>
+const codexVersion = (binary: string | undefined) =>
   binary === undefined
     ? Effect.succeed("")
     : capture(

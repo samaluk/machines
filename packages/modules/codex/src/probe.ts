@@ -14,15 +14,15 @@ import { Effect, FileSystem, Path } from "effect";
 import { ChildProcess } from "effect/process";
 import { refuse } from "./options.js";
 
-export const FALLBACK_WINDOW = 272000;
-export const USABLE_PERCENT = 95;
+const FALLBACK_WINDOW = 272000;
+const USABLE_PERCENT = 95;
 export const FALLBACK_USABLE = Math.floor((FALLBACK_WINDOW * USABLE_PERCENT) / 100);
 const REQUEST_FIELDS = ["instructions", "input", "tools"] as const;
-export const DEFERRED_NOTE = "<tools>\nDeferred tool namespaces:\n";
+const DEFERRED_NOTE = "<tools>\nDeferred tool namespaces:\n";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Item = { [key: string]: Json };
-export interface Snapshot {
+interface Snapshot {
   instructions?: Json;
   input: Item[];
   tools?: Item[];

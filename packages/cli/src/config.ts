@@ -15,7 +15,7 @@ import { modules } from "./modules.js";
 type BuiltIn = (typeof modules)[number];
 type OptionsOf<M> = M extends MachinesModule<string, infer Options> ? Options : never;
 
-/** Installation options shared by TOML and legacy module configs. */
+/** Installation options shared by TOML and module configs. */
 export interface MachinesConfig {
   /** How `machines bootstrap` runs mise on this host. Paths may start with `~/`. */
   readonly bootstrap?: BootstrapInstallation;
@@ -26,10 +26,10 @@ export interface MachinesConfig {
   readonly modules?: { readonly [M in BuiltIn as M["name"]]?: OptionsOf<M> };
 }
 
-export class ConfigError extends Schema.TaggedError<
-  ConfigError,
-  { readonly brand: unique symbol }
->()("ConfigError", { message: Schema.String }) {}
+class ConfigError extends Schema.TaggedError<ConfigError, { readonly brand: unique symbol }>()(
+  "ConfigError",
+  { message: Schema.String },
+) {}
 
 const Shape = Schema.Struct({
   bootstrap: Schema.optionalKey(
@@ -37,7 +37,6 @@ const Shape = Schema.Struct({
       directory: Schema.optionalKey(Schema.String),
       executable: Schema.optionalKey(Schema.String),
       scopes: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
-      parts: Schema.optionalKey(Schema.String),
       defaultScope: Schema.optionalKey(Schema.String),
     }),
   ),
@@ -54,7 +53,7 @@ const Shape = Schema.Struct({
 const CONFIG_FILES = ["machines.config.toml", "machines.config.ts"] as const;
 
 /** `MACHINES_CONFIG`, else the nearest config, preferring TOML within the same directory. */
-export const findConfig = Effect.fn("config.find")(function* () {
+const findConfig = Effect.fn("config.find")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const explicit = yield* Config.String("MACHINES_CONFIG").pipe(
@@ -86,8 +85,7 @@ export const findConfig = Effect.fn("config.find")(function* () {
   }
 });
 
-export interface LoadedConfig {
-  readonly source: Option.Option<string>;
+interface LoadedConfig {
   readonly bootstrap?: BootstrapInstallation;
   readonly status?: StatusOptions;
   readonly enabled: ReadonlyArray<{ readonly module: MachinesModule; readonly options: unknown }>;
@@ -125,7 +123,7 @@ export const loadConfig = Effect.fn("config.load")(function* () {
     path === "~" ? home : path.startsWith("~/") ? `${home}/${path.slice(2)}` : path;
   const source = yield* findConfig();
   if (Option.isNone(source)) {
-    const empty: LoadedConfig = { source, enabled: [], context: { home, expand, homes: [] } };
+    const empty: LoadedConfig = { enabled: [], context: { home, expand, homes: [] } };
     return empty;
   }
   const input = yield* readConfig(source.value);
@@ -181,7 +179,6 @@ export const loadConfig = Effect.fn("config.load")(function* () {
       : { executable: expand(decoded.bootstrap.executable) }),
   };
   const loaded: LoadedConfig = {
-    source,
     ...(bootstrap ? { bootstrap } : {}),
     ...(decoded.status ? { status: decoded.status } : {}),
     enabled,
