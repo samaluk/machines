@@ -108,9 +108,10 @@ const plan = Effect.fn("codex.plan")(function* (options: CodexOptions, context: 
   if (!managed) files.note(MODULE, "cpa", "deferred", "no CPA profiles on this host");
 
   // Capability catalogs: per-route context metadata for each provisioned CPA scope.
+  const scopes = new Map(Object.entries(options.scopes));
   const advertised = new Map<string, ReadonlySet<string>>();
   if (root && gateway) {
-    for (const [scope, policy] of Object.entries(options.scopes)) {
+    for (const [scope, policy] of scopes) {
       const paths = cpaPaths(root, scope);
       const catalog = yield* files.readText(paths.catalog);
       if (catalog === null || (yield* files.read(paths.config)) === null) continue;
@@ -128,7 +129,7 @@ const plan = Effect.fn("codex.plan")(function* (options: CodexOptions, context: 
   if (managed) {
     for (const home of selectHomes(homes, options.homes, ["codex"])) {
       if (home.role === "profile") {
-        const policy = options.scopes[home.scope];
+        const policy = scopes.get(home.scope);
         if (!policy) {
           files.note(MODULE, home.id, "skipped", `no declarations for scope ${home.scope}`);
           continue;
@@ -148,13 +149,13 @@ const plan = Effect.fn("codex.plan")(function* (options: CodexOptions, context: 
         }
         yield* projectConfig(context, home, wanted, "preferences", descriptor?.catalog);
       } else {
-        // With CPA, the default home follows CPA's selected account, only while CPA manages default homes.
+        // Honor CPA ownership and its declared scope before using the home's configured scope.
         if (gateway && !gateway.manageDefaultHomes) {
           files.note(MODULE, home.id, "skipped", "CPA does not manage default homes");
           continue;
         }
-        const scope = gateway ? gateway.defaultScope : home.scope;
-        const policy = options.scopes[scope];
+        const scope = gateway?.defaultScope ?? home.scope;
+        const policy = scopes.get(scope);
         if (!policy) {
           if (gateway) return yield* refuse("the CPA default account scope has no declarations.");
           files.note(MODULE, home.id, "skipped", `no declarations for scope ${scope}`);

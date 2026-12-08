@@ -34,7 +34,7 @@ const run = (cwd: string, ...args: string[]) => runWithEnv(cwd, {}, ...args);
 test("applies bootstrap settings from the nearest config and expands ~/", () => {
   const root = withConfig(`export default {
     bootstrap: { directory: "~", executable: "~/bin/mise", scopes: { routine: "dotfiles,tools" }, defaultScope: "routine" },
-    modules: { t3: {}, "skill-home": { command: ["~/bin/mise", "-C", "{home}", "skills-home"] } },
+    modules: { t3: {}, "skill-home": { command: ["~/bin/mise", "-C", "{home}", "sync-agent-skills"] } },
   };`);
   const result = run(root, "bootstrap", "describe");
   expect(result.code).toBe(0);
@@ -166,7 +166,7 @@ test("reports the CLI package version", async () => {
 
 test("guidance plan and reviewed apply touch only the active override, without printing content", () => {
   const root = withConfig(`export default {
-    homes: { 'personal/codex': { harness: 'codex', path: '~/codex', scope: 'personal' } },
+    homes: { 'studio/codex': { harness: 'codex', path: '~/codex', scope: 'studio' } },
     modules: { 'cli-guidance': { blocks: [{ id: 'fixture', source: '~/body' }] } },
   };`);
   mkdirSync(join(root, "codex"));

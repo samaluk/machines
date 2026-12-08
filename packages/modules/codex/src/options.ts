@@ -1,11 +1,10 @@
-import { Refusal } from "@machines/core";
+import { HarnessHomeDeclaration, Refusal } from "@machines/core";
 import { Effect, Schema } from "effect";
 
 export const MODULE = "codex";
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const Effort = Schema.Literals(EFFORTS);
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
-const Name = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/));
 const FeatureName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]*$/));
 
 const Descriptor = Schema.Struct({
@@ -54,8 +53,8 @@ const ScopeDeclaration = Schema.Struct({
 export type ScopeDeclaration = typeof ScopeDeclaration.Type;
 
 export const CodexOptions = Schema.Struct({
-  /** Declarations per account scope, e.g. `personal`, `work`. */
-  scopes: Schema.Record(Name, ScopeDeclaration),
+  /** Declarations keyed by the account scope on each home. */
+  scopes: Schema.Record(HarnessHomeDeclaration.fields.scope, ScopeDeclaration),
   /** Codex home selectors for preferences; defaults to every declared Codex home. */
   homes: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Boolean `[features]` flags, each set applied to its selected homes (default: all Codex homes). */
@@ -69,7 +68,8 @@ export const CodexOptions = Schema.Struct({
   ),
   /**
    * CLIProxyAPI client profiles root (`<root>/gateway.json`, `<root>/<scope>/...`).
-   * Enables its lock, capability-catalog patches, and default-home gating.
+   * Enables its lock, capability-catalog patches, and default-home ownership checks.
+   * An explicit gateway scope takes precedence over the default home's declared scope.
    */
   cpa: Schema.optionalKey(Schema.Struct({ root: Schema.String })),
   /** Opt-in descriptor catalogs, each scoped to one route and profile home. */

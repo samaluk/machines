@@ -683,7 +683,7 @@ test("skill discovery deduplicates shared project roots across configured harnes
   const { home, worktree, status, t3, intent, style } = fixture();
   const homes = resolveHomes(
     {
-      "personal/codex": { harness: "codex", scope: "personal", path: join(home, "codex") },
+      "studio/codex": { harness: "codex", scope: "studio", path: join(home, "codex") },
       "work/fx": { harness: "fx", scope: "work", path: join(home, "fx") },
       "work/claude": { harness: "claude", scope: "work", path: join(home, "claude") },
       "work/cursor": { harness: "cursor", scope: "work", path: join(home, "cursor") },

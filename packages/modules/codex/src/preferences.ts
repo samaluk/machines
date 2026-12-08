@@ -123,12 +123,12 @@ export const patchCatalog = Effect.fn("codex.patchCatalog")(function* (
 const Gateway = Schema.Struct({
   proxy_only: Schema.optionalKey(Schema.Unknown),
   manage_default_homes: Schema.optionalKey(Schema.Unknown),
-  default_proxy_scope: Schema.optionalKey(Schema.Unknown),
+  default_proxy_scope: Schema.optionalKey(Schema.String),
   binaries: Schema.optionalKey(Schema.Struct({ codex: Schema.optionalKey(Schema.Unknown) })),
 });
 export interface Gateway {
   readonly manageDefaultHomes: boolean;
-  readonly defaultScope: string;
+  readonly defaultScope: string | undefined;
   readonly codex: string | undefined;
 }
 
@@ -141,12 +141,11 @@ export const readGateway = Effect.fn("codex.readGateway")(function* (
   if (text === null) return null;
   const value = yield* parseJson(text).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Gateway)),
-    Effect.mapError(() => refuse("CPA gateway.json is not a settings object.")),
+    Effect.mapError(() => refuse("CPA gateway.json has invalid settings.")),
   );
   const gateway: Gateway = {
     manageDefaultHomes: Boolean(value.proxy_only) && Boolean(value.manage_default_homes),
-    defaultScope:
-      typeof value.default_proxy_scope === "string" ? value.default_proxy_scope : "personal",
+    defaultScope: value.default_proxy_scope,
     codex: typeof value.binaries?.codex === "string" ? value.binaries.codex : undefined,
   };
   return gateway;

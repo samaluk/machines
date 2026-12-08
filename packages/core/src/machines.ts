@@ -30,7 +30,7 @@ export function runMachines(
   const context = () => ({
     home,
     expand,
-    mise: installation.bootstrap?.executable ?? `${home}/.local/bin/mise`,
+    mise: installation.bootstrap?.executable ?? "mise",
     now: () => new Date(),
   });
   const modules = installation.modules ?? { modules: [], context: { home, expand, homes: [] } };

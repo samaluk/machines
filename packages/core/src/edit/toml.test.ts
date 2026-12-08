@@ -13,7 +13,7 @@ const set = (
 const remove = (...path: string[]): TomlOperation => ({ op: "delete", path });
 
 const fixture = `# Local comment
-model = "personal/old" # chosen locally
+model = "studio/old" # chosen locally
 model_reasoning_effort = 'medium'
 
 [agents]
@@ -36,13 +36,13 @@ multi-line with [brackets] and key = "value"
 test("replaces values in place and keeps comments, quoting style and unrelated tables", () => {
   const result = edit(
     fixture,
-    set("model", "personal/new"),
+    set("model", "studio/new"),
     set("agents.max_depth", 3),
     set("model_reasoning_effort", "high"),
   );
   expect(result).toBe(
     fixture
-      .replace('"personal/old" # chosen locally', '"personal/new" # chosen locally')
+      .replace('"studio/old" # chosen locally', '"studio/new" # chosen locally')
       .replace("'medium'", '"high"'),
   );
 });
@@ -51,7 +51,7 @@ test("unchanged values leave the text byte-identical", () => {
   expect(
     edit(
       fixture,
-      set("model", "personal/old"),
+      set("model", "studio/old"),
       set("agents.max_depth", 3),
       remove("absent", "table"),
     ),
@@ -61,7 +61,7 @@ test("unchanged values leave the text byte-identical", () => {
 test("appends new keys after the last assignment of their table", () => {
   const result = edit(
     fixture,
-    set("agents.default_subagent_model", "personal/child"),
+    set("agents.default_subagent_model", "studio/child"),
     set("web_search", "disabled"),
   );
   expect(result).toBe(
@@ -72,15 +72,15 @@ test("appends new keys after the last assignment of their table", () => {
       )
       .replace(
         "max_depth = 3 # CPA owns this\n",
-        'max_depth = 3 # CPA owns this\ndefault_subagent_model = "personal/child"\n',
+        'max_depth = 3 # CPA owns this\ndefault_subagent_model = "studio/child"\n',
       ),
   );
 });
 
 test("creates a missing table next to its relatives, before subtables, or at the end", () => {
   const servers = 'model = "m"\n\n[mcp_servers.node]\ncommand = "n"\n\n[features]\napps = false\n';
-  expect(edit(servers, set("mcp_servers.executor-work.url", "https://e/mcp"))).toBe(
-    'model = "m"\n\n[mcp_servers.node]\ncommand = "n"\n\n[mcp_servers.executor-work]\nurl = "https://e/mcp"\n\n[features]\napps = false\n',
+  expect(edit(servers, set("mcp_servers.executor-lab.url", "https://e/mcp"))).toBe(
+    'model = "m"\n\n[mcp_servers.node]\ncommand = "n"\n\n[mcp_servers.executor-lab]\nurl = "https://e/mcp"\n\n[features]\napps = false\n',
   );
   expect(edit('model = "m"\n[agents.sub]\nk = 1\n', set("agents.default", "x"))).toBe(
     'model = "m"\n[agents]\ndefault = "x"\n\n[agents.sub]\nk = 1\n',
@@ -134,8 +134,8 @@ test("quotes keys that are not bare and escapes strings", () => {
 
 test("removes owned tables and assignments in any layout and keeps neighbouring comments", () => {
   const servers =
-    'model = "m"\n\n[mcp_servers.executor-personal]\nurl = "p"\nenabled = true\n\n[mcp_servers.executor-personal.env]\nA = "1"\n\n# describes node\n[mcp_servers.node]\ncommand = "n"\n';
-  expect(edit(servers, remove("mcp_servers", "executor-personal"))).toBe(
+    'model = "m"\n\n[mcp_servers.executor-studio]\nurl = "p"\nenabled = true\n\n[mcp_servers.executor-studio.env]\nA = "1"\n\n# describes node\n[mcp_servers.node]\ncommand = "n"\n';
+  expect(edit(servers, remove("mcp_servers", "executor-studio"))).toBe(
     'model = "m"\n\n# describes node\n[mcp_servers.node]\ncommand = "n"\n',
   );
   expect(edit('model = "m"\n\n[mcp_servers.a]\nurl = "x"\n', remove("mcp_servers", "a"))).toBe(

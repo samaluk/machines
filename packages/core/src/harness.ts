@@ -11,7 +11,7 @@ export const HarnessHomeDeclaration = Schema.Struct({
   harness: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/)),
   /** The home directory; may start with `~/`. */
   path: Schema.String,
-  /** Account scope whose declarations apply here, e.g. `personal` or `work`. */
+  /** Account scope whose declarations apply here. */
   scope: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/)),
   /**
    * `profile` (default): a dedicated per-account home. `default`: the harness's
@@ -106,7 +106,7 @@ export const resolveHomes = (
     role: home.role ?? "profile",
   }));
 
-/** `*` matches any run of characters in a home id, e.g. `*\/codex` or `personal/*`. */
+/** `*` matches any run of characters in a home id, e.g. `*\/codex` or `studio/*`. */
 const pattern = (selector: string) =>
   new RegExp(
     `^${selector

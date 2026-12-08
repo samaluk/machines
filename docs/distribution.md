@@ -96,10 +96,10 @@ from one machine.
 
 ### `bun build --compile` (chosen)
 
-Tested with Bun 1.4.5 on macOS arm64 (2026-11-23):
+Manual tests used Bun 1.4.5 on a macOS arm64 build host on 2026-11-23.
 
-- (a) `dist/machines-darwin-arm64` ran with `PATH=/usr/bin:/bin` (no Bun or
-  Node). `dist/machines-linux-x64` ran on a Debian x86_64 host the same way.
+- (a) Both executables ran on their target platforms with `PATH=/usr/bin:/bin`
+  and without Bun or Node.
 - (b) In a temp folder holding only a `machines.config.ts` whose first line is
   `import type { MachinesConfig } from "./types-that-do-not-exist.ts"`,
   `machines bootstrap describe` printed the config's directory, expanded
@@ -108,7 +108,7 @@ Tested with Bun 1.4.5 on macOS arm64 (2026-11-23):
 - (c) The whole CLI (375 modules: Effect CLI, platform-bun services, child
   processes, `Bun.TOML`) bundles unchanged; `--help`, `--version` and
   `bootstrap describe` behave as from source.
-- (d) Both targets build from the Mac in about 3 seconds each.
+- (d) Both targets built on the macOS arm64 build host in about 3 seconds each.
 
 Costs: executables are about 90 MB (darwin-arm64) and 110 MB (linux-x64),
 about 40 MB and 51 MB as archives. The executable doesn't expose its bundled

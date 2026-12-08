@@ -60,19 +60,22 @@ test("apply needs a fresh successful run and explains how to fix failures", () =
     applyCheck(
       [{ started_at: minutesAgo(5), status: "ok", exit_code: 0, duration_ms: 1200 }],
       NOW,
-      "environment-install",
+      "apply-setup",
     ).state,
   ).toBe("ok");
   const failed = applyCheck(
     [{ started_at: minutesAgo(5), status: "failed", exit_code: 1 }],
     NOW,
-    "environment-install",
+    "apply-setup",
   );
   expect(failed.state).toBe("attention");
-  expect(failed.fix).toContain("mise -C ~ tasks log environment-install");
+  expect(failed.fix).toContain("mise -C ~ tasks log apply-setup");
   expect(
     applyCheck([{ started_at: minutesAgo(90), status: "ok", exit_code: 0 }], NOW, "x").state,
   ).toBe("attention");
+  expect(
+    applyCheck([{ started_at: minutesAgo(90), status: "ok", exit_code: 0 }], NOW, "x", 120).state,
+  ).toBe("ok");
   expect(
     applyCheck(
       [
@@ -97,7 +100,8 @@ test("sync reports each native problem with a specific fix", () => {
     origin,
   );
   expect(moved.detail).toContain("unexpected sync origin/branch");
-  expect(moved.fix).toContain(`dot origin set --yes ${origin.url}`);
+  expect(moved.fix).toContain("dot origin set --branch BRANCH URL");
+  expect(moved.fix).not.toContain(origin.url);
   const blocked = syncCheck(
     {
       ...healthyHistory,
@@ -141,6 +145,35 @@ test("sync reports each native problem with a specific fix", () => {
   expect(stale.fix.split("\n").length).toBeGreaterThan(1);
 });
 
+test("sync freshness follows native history mode and the configured age limit", () => {
+  const empty = { enabled: true, watcher: "not-declared", tracked_entries: 0, unsaved: null };
+  expect(syncCheck(empty, NOW).state).toBe("ok");
+  expect(syncCheck({ ...empty, enabled: false }, NOW).state).toBe("info");
+  expect(syncCheck({ ...empty, unavailable: "store not readable" }, NOW).detail).toContain(
+    "history unavailable",
+  );
+  const history = {
+    ...healthyHistory,
+    sync: { ...healthyHistory.sync, mode: "fetch-only", last_fetch: minutesAgo(90) },
+  };
+  expect(syncCheck(history, NOW, origin).detail).toContain("origin fetch stale/missing");
+  expect(syncCheck(history, NOW, origin, 120).state).toBe("ok");
+  expect(
+    syncCheck(
+      { ...history, watcher: "not-declared", sync: { ...history.sync, mode: "manual" } },
+      NOW,
+      origin,
+    ).state,
+  ).toBe("ok");
+  expect(
+    syncCheck(
+      { ...history, sync: { ...history.sync, mode: "manual" }, health: { watcher: {} } },
+      NOW,
+      origin,
+    ).detail,
+  ).toContain("watcher heartbeat stale/missing");
+});
+
 test("declaration reminders are informational and never mask problems", () => {
   const reminder = declarationsCheck({ sync: { declarations_changed: true } });
   expect(reminder.state).toBe("info");
@@ -163,8 +196,8 @@ test("dotfile drift, missing tools, full disks and scheduler state", () => {
     "attention",
   );
   expect(toolsCheck({}).state).toBe("unknown");
-  expect(diskCheck("Disk", 90, 80, 85, "darwin").fix).toContain("mise -C ~ prune --dry-run");
-  expect(diskCheck("Disk", 50, 400, 85, "linux").state).toBe("ok");
+  expect(diskCheck("Disk", 90, 80, 85).fix).toContain("mise -C ~ prune --dry-run");
+  expect(diskCheck("Disk", 50, 400, 85).state).toBe("ok");
   expect(
     parseDf(
       "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 900000 100000 90% /\n",
@@ -172,12 +205,12 @@ test("dotfile drift, missing tools, full disks and scheduler state", () => {
   ).toEqual({ percent: 90, freeGib: 0 });
   // APFS: a volume using little space still reports its full shared container.
   expect(parseDf("h\n/dev/disk3s7 1000000 20000 100000 17% /dev\n").percent).toBe(90);
-  expect(
-    launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 0", "dev.x").state,
-  ).toBe("ok");
-  expect(
-    launchdScheduleCheck("run interval = 900 seconds\nlast exit code = 1", "dev.x").fix,
-  ).toContain("launchctl kickstart -k");
+  expect(launchdScheduleCheck("\ttype = LaunchAgent\n\tlast exit code = 0", "dev.x").state).toBe(
+    "ok",
+  );
+  expect(launchdScheduleCheck("\ttype = LaunchAgent\n\tlast exit code = 1", "dev.x").fix).toContain(
+    "launchctl kickstart -k",
+  );
   expect(
     systemdScheduleCheck("LoadState=loaded\nActiveState=active\nUnitFileState=enabled", "t.timer")
       .state,
@@ -341,36 +374,53 @@ test("notifications are clickable, deduplicated and announce recovery", async ()
 
 test("machines status runs from a config, writes the dashboard and succeeds while reporting problems", () => {
   const root = temp();
-  writeFileSync(
-    join(root, "machines.config.ts"),
-    `export default {
+  const config = join(root, "machines.config.ts");
+  const declarations = `
     status: { applyTask: "nonexistent-task", hosts: [
       { name: "this host", os: "darwin", disks: [{ path: "~", label: "Home disk", threshold: 101 }] },
       { name: "this host", os: "linux", disks: [{ path: "~", label: "Home disk", threshold: 101 }] },
     ] },
-    homes: { "personal/codex": { harness: "codex", path: "~/profile", scope: "personal" } },
-    modules: { codex: { scopes: {}, gatewayCatalogs: { homes: ["personal/codex"] } } },
-  };`,
+    homes: { "studio/codex": { harness: "codex", path: "~/profile", scope: "studio" } },
+    modules: { codex: { scopes: {}, gatewayCatalogs: { homes: ["studio/codex"] } } },
+  `;
+  writeFileSync(config, `export default {${declarations}};`);
+  const state = join(root, "custom-state");
+  writeFileSync(
+    join(root, "mise"),
+    `#!/bin/sh
+[ "$1" = "--version" ] && [ "$MISE_STATE_DIR" = ${JSON.stringify(state)} ] || exit 1
+echo "mise 9.8.7"
+`,
+    { mode: 0o755 },
   );
   const main = join(import.meta.dir, "../../../cli/src/main.ts");
   const run = (...args: Array<string>) =>
     Bun.spawnSync([process.execPath, main, "status", "--local", ...args], {
       cwd: root,
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root },
+      env: { PATH: `${root}:/usr/bin:/bin`, HOME: root, MISE_STATE_DIR: state },
       timeout: 60_000,
     });
   const plain = run("--json");
   const report = JSON.parse(plain.stdout.toString()) as HostSnapshot;
   expect(report.host).toBe("this host");
+  expect(report.versions.mise).toBe("9.8.7");
   expect(report.checks.find(item => item.name === "Home disk")?.state).toBe("ok");
   expect(report.checks.find(item => item.name === "Apply")?.state).not.toBe("ok");
   expect(
-    report.checks.find(item => item.name === "Codex personal/codex gateway catalog")?.state,
+    report.checks.find(item => item.name === "Codex studio/codex gateway catalog")?.state,
   ).toBe("info");
   expect(plain.exitCode).toBe(1);
   const published = run("--dashboard", "out");
   expect(published.exitCode).toBe(0);
   expect(readFileSync(join(root, "out/machine-health.html"), "utf8")).toContain("Needs attention");
+
+  writeFileSync(join(root, "custom-mise"), '#!/bin/sh\necho "mise 8.7.6"\n', { mode: 0o755 });
+  writeFileSync(
+    config,
+    `export default {bootstrap: {executable: "~/custom-mise"},${declarations}};`,
+  );
+  const overridden = JSON.parse(run("--json").stdout.toString()) as HostSnapshot;
+  expect(overridden.versions.mise).toBe("8.7.6");
 });
 
 test("a peer that needs attention is reported, not shown as unreachable", async () => {
@@ -379,7 +429,10 @@ test("a peer that needs attention is reported, not shown as unreachable", async 
     snapshot([check("Reboot", "attention", "OS reports reboot required")], "peer"),
   );
   const ssh = join(root, "ssh");
-  writeFileSync(ssh, `#!/bin/sh\nprintf '%s' ${JSON.stringify(peerReport)}\nexit 1\n`);
+  writeFileSync(
+    ssh,
+    `#!/bin/sh\nfor arg; do :; done\nprintf '%s' "$arg" > "$0.command"\nprintf '%s' ${JSON.stringify(peerReport)}\nexit 1\n`,
+  );
   chmodSync(ssh, 0o755);
   const context = {
     home: root,
@@ -391,10 +444,19 @@ test("a peer that needs attention is reported, not shown as unreachable", async 
   const previous = process.env.PATH;
   process.env.PATH = `${root}:${previous}`;
   try {
-    const result = await Effect.runPromise(
-      collectPeer(options, options.hosts[0]!, context).pipe(Effect.provide(BunServices.layer)),
-    );
+    const run = (peerOptions: typeof options & { peerCommand?: string } = options) =>
+      Effect.runPromise(
+        collectPeer(peerOptions, options.hosts[0]!, context).pipe(
+          Effect.provide(BunServices.layer),
+        ),
+      );
+    const result = await run();
     expect(result.checks.map(item => item.name)).toEqual(["Reboot"]);
+    expect(readFileSync(`${ssh}.command`, "utf8")).toBe("machines status --local --json");
+    await run({ ...options, peerCommand: "mise exec -- machines" });
+    expect(readFileSync(`${ssh}.command`, "utf8")).toBe(
+      "mise exec -- machines status --local --json",
+    );
   } finally {
     process.env.PATH = previous;
   }

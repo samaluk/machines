@@ -23,7 +23,7 @@ import {
 const Os = Schema.Literals(["darwin", "linux"]);
 
 export const StatusHost = Schema.Struct({
-  /** Display name, e.g. "personal Mac". */
+  /** Display name, e.g. "Build server". */
   name: Schema.String,
   os: Os,
   /** Exact hostname as printed by `hostname`, required to distinguish same-OS hosts. */
@@ -46,14 +46,14 @@ export const StatusHost = Schema.Struct({
       }),
     ),
   ),
-  /** TCP listeners that must accept connections, e.g. Tailscale Serve on 443. */
+  /** TCP listeners that must accept connections. */
   tcp: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
         name: Schema.String,
         port: Schema.Finite,
         address: Schema.optionalKey(Schema.String),
-        /** Command whose first output word is the address, e.g. ["tailscale", "ip", "-4"]. */
+        /** Command whose first output word is the listener address. */
         addressCommand: Schema.optionalKey(Schema.Array(Schema.String)),
         fix: Schema.optionalKey(Schema.String),
       }),
@@ -72,11 +72,17 @@ export const StatusHost = Schema.Struct({
 });
 export type StatusHost = typeof StatusHost.Type;
 
+const FreshnessMinutes = Schema.Finite.check(Schema.isGreaterThan(0));
+
 export const StatusOptions = Schema.Struct({
   /** mise task that applies the setup on schedule. */
   applyTask: Schema.String,
+  /** Maximum age of a successful apply, in minutes. */
+  applyMaxAgeMinutes: Schema.optionalKey(FreshnessMinutes),
   /** Expected mise history origin. */
   origin: Schema.optionalKey(Schema.Struct({ url: Schema.String, branch: Schema.String })),
+  /** Maximum age of a watcher heartbeat or automatic origin fetch, in minutes. */
+  syncMaxAgeMinutes: Schema.optionalKey(FreshnessMinutes),
   /** Extra tools to report versions for, run through `mise exec`. */
   versions: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Command a peer runs to report itself; `status --local --json` is appended. */
@@ -112,7 +118,6 @@ const run = (
       forceKillAfter: "2 seconds",
       extendEnv: true,
       env: {
-        MISE_STATE_DIR: `${context.home}/.local/state/mise`,
         MISE_AUTO_INSTALL: "0",
         MISE_TASK_LOGS: "0",
         NO_COLOR: "1",
@@ -200,7 +205,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     Effect.flatMap(Schema.decodeEffect(ApplyHistory)),
     Effect.flatMap(records =>
       evaluate(() => ({
-        applied: applyCheck(records, now, options.applyTask),
+        applied: applyCheck(records, now, options.applyTask, options.applyMaxAgeMinutes),
         recent: records
           .filter(record => (now.getTime() - Date.parse(record.started_at)) / 1000 <= 86400)
           .map(record => ({ startedAt: record.started_at, status: record.status })),
@@ -260,8 +265,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     Effect.flatMap(Schema.decodeEffect(DotStatusReply)),
     Effect.flatMap(status =>
       evaluate(() => [
-        syncCheck(status.history, now, options.origin),
-        declarationsCheck(status.history),
+        syncCheck(status.history, now, options.origin, options.syncMaxAgeMinutes),
+        ...(status.history.sync || options.origin ? [declarationsCheck(status.history)] : []),
         dotfilesCheck(status),
       ]),
     ),
@@ -316,9 +321,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
       continue;
     }
     disks.push({ path: disk.path, ...usage.value });
-    checks.push(
-      diskCheck(label, usage.value.percent, usage.value.freeGib, disk.threshold ?? 85, host.os),
-    );
+    checks.push(diskCheck(label, usage.value.percent, usage.value.freeGib, disk.threshold ?? 85));
   }
 
   for (const mount of host.mounts ?? []) {
@@ -333,7 +336,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
           mount.name,
           "attention",
           `${mount.path} is not a separate mount`,
-          `diskutil info ${mount.path}`,
+          `df -h ${mount.path}`,
           mount.fix ?? `Mount ${mount.path} again.`,
         ),
       );
@@ -383,7 +386,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
         "attention",
         "OS reports reboot required",
         "cat /var/run/reboot-required",
-        `Reboot ${host.name} when convenient: \`sudo systemctl reboot\`.`,
+        `Restart ${host.name} using its usual reboot procedure.`,
       ),
     );
   }
@@ -404,7 +407,7 @@ export const collectPeer = Effect.fn("status.collectPeer")(function* (
   host: StatusHost,
   context: StatusContext,
 ) {
-  const command = `${options.peerCommand ?? "~/.local/bin/mise -C ~ exec -- machines"} status --local --json`;
+  const command = `${options.peerCommand ?? "machines"} status --local --json`;
   const unreachable = {
     host: host.name,
     checkedAt: context.now().toISOString(),

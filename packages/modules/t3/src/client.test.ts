@@ -138,7 +138,7 @@ fi
         socket.send(
           JSON.stringify(
             exit(config, {
-              settings: { providerInstances: { personal: { driver: "codex" } } },
+              settings: { providerInstances: { studio: { driver: "codex" } } },
               providers: [],
             }),
           ),
@@ -167,7 +167,7 @@ test("reads T3 snapshots over protocol 2, stops the subscription, and revokes it
   const { reader, requests, calls, closed, expectRevoked } = fixture();
   expect(await Effect.runPromise(reader)).toEqual({
     environmentId: "fixture-environment",
-    instances: { personal: { driver: "codex" } },
+    instances: { studio: { driver: "codex" } },
     providers: [],
     projects: [{ id: "archived" }, { id: "active" }],
   });

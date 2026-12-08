@@ -38,8 +38,8 @@ const quiet = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
     ),
   );
 };
-const ROUTE = "personal/codex-oauth/sol";
-const ACTIVE = `model = "${ROUTE}"\nmodel_provider = "cpa-personal"\nmodel_context_window = 500000\n`;
+const ROUTE = "studio/vendor/nova";
+const ACTIVE = `model = "${ROUTE}"\nmodel_provider = "cpa-studio"\nmodel_context_window = 500000\n`;
 
 const setup = (overrides: Record<string, unknown> = {}, withDescriptor = true) => {
   const home = mkdtempSync(join(tmpdir(), "machines-codex-unit-"));
@@ -63,10 +63,10 @@ const setup = (overrides: Record<string, unknown> = {}, withDescriptor = true) =
   );
   fakeSettings({});
   write(join(root, "gateway.json"), JSON.stringify({ binaries: { codex: fake } }));
-  const config = join(root, "personal/codex/config.toml");
-  const capabilities = join(root, "personal/catalogs/codex-catalog.json");
+  const config = join(root, "studio/codex/config.toml");
+  const capabilities = join(root, "studio/catalogs/codex-catalog.json");
   write(config, ACTIVE);
-  write(join(root, "work/codex/config.toml"), "# unchanged\n");
+  write(join(root, "team/codex/config.toml"), "# unchanged\n");
   write(
     capabilities,
     `${JSON.stringify({ models: [{ slug: ROUTE, context_window: 500000, max_context_window: 872000 }] }, null, 2)}\n`,
@@ -77,25 +77,25 @@ const setup = (overrides: Record<string, unknown> = {}, withDescriptor = true) =
     expand,
     homes: resolveHomes(
       {
-        "personal/codex": {
+        "studio/codex": {
           harness: "codex",
-          path: join(root, "personal/codex"),
-          scope: "personal",
+          path: join(root, "studio/codex"),
+          scope: "studio",
         },
-        "work/codex": { harness: "codex", path: join(root, "work/codex"), scope: "work" },
+        "team/codex": { harness: "codex", path: join(root, "team/codex"), scope: "team" },
       },
       expand,
     ),
   };
   const options = Schema.decodeSync(codex.options)({
     scopes: {
-      personal: { config: { model: ROUTE }, models: { [ROUTE]: { context_window: 500000 } } },
+      studio: { config: { model: ROUTE }, models: { [ROUTE]: { context_window: 500000 } } },
     },
     cpa: { root },
     ...(withDescriptor
       ? {
           descriptorCatalogs: [
-            { home: "personal/codex", route: ROUTE, codexVersion: "0.171.0", state: "~/private" },
+            { home: "studio/codex", route: ROUTE, codexVersion: "0.171.0", state: "~/private" },
           ],
         }
       : {}),
@@ -111,8 +111,8 @@ const setup = (overrides: Record<string, unknown> = {}, withDescriptor = true) =
     options,
     state,
     fakeSettings,
-    catalog: join(state, "personal-codex-catalog.json"),
-    marker: join(state, "personal-codex-catalog.enabled"),
+    catalog: join(state, "studio-codex-catalog.json"),
+    marker: join(state, "studio-codex-catalog.enabled"),
   };
 };
 const installation = (fixture: ReturnType<typeof setup>): Installation => ({
@@ -124,14 +124,14 @@ test("refuses contradictory flags when Codex home selectors overlap", async () =
   const fixture = setup(
     {
       features: [
-        { homes: ["personal/*"], flags: { demo_flag: true } },
-        { homes: ["personal/codex"], flags: { demo_flag: false } },
+        { homes: ["studio/*"], flags: { demo_flag: true } },
+        { homes: ["studio/codex"], flags: { demo_flag: false } },
       ],
     },
     false,
   );
   await expect(run(computePlan(installation(fixture)))).rejects.toThrow(
-    "personal/codex: conflicting declarations for features.demo_flag",
+    "studio/codex: conflicting declarations for features.demo_flag",
   );
 });
 
@@ -139,20 +139,20 @@ test("combines matching declarations and allows different values on separate hom
   const fixture = setup(
     {
       features: [
-        { homes: ["personal/*"], flags: { demo_flag: true } },
-        { homes: ["personal/codex"], flags: { demo_flag: true, another_flag: false } },
-        { homes: ["work/codex"], flags: { demo_flag: false } },
+        { homes: ["studio/*"], flags: { demo_flag: true } },
+        { homes: ["studio/codex"], flags: { demo_flag: true, another_flag: false } },
+        { homes: ["team/codex"], flags: { demo_flag: false } },
       ],
     },
     false,
   );
   await run(applyPlan(installation(fixture), {}));
-  const personal = Bun.TOML.parse(readFileSync(fixture.config, "utf8")) as { features: unknown };
-  const work = Bun.TOML.parse(
-    readFileSync(join(fixture.root, "work/codex/config.toml"), "utf8"),
+  const studio = Bun.TOML.parse(readFileSync(fixture.config, "utf8")) as { features: unknown };
+  const team = Bun.TOML.parse(
+    readFileSync(join(fixture.root, "team/codex/config.toml"), "utf8"),
   ) as { features: unknown };
-  expect(personal.features).toEqual({ demo_flag: true, another_flag: false });
-  expect(work.features).toEqual({ demo_flag: false });
+  expect(studio.features).toEqual({ demo_flag: true, another_flag: false });
+  expect(team.features).toEqual({ demo_flag: false });
 });
 
 test("generates a probe-verified catalog privately without touching profiles", async () => {
@@ -186,7 +186,7 @@ test("enable assigns only the profile catalog, plans re-project it for the verif
   const enabled = readFileSync(fixture.config, "utf8");
   expect(enabled).toBe(`${ACTIVE}model_catalog_json = ${JSON.stringify(fixture.catalog)}\n`);
   expect(readFileSync(fixture.marker, "utf8")).toBe("codex-cli 0.171.0\n");
-  expect(readFileSync(join(fixture.root, "work/codex/config.toml"), "utf8")).toBe("# unchanged\n");
+  expect(readFileSync(join(fixture.root, "team/codex/config.toml"), "utf8")).toBe("# unchanged\n");
   expect(await run(quiet(catalogStatus(fixture.options, fixture.context)))).toBe(false);
 
   // A CPA refresh strips the key; the plan restores it while the verified Codex runs.
@@ -215,7 +215,7 @@ test("enable assigns only the profile catalog, plans re-project it for the verif
 
 test("refuses inactive routes, mismatched windows, foreign catalogs and overrides", async () => {
   const cases: Array<[string, RegExp]> = [
-    [ACTIVE.replace("cpa-personal", "cpa-work"), /declared and active route/],
+    [ACTIVE.replace("cpa-studio", "cpa-team"), /declared and active route/],
     [ACTIVE.replace("500000", "272000"), /must match its declared window/],
     [`${ACTIVE}model_catalog_json = "/example"\n`, /overrides/],
     [`${ACTIVE}model_auto_compact_token_limit = 200000\n`, /overrides/],
@@ -269,24 +269,24 @@ test("does not publish when the probe disagrees, the version is unverified, or i
 });
 
 test("validates scope ownership, catalog capacity and declared models", async () => {
-  const cross = setup({ scopes: { personal: { config: { model: "work/x" } } } });
+  const cross = setup({ scopes: { studio: { config: { model: "team/x" } } } });
   expect((await run(Effect.flip(computePlan(installation(cross))))).message).toMatch(
     /belongs to a different account scope/,
   );
   const over = setup({
     scopes: {
-      personal: { config: { model: ROUTE }, models: { [ROUTE]: { context_window: 900000 } } },
+      studio: { config: { model: ROUTE }, models: { [ROUTE]: { context_window: 900000 } } },
     },
   });
   expect((await run(Effect.flip(computePlan(installation(over))))).message).toMatch(
     /exceeds the advertised model capacity/,
   );
   const absent = setup({
-    scopes: { personal: { config: { model: "personal/absent" } } },
+    scopes: { studio: { config: { model: "studio/absent" } } },
     descriptorCatalogs: [
       {
-        home: "personal/codex",
-        route: "personal/absent",
+        home: "studio/codex",
+        route: "studio/absent",
         codexVersion: "0.171.0",
         state: "~/private",
       },
@@ -302,9 +302,9 @@ test("validates scope ownership, catalog capacity and declared models", async ()
   // A route missing from the catalog is not recreated.
   const retired = setup({
     scopes: {
-      personal: {
+      studio: {
         config: { model: ROUTE },
-        models: { [ROUTE]: { context_window: 500000 }, "personal/retired": { context_window: 1 } },
+        models: { [ROUTE]: { context_window: 500000 }, "studio/retired": { context_window: 1 } },
       },
     },
   });
@@ -325,13 +325,70 @@ test("defers without CPA profiles on the host", async () => {
   expect(codex.locks!(fixture.options, fixture.context)).toEqual([]);
 });
 
-const gatewayCatalogs = { homes: ["personal/codex"] };
-const providers = `[model_providers.cpa-work]
-base_url = "https://work.example.invalid/v1"
+test("a CPA-managed default home uses its declared scope until the gateway explicitly selects one", async () => {
+  const studioModel = "studio/vendor/nova";
+  const teamModel = "team/vendor/atlas";
+  const fixture = setup(
+    {
+      homes: ["vendor-home"],
+      scopes: {
+        studio: { config: { model: studioModel } },
+        team: { config: { model: teamModel } },
+      },
+    },
+    false,
+  );
+  const path = join(fixture.home, ".codex");
+  mkdirSync(path);
+  const config = join(path, "config.toml");
+  writeFileSync(config, 'model = "old"\n');
+  const install = installation(fixture);
+  const target: Installation = {
+    ...install,
+    context: {
+      ...install.context,
+      homes: [
+        ...install.context.homes,
+        {
+          id: "vendor-home",
+          role: "default",
+          harness: "codex",
+          path,
+          scope: "team",
+        },
+      ],
+    },
+  };
 
-[model_providers.cpa-personal]
-name = "Personal gateway"
-base_url = "https://personal.example.invalid/v1/"
+  const setGateway = (settings: object) =>
+    writeFileSync(join(fixture.root, "gateway.json"), JSON.stringify(settings));
+  setGateway({ proxy_only: true, manage_default_homes: false });
+  expect((await run(computePlan(target))).changes).toEqual([]);
+
+  setGateway({ proxy_only: true, manage_default_homes: true });
+  await run(applyPlan(target, {}));
+  expect(Bun.TOML.parse(readFileSync(config, "utf8"))).toMatchObject({ model: teamModel });
+
+  setGateway({ proxy_only: true, manage_default_homes: true, default_proxy_scope: "studio" });
+  await run(applyPlan(target, {}));
+  expect(Bun.TOML.parse(readFileSync(config, "utf8"))).toMatchObject({ model: studioModel });
+
+  setGateway({ proxy_only: true, manage_default_homes: true, default_proxy_scope: "unknown" });
+  const error = await run(Effect.flip(computePlan(target)));
+  expect(error.message).toMatch(/default account scope has no declarations/);
+
+  setGateway({ proxy_only: true, manage_default_homes: true, default_proxy_scope: 123 });
+  const invalid = await run(Effect.flip(computePlan(target)));
+  expect(invalid.message).toMatch(/gateway\.json has invalid settings/);
+});
+
+const gatewayCatalogs = { homes: ["studio/codex"] };
+const providers = `[model_providers.cpa-team]
+base_url = "https://team.example.invalid/v1"
+
+[model_providers.cpa-studio]
+name = "Studio gateway"
+base_url = "https://studio.example.invalid/v1/"
 env_key = "CPA_API_KEY" # owned by the gateway client
 
 [unrelated]
@@ -362,7 +419,7 @@ test("gateway catalog plans only its three keys, preserves other settings, and a
           role: "default" as const,
           harness: "codex",
           path: defaultHome,
-          scope: "personal",
+          scope: "studio",
         },
       ],
     },
@@ -373,7 +430,7 @@ test("gateway catalog plans only its three keys, preserves other settings, and a
   expect(plan.changes[0]).toMatchObject({
     path: fixture.config,
     reasons: [
-      "gateway catalog: model_providers.cpa-personal.model_catalog_url, model_catalog_json, model_context_window",
+      "gateway catalog: model_providers.cpa-studio.model_catalog_url, model_catalog_json, model_context_window",
     ],
   });
   expect(readFileSync(fixture.config, "utf8")).toBe(original);
@@ -386,7 +443,7 @@ test("gateway catalog plans only its three keys, preserves other settings, and a
     }),
   );
   const applied = readFileSync(fixture.config, "utf8");
-  const catalogLine = 'model_catalog_url = "https://personal.example.invalid/v1/models"';
+  const catalogLine = 'model_catalog_url = "https://studio.example.invalid/v1/models"';
   expect(applied).not.toMatch(/^model_(?:catalog_json|context_window) = /m);
   expect(applied.replace(`${catalogLine}\n`, "")).toBe(
     original.replace(/^model_(?:catalog_json|context_window) = .*\n/gm, ""),
@@ -396,7 +453,7 @@ test("gateway catalog plans only its three keys, preserves other settings, and a
 
   const refreshed = applied
     .replace(
-      /^(\[model_providers\.cpa-personal\]\s*\n)(.*?)(?=^\[|(?![\s\S]))/ms,
+      /^(\[model_providers\.cpa-studio\]\s*\n)(.*?)(?=^\[|(?![\s\S]))/ms,
       (_match, header: string, body: string) =>
         header +
         body.replace(/^base_url\s*=.*$/m, 'base_url = "https://updated.example.invalid/v1"'),
@@ -407,7 +464,7 @@ test("gateway catalog plans only its three keys, preserves other settings, and a
   writeFileSync(fixture.config, refreshed);
   const afterRefresh = await run(computePlan(target));
   expect(afterRefresh.changes[0]?.reasons).toEqual([
-    "gateway catalog: model_providers.cpa-personal.model_catalog_url",
+    "gateway catalog: model_providers.cpa-studio.model_catalog_url",
   ]);
 });
 
@@ -420,9 +477,9 @@ test("gateway catalog refuses missing providers, missing or unsafe URLs, default
       `${ACTIVE}[model_providers.other]\nbase_url = "https://example.invalid"\n`,
       /requires model_provider/,
     ],
-    [`${ACTIVE}[model_providers.cpa-personal]\nname = "Gateway"\n`, /requires .*base_url/],
+    [`${ACTIVE}[model_providers.cpa-studio]\nname = "Gateway"\n`, /requires .*base_url/],
     [
-      `${ACTIVE}[model_providers.cpa-personal]\nbase_url = "file:///catalog"\n`,
+      `${ACTIVE}[model_providers.cpa-studio]\nbase_url = "file:///catalog"\n`,
       /requires .*base_url/,
     ],
   ] as const) {
@@ -478,7 +535,7 @@ test("gateway catalog status uses the first context count in the newest rollout 
   const status = () => run(codex.status!(fixture.options, fixture.context));
   expect(await status()).toEqual([
     expect.objectContaining({
-      name: "Codex personal/codex gateway catalog",
+      name: "Codex studio/codex gateway catalog",
       state: "attention",
       detail: expect.stringContaining("258,400"),
     }),
