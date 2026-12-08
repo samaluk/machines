@@ -73,13 +73,13 @@ test("uses the nearest directory before checking format, with MACHINES_CONFIG ta
   const root = withConfig('throw new Error("should not run");');
   writeFileSync(
     join(root, "machines.config.toml"),
-    '[bootstrap]\ndirectory = "~"\nparts = "parent"\n',
+    '[bootstrap]\ndirectory = "~"\ndefaultScope = "routine"\n[bootstrap.scopes]\nroutine = "parent"\n',
   );
   const child = join(root, "child");
   mkdirSync(child);
   writeFileSync(
     join(child, "machines.config.ts"),
-    'export default { bootstrap: { directory: "~", parts: "child" } };',
+    'export default { bootstrap: { directory: "~", scopes: { routine: "child" }, defaultScope: "routine" } };',
   );
   const discovered = run(child, "bootstrap", "describe");
   expect(discovered.code).toBe(0);
@@ -124,7 +124,7 @@ test("reports a dangling TOML symlink without loading its TypeScript sibling", (
 });
 
 test("directs users to their active config when status settings are missing", () => {
-  const root = withConfig('export default { bootstrap: { parts: "dotfiles" } };');
+  const root = withConfig('export default { bootstrap: { directory: "~" } };');
   const result = run(root, "status");
   expect(result.code).toBe(1);
   expect(result.err).toContain("Add a `status` section to your active Machines configuration");
@@ -138,6 +138,7 @@ test("refuses unknown modules, invalid module options and unknown keys", () => {
       'Module "skill-home" options are invalid',
     ],
     [`export default { modules: { t3: { port: 1 } } };`, 'Module "t3" options are invalid'],
+    [`export default { bootstrap: { parts: "dotfiles" } };`, "is invalid"],
     [`export default { extra: true };`, "is invalid"],
   ] as const) {
     const result = run(withConfig(body), "--help");

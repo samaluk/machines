@@ -84,7 +84,7 @@ const CatalogModel = Schema.Struct({
   context_window: Schema.optionalKey(Schema.Unknown),
   max_context_window: Schema.optionalKey(Schema.Unknown),
 });
-export const Catalog = Schema.Struct({ models: Schema.Array(CatalogModel) });
+const Catalog = Schema.Struct({ models: Schema.Array(CatalogModel) });
 
 /** Patch per-route context/compaction metadata in a capability catalog, refusing windows above capacity. */
 export const patchCatalog = Effect.fn("codex.patchCatalog")(function* (

@@ -2,16 +2,7 @@ import { Refusal } from "@machines/core";
 import { Effect, Schema } from "effect";
 
 export const MODULE = "codex";
-export const EFFORTS = [
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-] as const;
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const Effort = Schema.Literals(EFFORTS);
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 const Name = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/));
@@ -28,7 +19,7 @@ const Descriptor = Schema.Struct({
 });
 
 /** Portable Codex settings for one account scope. Routing, credentials and agent capacity stay with their owners. */
-export const ScopeDeclaration = Schema.Struct({
+const ScopeDeclaration = Schema.Struct({
   config: Schema.Struct({
     /** Default model route; must start with `<scope>/`. */
     model: Schema.optionalKey(Schema.String),

@@ -3,8 +3,8 @@ import { Schema } from "effect";
 // Pure health evaluation: native observations in, checks out. Every check that
 // can need attention says what is wrong, how to fix it, and what to inspect.
 
-export const State = Schema.Literals(["ok", "attention", "unknown", "info"]);
-export type State = typeof State.Type;
+const State = Schema.Literals(["ok", "attention", "unknown", "info"]);
+type State = typeof State.Type;
 
 export const Check = Schema.Struct({
   name: Schema.String,
@@ -47,14 +47,14 @@ export const needsAttention = (item: Check) => item.state !== "ok" && item.state
 export const overall = (snapshot: HostSnapshot): "ok" | "attention" =>
   snapshot.checks.length > 0 && !snapshot.checks.some(needsAttention) ? "ok" : "attention";
 
-export const MAX_AGE_SECONDS = 45 * 60;
+const MAX_AGE_SECONDS = 45 * 60;
 
 const present = (value: ReadonlyArray<unknown> | string | number | null | undefined): boolean =>
   Array.isArray(value) ? value.length > 0 : Boolean(value);
 
-export class FutureTimestamp extends Error {}
+class FutureTimestamp extends Error {}
 
-export const ageSeconds = (value: string, now: Date) => {
+const ageSeconds = (value: string, now: Date) => {
   const age = (now.getTime() - Date.parse(value)) / 1000;
   if (Number.isNaN(age)) throw new FutureTimestamp("invalid timestamp");
   if (age < -300) throw new FutureTimestamp("future timestamp");
@@ -162,7 +162,7 @@ const watcherFix =
   "Restart the history watcher: `launchctl kickstart -k gui/$(id -u)/dev.mise.mise-history` on macOS, " +
   "`systemctl --user restart dev.mise.mise-history.service` on Linux.";
 
-export const syncFixes = (origin?: {
+const syncFixes = (origin?: {
   readonly url: string;
   readonly branch: string;
 }): Record<string, string> => ({
@@ -308,7 +308,7 @@ export const toolsCheck = (selected: typeof SelectedTools.Type): Check => {
     : check("Tools", "ok", `${tools.length} selected tools installed`);
 };
 
-export const diskFix = (os: "darwin" | "linux") =>
+const diskFix = (os: "darwin" | "linux") =>
   os === "darwin"
     ? "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nCheck large folders with `du -sh ~/Library/Caches ~/dev/*/*/tmp`.\nEmpty the Trash."
     : "Preview unused installs with `mise -C ~ prune --dry-run`, then `mise -C ~ prune --yes`.\nClear package caches with `sudo apt-get clean`.";

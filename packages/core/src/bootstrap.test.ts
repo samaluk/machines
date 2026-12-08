@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const entry = fileURLToPath(new URL("./bootstrap.ts", import.meta.url));
+const entry = fileURLToPath(new URL("../../cli/src/main.ts", import.meta.url));
 const nativeMise = Bun.which("mise") ?? undefined;
 const roots: string[] = [];
 afterEach(() => {
@@ -45,8 +45,8 @@ function fixture(miseExecutable?: string) {
     MISE_STATE_DIR: join(root, "state"),
     MISE_TRUSTED_CONFIG_PATHS: directory,
   };
-  const run = (args: string[], extra: Record<string, string> = {}, launcher = entry) => {
-    const result = Bun.spawnSync([process.execPath, launcher, ...args], {
+  const run = (args: string[], extra: Record<string, string> = {}) => {
+    const result = Bun.spawnSync([process.execPath, entry, "bootstrap", ...args], {
       env: { ...env, ...extra },
       cwd: directory,
       timeout: 20_000,
@@ -118,22 +118,24 @@ test("subcommand help lists only the flags each mode accepts", () => {
   );
 });
 
-test("a separate installation supplies its own directory, executable, and default parts", () => {
-  const { directory, run, miseExecutable } = fixture();
-  const launcher = join(directory, "installation.ts");
+test("named scopes stay installation-owned and cannot widen implicitly", () => {
+  const { directory, miseExecutable, run } = fixture();
   writeFileSync(
-    launcher,
-    `import { runBootstrap } from ${JSON.stringify(entry)};\nrunBootstrap(process.argv.slice(2), ${JSON.stringify({ directory, executable: miseExecutable, parts: "files,tools" })});\n`,
+    join(directory, "machines.config.toml"),
+    `[bootstrap]
+directory = ${JSON.stringify(directory)}
+executable = ${JSON.stringify(miseExecutable)}
+defaultScope = "routine"
+
+[bootstrap.scopes]
+routine = "dotfiles,tools"
+hooks = "task"
+`,
   );
-  const call = (...args: string[]) => run(args, { PATH: "/usr/bin:/bin" }, launcher);
-  expect(call("preview").stdout.trimEnd().split("\n")).toEqual([
-    "-C",
-    directory,
-    "bootstrap",
-    "--only",
-    "files,tools",
-    "--dry-run",
-  ]);
+  const call = (...args: string[]) => run(args, { PATH: "/usr/bin:/bin" });
+  expect(call("preview").stdout).toContain("--only\ndotfiles,tools\n--dry-run");
+  expect(call("apply", "--scope", "hooks", "--yes").stdout).toContain("--only\ntask\n--yes");
+  expect(call("--help").stdout).toContain("routine, hooks (default: routine)");
   expect(call("preview", "--all").stdout.trimEnd().split("\n")).toEqual([
     "-C",
     directory,
@@ -144,26 +146,6 @@ test("a separate installation supplies its own directory, executable, and defaul
     "installation selects the mise directory",
   );
   expect(call("apply").code).toBe(1);
-});
-
-test("named scopes stay installation-owned and cannot widen implicitly", () => {
-  const { directory, miseExecutable, run } = fixture();
-  const launcher = join(directory, "installation.ts");
-  const installation = {
-    directory,
-    executable: miseExecutable,
-    scopes: { routine: "dotfiles,tools", hooks: "task" },
-    defaultScope: "routine",
-  };
-  writeFileSync(
-    launcher,
-    `import { runBootstrap } from ${JSON.stringify(entry)};
-runBootstrap(process.argv.slice(2), ${JSON.stringify(installation)});\n`,
-  );
-  const call = (...args: string[]) => run(args, {}, launcher);
-  expect(call("preview").stdout).toContain("--only\ndotfiles,tools\n--dry-run");
-  expect(call("apply", "--scope", "hooks", "--yes").stdout).toContain("--only\ntask\n--yes");
-  expect(call("--help").stdout).toContain("routine, hooks (default: routine)");
   for (const flags of [
     ["--scope", "all"],
     ["--scope", "constructor"],

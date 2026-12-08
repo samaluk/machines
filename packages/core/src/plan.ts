@@ -3,7 +3,7 @@ import { Console, Effect, FileSystem, Option, Path, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { NativeFailure, Refusal } from "./errors.js";
 import { fileLock } from "./lock.js";
-import type { MachinesModule, ModuleContext, PlanPlatform } from "./module.js";
+import type { MachinesModule, ModuleContext } from "./module.js";
 
 const MAX_FILE = 16 * 1024 * 1024;
 const encoder = new TextEncoder();
@@ -138,7 +138,7 @@ export interface Installation {
   readonly context: ModuleContext;
 }
 
-export interface PlanRequest {
+interface PlanRequest {
   /** Limit to these module names. */
   readonly only?: ReadonlyArray<string>;
 }
@@ -424,5 +424,3 @@ export const runCommand = (installation: Installation) =>
       yield* selected.run(entry.options, installation.context, Option.getOrUndefined(target));
     }),
   ).pipe(Command.withDescription("Run a module operation (see `machines run - -` for the list)"));
-
-export type { PlanPlatform };

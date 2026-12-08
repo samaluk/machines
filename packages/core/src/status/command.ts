@@ -115,7 +115,7 @@ export const notify = Effect.fn("status.notify")(function* (
   return "sent" as const;
 });
 
-export const collectReport = Effect.fn("status.collectReport")(function* (
+const collectReport = Effect.fn("status.collectReport")(function* (
   options: StatusOptions,
   context: StatusContext,
   local: StatusHost,

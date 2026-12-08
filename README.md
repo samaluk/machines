@@ -152,9 +152,22 @@ routine = "dotfiles,mise-shell-activate,tools,task"
 command = ["~/.local/bin/mise", "-C", "{home}", "skills-home"]
 ```
 
-Existing TypeScript configs load as modules. Use a trusted file. The type
-import below points to a Machines source checkout for editor completion and
-type checking. The installed binary erases the import at runtime.
+When migrating a config that sets `bootstrap.parts`, preserve its current default.
+
+- If `bootstrap.defaultScope` is set, remove `bootstrap.parts` and keep the
+  existing default and scopes.
+- Otherwise, add the value of `bootstrap.parts` to `bootstrap.scopes` under an
+  unused name, set `bootstrap.defaultScope` to that name, and remove
+  `bootstrap.parts`.
+
+Compare the `preview` and `apply` arguments from `machines bootstrap describe`
+before and after migration.
+
+Existing TypeScript configs load as modules. Use a trusted file. Replace
+`defineConfig({ ... })` with a directly exported object that uses
+`satisfies MachinesConfig` and an `import type`, as shown below. The type
+import points to a Machines source checkout for editor completion and type
+checking.
 
 ```ts
 import type { MachinesConfig } from "<path to this repo>/packages/cli/src/index.ts";
@@ -228,8 +241,8 @@ command accepts. Keep native diagnostic output local.
 Bootstrap installation options bind `directory`, `executable`, and optionally
 named `scopes` (a map of names to comma-separated mise parts) and
 `defaultScope`. Select a named scope with `--scope NAME`; `--only` and `--all`
-are explicit alternatives. Existing launchers can still supply `parts` as
-their default. Every apply requires `--yes` and returns the native exit code.
+are explicit alternatives. Every apply requires `--yes` and returns the native
+exit code.
 
 ## Inspect machine health
 

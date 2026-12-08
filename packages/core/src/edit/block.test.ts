@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
-import { htmlBlockMarkers, miseBlockMarkers, readBlock, writeBlock } from "./block.js";
+import { htmlBlockMarkers, miseBlockMarkers, writeBlock } from "./block.js";
 
 const mise = miseBlockMarkers("machines-cli-auth");
 const write = (text: string | null, body: string, markers = mise) =>
@@ -17,8 +17,6 @@ test("creates, appends and replaces only the managed body", () => {
     `Before\n${mise.begin}\nnew\nlines\n${mise.end}\nAfter\n`,
   );
   expect(write(surrounded, "old\n")).toBe(surrounded);
-  expect(Effect.runSync(readBlock(surrounded, mise))).toBe("old\n");
-  expect(Effect.runSync(readBlock("plain", mise))).toBeNull();
 });
 
 test("takes over a block whose begin line text changed and preserves CRLF", () => {
