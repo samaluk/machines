@@ -10,19 +10,19 @@ import {
   type Installation,
   type PlanPlatform,
 } from "@machines/core";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { claude, ClaudeOptions } from "./index.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 
-const options = {
-  homes: ["personal/claude", "work/claude"],
+const options = Schema.decodeSync(ClaudeOptions)({
+  homes: ["reviewer", "writers/claude-batch"],
   scopes: {
-    personal: { model: "personal/provider/opus", effort: "high", auto_compact: false },
-    work: { model: "work/provider/sol", effort: "medium", auto_compact: true },
+    studio: { model: "studio/vendor/nova", effort: "high", auto_compact: false },
+    team: { model: "team/vendor/atlas", effort: "medium", auto_compact: true },
   },
-} as const satisfies typeof ClaudeOptions.Type;
+});
 
 const fixture = (overrides: Partial<typeof ClaudeOptions.Type> = {}) => {
   const root = mkdtempSync(join(tmpdir(), "machines-claude-"));
@@ -30,12 +30,12 @@ const fixture = (overrides: Partial<typeof ClaudeOptions.Type> = {}) => {
   const expand = (path: string) => join(root, path.slice(2));
   const homes = resolveHomes(
     {
-      "personal/claude": { harness: "claude", path: "~/personal/claude", scope: "personal" },
-      "work/claude": { harness: "claude", path: "~/work/claude", scope: "work" },
+      reviewer: { harness: "claude", path: "~/studio/claude", scope: "studio" },
+      "writers/claude-batch": { harness: "claude", path: "~/team/claude", scope: "team" },
       "default/claude": {
         harness: "claude",
         path: "~/.claude",
-        scope: "personal",
+        scope: "studio",
         role: "default",
       },
     },
@@ -61,28 +61,28 @@ test("changes only the three scoped root keys and converges without changing for
   const { installation, write } = fixture();
   const before =
     '{\r\n\t"model" : "old",\r\n\t"effortLevel" : "low",\r\n\t"autoCompactEnabled" : true,\r\n\t"attribution" : {"model":"untouched"},\r\n\t"theme" : "dark"\r\n}\r\n';
-  const personal = write("personal/claude", before);
-  const work = write("work/claude", '{"env":{"model":"untouched"}}\n');
+  const studio = write("studio/claude", before);
+  const team = write("team/claude", '{"env":{"model":"untouched"}}\n');
   const defaultPath = write(".claude", before);
 
   await run(applyPlan(installation, {}));
-  expect(readFileSync(personal, "utf8")).toBe(
+  expect(readFileSync(studio, "utf8")).toBe(
     before
-      .replace('"old"', '"personal/provider/opus"')
+      .replace('"old"', '"studio/vendor/nova"')
       .replace('"low"', '"high"')
       .replace("true", "false"),
   );
-  expect(readFileSync(work, "utf8")).toBe(
-    '{"env":{"model":"untouched"},"model":"work/provider/sol","effortLevel":"medium","autoCompactEnabled":true}\n',
+  expect(readFileSync(team, "utf8")).toBe(
+    '{"env":{"model":"untouched"},"model":"team/vendor/atlas","effortLevel":"medium","autoCompactEnabled":true}\n',
   );
   expect(readFileSync(defaultPath, "utf8")).toBe(before);
-  expect(statSync(personal).mode & 0o777).toBe(0o640);
+  expect(statSync(studio).mode & 0o777).toBe(0o640);
 
   const second = await run(computePlan(installation));
   expect(second.changes).toEqual([]);
   expect(second.notes.map(note => [note.target, note.state])).toEqual([
-    ["personal/claude", "aligned"],
-    ["work/claude", "aligned"],
+    ["reviewer", "aligned"],
+    ["writers/claude-batch", "aligned"],
   ]);
 });
 
@@ -100,7 +100,7 @@ test("defers missing settings and refuses malformed or non-object JSON", async (
   );
 
   for (const invalid of ["", "{", "[]", "null"]) {
-    write("personal/claude", invalid);
+    write("studio/claude", invalid);
     const error = await run(Effect.flip(computePlan(installation)));
     expect(error.message).toMatch(/settings\.json: .*JSON/);
   }
@@ -110,26 +110,26 @@ test("refuses foreign model routes", async () => {
   const { installation } = fixture({
     scopes: {
       ...options.scopes,
-      work: { ...options.scopes.work, model: "personal/provider/opus" },
+      team: { ...options.scopes.team!, model: "studio/vendor/nova" },
     },
   });
   const error = await run(Effect.flip(computePlan(installation)));
-  expect(error.message).toContain("the work model must be a route in the work/ account scope");
+  expect(error.message).toContain("the team model must be a route in the team/ account scope");
 });
 
 test("refuses default homes, wildcard selectors and scoped IDs declared with a default role", async () => {
   for (const id of ["default/claude", "*/claude"]) {
     const { installation } = fixture({ homes: [id] });
     const error = await run(Effect.flip(computePlan(installation)));
-    expect(error.message).toContain("exact home ID");
+    expect(error.message).toContain(id.startsWith("*") ? "exact home ID" : "scoped claude profile");
   }
 
   const { installation } = fixture();
   const homes = installation.context.homes.map(home =>
-    home.id === "personal/claude" ? { ...home, role: "default" as const } : home,
+    home.id === "reviewer" ? { ...home, role: "default" as const } : home,
   );
   const error = await run(
     Effect.flip(computePlan({ ...installation, context: { ...installation.context, homes } })),
   );
-  expect(error.message).toContain("personal/claude must be declared as a scoped Claude profile");
+  expect(error.message).toContain("reviewer must be declared as a scoped claude profile");
 });

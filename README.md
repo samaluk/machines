@@ -137,19 +137,15 @@ both are present in the same directory. Keep the file in your config project.
 Supported path values inside the configuration, such as `bootstrap.directory`,
 can start with `~/`.
 
+Run this example from the directory containing your mise setup.
+
 ```toml
 [bootstrap]
-directory = "~"
-executable = "~/.local/bin/mise"
-defaultScope = "routine"
+directory = "."
+defaultScope = "setup"
 
 [bootstrap.scopes]
-routine = "dotfiles,mise-shell-activate,tools,task"
-
-[modules.t3]
-
-[modules.skill-home]
-command = ["~/.local/bin/mise", "-C", "{home}", "skills-home"]
+setup = "dotfiles,tools"
 ```
 
 When migrating a config that sets `bootstrap.parts`, preserve its current default.
@@ -174,22 +170,18 @@ import type { MachinesConfig } from "<path to this repo>/packages/cli/src/index.
 
 export default {
   bootstrap: {
-    directory: "~",
-    executable: "~/.local/bin/mise",
-    scopes: { routine: "dotfiles,mise-shell-activate,tools,task" },
-    defaultScope: "routine",
-  },
-  modules: {
-    t3: {},
-    "skill-home": { command: ["~/.local/bin/mise", "-C", "{home}", "skills-home"] },
+    directory: ".",
+    scopes: { setup: "dotfiles,tools" },
+    defaultScope: "setup",
   },
 } satisfies MachinesConfig;
 ```
 
 The type import is erased at runtime, so the config folder needs no
 dependencies. Unknown keys, unknown modules and invalid module options stop the
-CLI with exit code 2 before any command runs. Without a config file, the
-commands run with no modules enabled.
+CLI with exit code 2 before any command runs. Enable modules under `modules` in
+your installation config. If you enable Skill Home, set `modules.skill-home.command`
+to the executable and arguments for your Skill Home installation.
 
 ## Review and apply harness changes
 
@@ -197,6 +189,11 @@ Declare `homes` by id (`harness`, `path`, `scope`, and optional `role`) and
 enable the applicable modules. File projections only edit the native keys or
 managed text blocks they own. Use `--module NAME` (repeatable) to isolate a
 projection. `plan --check` exits nonzero if edits would be needed.
+
+For Claude, list exact profile IDs in `modules.claude.homes` and set defaults
+under `modules.claude.scopes` using the scopes declared on those homes. If
+CLIProxyAPI manages the default Codex home, its `default_proxy_scope` takes
+precedence when set. Otherwise the home uses its declared scope.
 
 ```sh
 machines plan --json > plan.json
@@ -251,11 +248,21 @@ exit code.
 machine under `[[status.hosts]]`. With a single entry for an OS, a hostname
 is optional. For multiple machines on the same OS, set each entry's
 `hostname` to the exact output of `hostname` on that machine. The optional
-`ssh` field tells peers how to reach it.
+`ssh` field tells peers how to reach it. Status inspects task history,
+dotfiles and tools in `bootstrap.directory`, which defaults to the user's
+home for status. Status uses `mise` on the local `PATH` and `machines` on
+each peer's SSH `PATH`. Set `bootstrap.executable`
+for a different local mise executable or `status.peerCommand` for a different
+command that runs Machines on the peer. Status appends `status --local --json`
+to the peer command.
+
+Set `applyMaxAgeMinutes` and `syncMaxAgeMinutes` to match your schedules.
+Both default to 45 minutes. Sync freshness covers running watcher heartbeats
+and automatic origin fetches. Manual origins have no fetch freshness check.
 
 ```toml
 [status]
-applyTask = "environment-install"
+applyTask = "apply-setup"
 
 [[status.hosts]]
 name = "Laptop"

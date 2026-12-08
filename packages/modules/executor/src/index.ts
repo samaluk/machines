@@ -62,10 +62,10 @@ export const ExecutorOptions = Schema.Struct({
    * it is revoked in Executor and the client signs in again.
    */
   elicitation: Schema.optionalKey(Elicitation),
-  /** Connection id per Executor context, e.g. `{ personal: "<uuid>", work: "<uuid>" }`. */
+  /** Connection ID per Executor context. */
   connections: Schema.Record(Context, Uuid),
   /**
-   * Contexts each account scope may use, e.g. `{ personal: ["personal", "work"], work: ["work"] }`.
+   * Contexts each account scope may use, e.g. `{ studio: ["studio", "shared"] }`.
    * Reserved servers for other contexts are removed from that scope's homes.
    */
   access: Schema.Record(Context, Schema.Array(Context)),

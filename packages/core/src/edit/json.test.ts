@@ -16,7 +16,7 @@ test("matches a full two-space re-serialization on canonical documents", () => {
     emoji: "café ✓",
   };
   const after = structuredClone(before) as Record<string, any>;
-  after.mcpServers["executor-work"] = { url: "https://e/mcp?connection=w", type: "http" };
+  after.mcpServers["executor-lab"] = { url: "https://e/mcp?connection=w", type: "http" };
   after.mcpServers.unrelated.command = "y";
   after.added = { nested: { deep: [1, 2] } };
   expect(
@@ -24,7 +24,7 @@ test("matches a full two-space re-serialization on canonical documents", () => {
       canonical(before),
       {
         op: "set",
-        path: ["mcpServers", "executor-work"],
+        path: ["mcpServers", "executor-lab"],
         value: { url: "https://e/mcp?connection=w", type: "http" },
       },
       { op: "set", path: ["mcpServers", "unrelated", "command"], value: "y" },
@@ -37,9 +37,9 @@ test("matches a full two-space re-serialization on canonical documents", () => {
 });
 
 test("creates members inside empty objects and documents", () => {
-  expect(
-    edit("{}\n", { op: "set", path: ["mcpServers", "executor-work", "url"], value: "u" }),
-  ).toBe(canonical({ mcpServers: { "executor-work": { url: "u" } } }));
+  expect(edit("{}\n", { op: "set", path: ["mcpServers", "executor-lab", "url"], value: "u" })).toBe(
+    canonical({ mcpServers: { "executor-lab": { url: "u" } } }),
+  );
   expect(
     edit('{\n  "mcpServers": {}\n}\n', {
       op: "set",

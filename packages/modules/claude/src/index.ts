@@ -1,9 +1,15 @@
 import { existsSync } from "node:fs";
-import { defineModule, editJson, Refusal, type PlanContext } from "@machines/core";
+import {
+  defineModule,
+  editJson,
+  findScopedHome,
+  HarnessHomeDeclaration,
+  Refusal,
+  type PlanContext,
+} from "@machines/core";
 import { Effect, Schema } from "effect";
 
 const MODULE = "claude";
-const scopes = ["personal", "work"] as const;
 const Defaults = Schema.Struct({
   model: Schema.String,
   effort: Schema.Literals(["low", "medium", "high", "xhigh", "max"]),
@@ -13,10 +19,8 @@ const Defaults = Schema.Struct({
 export const ClaudeOptions = Schema.Struct({
   /** Exact IDs of the scoped Claude homes to manage. */
   homes: Schema.NonEmptyArray(Schema.String),
-  scopes: Schema.Struct({
-    personal: Schema.optionalKey(Defaults),
-    work: Schema.optionalKey(Defaults),
-  }),
+  /** Defaults keyed by the account scope declared on each home. */
+  scopes: Schema.Record(HarnessHomeDeclaration.fields.scope, Defaults),
   /** Hold the CPA refresh lock when applying to provisioned CPA profiles. */
   cpa: Schema.optionalKey(Schema.Struct({ root: Schema.String })),
 });
@@ -28,9 +32,7 @@ const plan = Effect.fn("claude.plan")(function* (
   options: ClaudeOptions,
   { files, homes }: PlanContext,
 ) {
-  for (const scope of scopes) {
-    const defaults = options.scopes[scope];
-    if (!defaults) continue;
+  for (const [scope, defaults] of Object.entries(options.scopes)) {
     const [namespace, ...route] = defaults.model.split("/");
     if (
       namespace !== scope ||
@@ -44,14 +46,12 @@ const plan = Effect.fn("claude.plan")(function* (
   }
 
   for (const id of new Set(options.homes)) {
-    const scope = scopes.find(scope => id === `${scope}/claude`);
-    if (!scope) return yield* refuse("select personal/claude or work/claude by exact home ID.");
-    const home = homes.find(home => home.id === id);
-    if (!home || home.harness !== MODULE || home.scope !== scope || home.role !== "profile") {
-      return yield* refuse(`${id} must be declared as a scoped Claude profile.`);
+    if (id.includes("*")) return yield* refuse("select Claude profiles by exact home ID.");
+    const home = yield* findScopedHome(homes, id, MODULE);
+    if (!Object.hasOwn(options.scopes, home.scope)) {
+      return yield* refuse(`no defaults are declared for ${id} (scope ${home.scope}).`);
     }
-    const defaults = options.scopes[scope];
-    if (!defaults) return yield* refuse(`no defaults are declared for ${id}.`);
+    const defaults = options.scopes[home.scope]!;
 
     const file = `${home.path}/settings.json`;
     const text = yield* files.readText(file);

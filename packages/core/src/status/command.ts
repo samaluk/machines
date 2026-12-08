@@ -79,7 +79,7 @@ export const notify = Effect.fn("status.notify")(function* (
   const url = `file://${encodeURI(dashboard)}${issues.length ? "#attention" : ""}`;
   const notifier = yield* run(context.mise, [
     "-C",
-    context.home,
+    context.directory,
     "which",
     "terminal-notifier",
   ]).pipe(

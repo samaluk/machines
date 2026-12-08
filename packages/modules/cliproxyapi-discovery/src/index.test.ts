@@ -11,17 +11,17 @@ test("plans discovery with the existing provider IDs and preserves harness defau
   const expand = (path: string) => path.replace(/^~/, home);
   const homes = resolveHomes(
     {
-      "personal/opencode": { path: "~/opencode", harness: "opencode", scope: "personal" },
-      "personal/pi": { path: "~/pi", harness: "pi", scope: "personal" },
+      "studio/opencode": { path: "~/opencode", harness: "opencode", scope: "studio" },
+      "studio/pi": { path: "~/pi", harness: "pi", scope: "studio" },
     },
     expand,
   );
   const opencode = {
     plugins: ["other@2.0.0"],
-    provider: { "cpa-personal": { models: { "personal/old": {} } }, unrelated: {} },
-    model: "cpa-personal/personal/luna",
-    small_model: "cpa-personal/personal/small",
-    agent: { build: { model: "cpa-personal/personal/luna", variant: "high" } },
+    provider: { "fixture-gateway": { models: { "studio/old": {} } }, unrelated: {} },
+    model: "fixture-gateway/studio/nova",
+    small_model: "fixture-gateway/studio/small",
+    agent: { build: { model: "fixture-gateway/studio/nova", variant: "high" } },
   };
   const models = {
     providers: {
@@ -29,29 +29,29 @@ test("plans discovery with the existing provider IDs and preserves harness defau
         api: "openai-responses",
         models: [],
         modelOverrides: {
-          "personal/luna": { name: "Luna" },
+          "studio/nova": { name: "Nova" },
         },
       },
       unrelated: {},
     },
   };
   const settings = {
-    packages: ["npm:@samaluk/pi-cliproxyapi@0.1.0"],
-    defaultModel: "personal/luna",
+    packages: ["npm:@example/pi-cliproxyapi@0.1.0"],
+    defaultModel: "studio/nova",
   };
   const options = {
     opencode: [
       {
-        home: "personal/opencode",
-        package: "@samaluk/opencode-cliproxyapi@0.1.0",
-        providerId: "cpa-personal",
+        home: "studio/opencode",
+        package: "@example/opencode-cliproxyapi@0.1.0",
+        providerId: "fixture-gateway",
         retireStaticModels: true,
       },
     ],
     pi: [
       {
-        home: "personal/pi",
-        package: "@samaluk/pi-cliproxyapi@0.1.0",
+        home: "studio/pi",
+        package: "@example/pi-cliproxyapi@0.1.0",
         providerId: "cliproxyapi",
         command: ["/bin/false"] as const,
         retireStaticModels: true,
@@ -85,8 +85,8 @@ test("plans discovery with the existing provider IDs and preserves harness defau
         plugins: [
           "other@2.0.0",
           {
-            package: "@samaluk/opencode-cliproxyapi@0.1.0",
-            options: { providerId: "cpa-personal" },
+            package: "@example/opencode-cliproxyapi@0.1.0",
+            options: { providerId: "fixture-gateway" },
           },
         ],
       },

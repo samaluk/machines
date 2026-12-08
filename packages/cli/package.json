@@ -1,6 +1,6 @@
 {
   "name": "@machines/cli",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "bin": {
     "machines": "./src/main.ts"

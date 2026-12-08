@@ -73,17 +73,17 @@ cat "$CODEX_HOME/listing"
 test("isolates homes and previews only the managed flags without changing either config", () => {
   const { makeHome, run } = fixture();
   const configured = `[features]\n${flag} = true\n${sensitive.replace('model = "fixture"\n', "")}`;
-  const personal = makeHome(
-    "Personal Profile",
+  const studio = makeHome(
+    "Studio Profile",
     sensitive,
     `${flag}    under development    false\nguardianv2.thread_context    removed    false\nunmanaged_flag    stable    true`,
   );
-  const work = makeHome("Work Profile", configured, `${flag}    under development    true`);
-  const preview = run(personal, work);
+  const lab = makeHome("Lab Profile", configured, `${flag}    under development    true`);
+  const preview = run(studio, lab);
   expect(preview.code).toBe(0);
   expect(JSON.parse(preview.stdout).targets).toEqual([
     {
-      home: personal,
+      home: studio,
       features: [
         {
           name: flag,
@@ -96,7 +96,7 @@ test("isolates homes and previews only the managed flags without changing either
       ],
     },
     {
-      home: work,
+      home: lab,
       features: [
         {
           name: flag,
@@ -113,8 +113,8 @@ test("isolates homes and previews only the managed flags without changing either
     /not-a-real-token|sensitive native diagnostic|unmanaged_flag/,
   );
   for (const [home, original] of [
-    [personal, sensitive],
-    [work, configured],
+    [studio, sensitive],
+    [lab, configured],
   ]) {
     const config = join(home, "config.toml");
     expect(readFileSync(config, "utf8")).toBe(original);
