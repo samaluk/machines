@@ -1,7 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { Effect } from "effect";
 import {
@@ -25,6 +34,7 @@ import { collectLocal, collectPeer } from "./probe.js";
 import { renderHtml, renderText } from "./render.js";
 
 const NOW = new Date("2026-11-24T03:00:00Z");
+const nativeMise = Bun.which("mise");
 const minutesAgo = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000).toISOString();
 const origin = { url: "https://example.invalid/history.git", branch: "main" };
 const healthyHistory = {
@@ -205,12 +215,17 @@ test("dotfile drift, missing tools, full disks and scheduler state", () => {
   ).toEqual({ percent: 90, freeGib: 0 });
   // APFS: a volume using little space still reports its full shared container.
   expect(parseDf("h\n/dev/disk3s7 1000000 20000 100000 17% /dev\n").percent).toBe(90);
-  expect(launchdScheduleCheck("\ttype = LaunchAgent\n\tlast exit code = 0", "dev.x").state).toBe(
-    "ok",
+  expect(launchdScheduleCheck("\ttype = LaunchAgent\n\tlast exit code = 0", "dev.x")).toMatchObject(
+    { name: "LaunchAgent", state: "ok", detail: "Apply LaunchAgent loaded" },
   );
-  expect(launchdScheduleCheck("\ttype = LaunchAgent\n\tlast exit code = 1", "dev.x").fix).toContain(
-    "launchctl kickstart -k",
+  const failedAgent = launchdScheduleCheck(
+    "\ttype = LaunchAgent\n\tlast exit code = 1",
+    "dev.x",
+    "mise -C /setup",
   );
+  expect(failedAgent.state).toBe("attention");
+  expect(failedAgent.fix).toContain("launchctl kickstart -k");
+  expect(failedAgent.fix).toContain("mise -C /setup bootstrap --dry-run");
   expect(
     systemdScheduleCheck("LoadState=loaded\nActiveState=active\nUnitFileState=enabled", "t.timer")
       .state,
@@ -264,7 +279,7 @@ test("local status decodes native replies before declaring checks healthy", asyn
     { mode: 0o755 },
   );
   const host = { name: "fixture", os: "darwin" as const };
-  const context = { home, mise, expand: (path: string) => path, now: () => NOW };
+  const context = { home, directory: home, mise, expand: (path: string) => path, now: () => NOW };
   const run = () =>
     Effect.runPromise(
       collectLocal({ applyTask: "demo", hosts: [host], origin }, host, context).pipe(
@@ -346,7 +361,13 @@ test("notifications are clickable, deduplicated and announce recovery", async ()
   writeFileSync(mise, `#!/bin/sh\necho ${JSON.stringify(notifier)}\n`);
   chmodSync(notifier, 0o755);
   chmodSync(mise, 0o755);
-  const context = { home: root, mise, expand: (path: string) => path, now: () => NOW };
+  const context = {
+    home: root,
+    directory: root,
+    mise,
+    expand: (path: string) => path,
+    now: () => NOW,
+  };
   const state = join(root, "state.json");
   const page = join(root, "out dir", "machine-health.html");
   const broken: Report = {
@@ -423,6 +444,80 @@ echo "mise 9.8.7"
   expect(overridden.versions.mise).toBe("8.7.6");
 });
 
+test.skipIf(!nativeMise)(
+  "status reads the configured mise project outside the home directory",
+  () => {
+    const root = temp();
+    const home = join(root, "home");
+    const directory = join(root, "separate setup");
+    mkdirSync(home);
+    mkdirSync(directory);
+    writeFileSync(join(directory, "greeting.txt"), "Hello\n");
+    writeFileSync(
+      join(directory, "mise.toml"),
+      `[tasks.apply-setup]
+run = "true"
+
+[dotfiles."~/greeting.txt"]
+source = "greeting.txt"
+mode = "copy"
+
+[tools]
+jq = "1.7.1"
+`,
+    );
+    writeFileSync(
+      join(root, "machines.config.toml"),
+      `[bootstrap]
+directory = "separate setup"
+
+[status]
+applyTask = "apply-setup"
+
+[[status.hosts]]
+name = "Fixture"
+os = ${JSON.stringify(process.platform)}
+disks = [{ path = "~", label = "Home disk", threshold = 101 }]
+`,
+    );
+    const env = {
+      HOME: home,
+      PATH: `${dirname(nativeMise!)}:/usr/bin:/bin`,
+      XDG_CONFIG_HOME: join(root, "config"),
+      XDG_CACHE_HOME: join(root, "cache"),
+      XDG_DATA_HOME: join(root, "data"),
+      MISE_STATE_DIR: join(root, "state"),
+      MISE_SYSTEM_CONFIG_DIR: join(root, "system"),
+      MISE_CEILING_PATHS: root,
+      MISE_TRUSTED_CONFIG_PATHS: directory,
+      MISE_TASK_LOGS: "1",
+      MISE_AUTO_INSTALL: "0",
+    };
+    const run = (args: string[]) => Bun.spawnSync(args, { cwd: root, env, timeout: 20_000 });
+    const task = run([nativeMise!, "-C", directory, "run", "--skip-tools", "apply-setup"]);
+    expect(task.exitCode).toBe(0);
+    const main = join(import.meta.dir, "../../../cli/src/main.ts");
+    const status = run([process.execPath, main, "status", "--local", "--json"]);
+    expect(status.exitCode).toBe(1);
+    const report = JSON.parse(status.stdout.toString()) as HostSnapshot;
+    const check = (name: string) => report.checks.find(item => item.name === name);
+    expect(check("Apply")?.state).toBe("ok");
+    expect(report.recent.map(item => item.status)).toEqual(["ok"]);
+    expect(check("Dotfiles")).toMatchObject({
+      state: "attention",
+      action: `mise -C '${directory}' dot status`,
+    });
+    expect(check("Dotfiles")?.fix).toContain(`mise -C '${directory}' dot apply PATH`);
+    expect(check("Tools")).toMatchObject({
+      state: "attention",
+      action: `mise -C '${directory}' install`,
+    });
+    expect(check("Home disk")?.state).toBe("ok");
+    expect(report.disks.map(item => item.path)).toEqual(["~"]);
+    expect(existsSync(join(home, "greeting.txt"))).toBe(false);
+  },
+);
+
 test("a peer that needs attention is reported, not shown as unreachable", async () => {
   const root = temp();
   const peerReport = JSON.stringify(
@@ -436,6 +531,7 @@ test("a peer that needs attention is reported, not shown as unreachable", async 
   chmodSync(ssh, 0o755);
   const context = {
     home: root,
+    directory: root,
     mise: "/usr/bin/false",
     expand: (path: string) => path,
     now: () => NOW,

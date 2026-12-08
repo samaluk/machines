@@ -248,8 +248,10 @@ exit code.
 machine under `[[status.hosts]]`. With a single entry for an OS, a hostname
 is optional. For multiple machines on the same OS, set each entry's
 `hostname` to the exact output of `hostname` on that machine. The optional
-`ssh` field tells peers how to reach it. Status uses `mise` on the local
-`PATH` and `machines` on each peer's SSH `PATH`. Set `bootstrap.executable`
+`ssh` field tells peers how to reach it. Status inspects task history,
+dotfiles and tools in `bootstrap.directory`, which defaults to the user's
+home for status. Status uses `mise` on the local `PATH` and `machines` on
+each peer's SSH `PATH`. Set `bootstrap.executable`
 for a different local mise executable or `status.peerCommand` for a different
 command that runs Machines on the peer. Status appends `status --local --json`
 to the peer command.

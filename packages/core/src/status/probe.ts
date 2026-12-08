@@ -93,6 +93,7 @@ export type StatusOptions = typeof StatusOptions.Type;
 
 export interface StatusContext {
   readonly home: string;
+  readonly directory: string;
   readonly mise: string;
   readonly expand: (path: string) => string;
   readonly now: () => Date;
@@ -138,7 +139,9 @@ const run = (
   );
 
 const native = (context: StatusContext, ...args: ReadonlyArray<string>) =>
-  run(context, context.mise, ["-C", context.home, ...args]);
+  run(context, context.mise, ["-C", context.directory, ...args]);
+const shellWord = (word: string) =>
+  /^[\w./:@%+=,-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 const evaluate = <A>(f: () => A) =>
   Effect.try({ try: f, catch: () => new ProbeFailure({ message: "unexpected native output" }) });
 const ApplyHistory = Schema.fromJsonString(Schema.Array(ApplyRecord));
@@ -171,6 +174,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
   const fs = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const now = context.now();
+  const mise = `${shellWord(context.mise)} -C ${shellWord(context.directory)}`;
+  const task = shellWord(options.applyTask);
   const checks: Array<Check> = [];
   const versions: Record<string, string> = {};
   const unknown = (name: string, detail: string, action: string, fix: string) =>
@@ -184,8 +189,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     unknown(
       "mise",
       "Version unavailable",
-      "mise --version",
-      "Run `mise --version` on this host; reinstall mise if it fails.",
+      `${shellWord(context.mise)} --version`,
+      "Check the configured mise executable on this host.",
     );
   for (const tool of options.versions ?? []) {
     const output = yield* native(context, "exec", "--", tool, "--version").pipe(Effect.option);
@@ -195,8 +200,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
       unknown(
         tool,
         "Version unavailable",
-        `${tool} --version`,
-        `Run \`${tool} --version\` on this host; reinstall it with \`mise -C ~ install\` if it fails.`,
+        `${mise} exec -- ${shellWord(tool)} --version`,
+        `Check the selected tool and install it with \`${mise} install\` if it is missing.`,
       );
   }
 
@@ -205,7 +210,7 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     Effect.flatMap(Schema.decodeEffect(ApplyHistory)),
     Effect.flatMap(records =>
       evaluate(() => ({
-        applied: applyCheck(records, now, options.applyTask, options.applyMaxAgeMinutes),
+        applied: applyCheck(records, now, task, options.applyMaxAgeMinutes, mise),
         recent: records
           .filter(record => (now.getTime() - Date.parse(record.started_at)) / 1000 <= 86400)
           .map(record => ({ startedAt: record.started_at, status: record.status })),
@@ -220,44 +225,37 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     unknown(
       "Apply",
       "Native apply history unavailable or malformed",
-      `mise -C ~ tasks history ${options.applyTask}`,
-      `Run \`mise -C ~ tasks history ${options.applyTask}\` to see why it cannot be read.`,
+      `${mise} tasks history ${task}`,
+      `Run \`${mise} tasks history ${task}\` to see why it cannot be read.`,
     );
   }
 
-  if (host.schedule?.launchd || host.schedule?.systemd) {
-    const result =
-      host.os === "darwin" && host.schedule.launchd
-        ? yield* run(context, "launchctl", [
-            "print",
-            `gui/${process.getuid?.() ?? 0}/${host.schedule.launchd}`,
-          ]).pipe(
-            Effect.map(output => launchdScheduleCheck(output, host.schedule!.launchd!)),
-            Effect.option,
-          )
-        : host.schedule.systemd
-          ? yield* run(context, "systemctl", [
-              "--user",
-              "show",
-              host.schedule.systemd,
-              "-p",
-              "ActiveState",
-              "-p",
-              "LoadState",
-              "-p",
-              "UnitFileState",
-            ]).pipe(
-              Effect.map(output => systemdScheduleCheck(output, host.schedule!.systemd!)),
-              Effect.option,
-            )
-          : undefined;
-    if (result?._tag === "Some") checks.push(result.value);
-    else if (result)
+  const launchd = host.os === "darwin" ? host.schedule?.launchd : undefined;
+  const systemd = host.schedule?.systemd;
+  if (launchd || systemd) {
+    const probe = launchd
+      ? run(context, "launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${launchd}`]).pipe(
+          Effect.map(output => launchdScheduleCheck(output, launchd, mise)),
+        )
+      : run(context, "systemctl", [
+          "--user",
+          "show",
+          systemd!,
+          "-p",
+          "ActiveState",
+          "-p",
+          "LoadState",
+          "-p",
+          "UnitFileState",
+        ]).pipe(Effect.map(output => systemdScheduleCheck(output, systemd!)));
+    const result = yield* probe.pipe(Effect.option);
+    if (result._tag === "Some") checks.push(result.value);
+    else
       unknown(
-        "Schedule",
+        launchd ? "LaunchAgent" : "Schedule",
         "Native scheduler status unavailable",
-        "mise -C ~ doctor",
-        "Run `mise -C ~ doctor` and check the scheduler service it reports.",
+        `${mise} doctor`,
+        `Run \`${mise} doctor\` and check the scheduler service it reports.`,
       );
   }
 
@@ -265,9 +263,9 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     Effect.flatMap(Schema.decodeEffect(DotStatusReply)),
     Effect.flatMap(status =>
       evaluate(() => [
-        syncCheck(status.history, now, options.origin, options.syncMaxAgeMinutes),
-        ...(status.history.sync || options.origin ? [declarationsCheck(status.history)] : []),
-        dotfilesCheck(status),
+        syncCheck(status.history, now, options.origin, options.syncMaxAgeMinutes, mise),
+        ...(status.history.sync || options.origin ? [declarationsCheck(status.history, mise)] : []),
+        dotfilesCheck(status, mise),
       ]),
     ),
     Effect.option,
@@ -277,14 +275,14 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     unknown(
       "Sync/dotfiles",
       "Native source state unavailable",
-      "mise -C ~ dot status",
-      "Run `mise -C ~ dot status` on this host to see the error.",
+      `${mise} dot status`,
+      `Run \`${mise} dot status\` on this host to see the error.`,
     );
   }
 
-  const tools = yield* native(context, "ls", "--global", "--current", "--json").pipe(
+  const tools = yield* native(context, "ls", "--current", "--json").pipe(
     Effect.flatMap(Schema.decodeEffect(SelectedToolsReply)),
-    Effect.map(toolsCheck),
+    Effect.map(selected => toolsCheck(selected, mise)),
     Effect.option,
   );
   if (tools._tag === "Some") checks.push(tools.value);
@@ -292,8 +290,8 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
     unknown(
       "Tools",
       "Installation state unavailable",
-      "mise -C ~ ls --current",
-      "Run `mise -C ~ ls --current` to see the error.",
+      `${mise} ls --current`,
+      `Run \`${mise} ls --current\` to see the error.`,
     );
   }
 
@@ -321,7 +319,9 @@ export const collectLocal = Effect.fn("status.collectLocal")(function* (
       continue;
     }
     disks.push({ path: disk.path, ...usage.value });
-    checks.push(diskCheck(label, usage.value.percent, usage.value.freeGib, disk.threshold ?? 85));
+    checks.push(
+      diskCheck(label, usage.value.percent, usage.value.freeGib, disk.threshold ?? 85, mise),
+    );
   }
 
   for (const mount of host.mounts ?? []) {

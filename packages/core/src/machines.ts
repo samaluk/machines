@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { Console, Effect, Layer } from "effect";
 import { Command } from "effect/cli";
 import { bootstrapCommand, type BootstrapInstallation } from "./bootstrap.js";
@@ -27,10 +28,12 @@ export function runMachines(
   const home = process.env.HOME ?? "";
   const expand = (path: string) =>
     path === "~" ? home : path.startsWith("~/") ? `${home}/${path.slice(2)}` : path;
+  const mise = installation.bootstrap?.executable ?? "mise";
   const context = () => ({
     home,
     expand,
-    mise: installation.bootstrap?.executable ?? "mise",
+    directory: resolve(installation.bootstrap?.directory ?? home),
+    mise: mise.includes("/") ? resolve(mise) : mise,
     now: () => new Date(),
   });
   const modules = installation.modules ?? { modules: [], context: { home, expand, homes: [] } };
