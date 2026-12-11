@@ -80,6 +80,7 @@ export const ExecutorOptions = Schema.Struct({
     Schema.Struct({
       executable: Schema.NonEmptyString,
       homes: Schema.Array(Schema.String),
+      connections: Schema.optionalKey(Schema.Array(Context)),
     }),
   ),
 });
@@ -112,6 +113,13 @@ const validate = (options: Options) =>
       ) {
         return yield* refuse(`access for ${scope} names an undeclared or repeated connection.`);
       }
+    }
+    const bridged = options.mcpRemote?.connections ?? [];
+    if (
+      bridged.some(context => !Object.hasOwn(options.connections, context)) ||
+      new Set(bridged).size !== bridged.length
+    ) {
+      return yield* refuse("mcp-remote names an undeclared or repeated connection.");
     }
     return origin;
   });
@@ -156,7 +164,7 @@ const verifyExisting = (
   options: Options,
   origin: URL,
   bridgeState?: string,
-  bridgeRequested = false,
+  bridgeNames?: ReadonlySet<string>,
 ) =>
   Effect.gen(function* () {
     const paths = yield* Path.Path;
@@ -207,6 +215,7 @@ const verifyExisting = (
           );
         }
         const authKeys = ["headers", "http_headers", "bearer_token_env_var", "env_http_headers"];
+        const bridgeRequested = bridgeNames?.has(name);
         if (
           authKeys.some(key => entry[key]) ||
           ((stdio || bridgeRequested) &&
@@ -331,6 +340,11 @@ const planHome = Effect.fn("executor.planHome")(function* (
   } else {
     const bridgeState =
       home.harness === "antigravity" ? paths.join(home.path, "executor-oauth") : undefined;
+    const bridgeNames = new Set(
+      bridgeExecutable === undefined
+        ? []
+        : (options.mcpRemote?.connections ?? Object.keys(options.connections)).map(serverName),
+    );
     const source = text === null || text.trim() === "" ? "{}\n" : text;
     const document = yield* parseJson(source);
     if (typeof document !== "object" || document === null || Array.isArray(document))
@@ -338,19 +352,13 @@ const planHome = Effect.fn("executor.planHome")(function* (
     let servers: unknown = document;
     for (const key of native.keys)
       servers = servers === undefined ? undefined : (servers as Record<string, unknown>)[key];
-    const existing = yield* verifyExisting(
-      servers,
-      options,
-      origin,
-      bridgeState,
-      bridgeExecutable !== undefined,
-    );
+    const existing = yield* verifyExisting(servers, options, origin, bridgeState, bridgeNames);
     const wanted = project(existing);
     const operations: JsonOperation[] = [
       ...unwanted.map(name => ({ op: "delete", path: [...native.keys, name] }) as const),
       ...wanted.flatMap(([name, url]): JsonOperation[] => {
         const entry = [...native.keys, name];
-        if (bridgeExecutable !== undefined && bridgeState !== undefined) {
+        if (bridgeExecutable !== undefined && bridgeState !== undefined && bridgeNames.has(name)) {
           if (!existing.get(name)?.stdio) {
             files.note(
               MODULE,

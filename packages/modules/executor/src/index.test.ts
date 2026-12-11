@@ -239,6 +239,18 @@ test("keeps the configured OAuth client when Antigravity stays on HTTP", async (
   });
   const refused = await run(Effect.flip(computePlan(bridge)));
   expect(refused.message).toContain("alternate authentication override");
+
+  const selective = installation(root, {
+    homes: ["antigravity/*"],
+    mcpRemote: { executable, homes: ["antigravity/studio"], connections: ["lab"] },
+  });
+  await run(applyPlan(selective, {}));
+  const mixed = JSON.parse(readFileSync(filename, "utf8")).mcpServers;
+  expect(mixed["executor-studio"]).toEqual({ url: url("studio"), oauth });
+  expect(mixed["executor-lab"].command).toBe(join(root, "bin/mcp-remote"));
+  expect(mixed["executor-lab"].args[0]).toBe(url("lab"));
+  expect(mixed["executor-archive"]).toEqual({ url: url("archive") });
+  expect((await run(computePlan(selective))).changes).toEqual([]);
 });
 
 test("preserves unrelated configuration and confines grants to each scope", async () => {
