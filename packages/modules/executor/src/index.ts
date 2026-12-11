@@ -25,6 +25,7 @@ interface Native {
   readonly type?: string;
   /** The configuration file must already exist (otherwise it is created). */
   readonly existing?: boolean;
+  readonly mcpRemote?: true;
 }
 export const NATIVE: Readonly<Record<string, Native>> = {
   codex: { file: "config.toml", format: "toml", keys: ["mcp_servers"], existing: true },
@@ -32,9 +33,9 @@ export const NATIVE: Readonly<Record<string, Native>> = {
   pi: { file: "mcp.json", format: "json", keys: ["mcpServers"] },
   opencode: { file: "opencode.json", format: "json", keys: ["mcp", "servers"], type: "remote" },
   fx: { file: ".fx/mcp.json", format: "json", keys: ["mcpServers"], type: "http" },
-  cursor: { file: "mcp.json", format: "json", keys: ["mcpServers"] },
+  cursor: { file: "mcp.json", format: "json", keys: ["mcpServers"], mcpRemote: true },
   grok: { file: "config.toml", format: "toml", keys: ["mcp_servers"] },
-  antigravity: { file: "mcp_config.json", format: "json", keys: ["mcpServers"] },
+  antigravity: { file: "mcp_config.json", format: "json", keys: ["mcpServers"], mcpRemote: true },
 };
 
 const Uuid = Schema.String.check(
@@ -340,8 +341,7 @@ const planHome = Effect.fn("executor.planHome")(function* (
     ];
     after = yield* editToml(text ?? "", operations);
   } else {
-    const bridgeState =
-      home.harness === "antigravity" ? paths.join(home.path, "executor-oauth") : undefined;
+    const bridgeState = native.mcpRemote ? paths.join(home.path, "executor-oauth") : undefined;
     const bridgeNames = new Set(
       bridgeExecutable === undefined
         ? []
@@ -424,8 +424,8 @@ export const executor = defineModule({
       // An omitted list makes no home optional (an undefined selector list selects all).
       const optional = new Set(selectHomes(homes, options.optional ?? []).map(home => home.id));
       const bridges = selectHomes(homes, options.mcpRemote?.homes ?? []);
-      if (bridges.some(home => home.harness !== "antigravity" || !selected.includes(home))) {
-        return yield* refuse("mcp-remote homes must be selected Antigravity homes.");
+      if (bridges.some(home => !NATIVE[home.harness]?.mcpRemote || !selected.includes(home))) {
+        return yield* refuse("mcp-remote homes must be selected homes that support the bridge.");
       }
       const bridgeHomes = new Set(bridges.map(home => home.id));
       const executable = options.mcpRemote && expand(options.mcpRemote.executable);

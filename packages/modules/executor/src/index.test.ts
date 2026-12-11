@@ -132,18 +132,35 @@ test("projects Grok Build SDK registrations into the native Cursor MCP file", as
   mkdirSync(cursor);
   const other = { command: "existing" };
   writeFileSync(file, json({ mcpServers: { other, "executor-studio": { url: url("studio") } } }));
-  const setup = installation(
-    root,
-    { homes: ["lab/cursor"], optional: [] },
-    {
-      "lab/cursor": { harness: "cursor", scope: "lab", path: cursor },
-    },
-  );
+  const targetHomes = { "lab/cursor": { harness: "cursor", scope: "lab", path: cursor } };
+  const scope = { homes: ["lab/cursor"], optional: [] };
+  const setup = installation(root, scope, targetHomes);
   await run(applyPlan(setup, {}));
   expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
     mcpServers: { other, "executor-lab": { url: url("lab") } },
   });
   expect((await run(computePlan(setup))).changes).toEqual([]);
+
+  const executable = "~/bin/mcp-remote";
+  const bridge = installation(
+    root,
+    { ...scope, mcpRemote: { executable, homes: scope.homes } },
+    targetHomes,
+  );
+  await run(applyPlan(bridge, {}));
+  const { mcpServers } = JSON.parse(readFileSync(file, "utf8"));
+  const registration = mcpServers["executor-lab"];
+  expect(Object.keys(mcpServers)).toEqual(["other", "executor-lab"]);
+  expect(registration.command).toBe(join(root, "bin/mcp-remote"));
+  expect(registration.args.slice(0, 3)).toEqual([url("lab"), "--resource", url("lab")]);
+  expect(registration.env).toEqual({
+    MCP_REMOTE_CONFIG_DIR: join(cursor, "executor-oauth/executor-lab"),
+  });
+  expect((await run(computePlan(bridge))).changes).toEqual([]);
+  await run(applyPlan(setup, {}));
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+    mcpServers: { other, "executor-lab": { url: url("lab") } },
+  });
 });
 
 test("projects only the allowed connection into the native Grok Build config", async () => {
