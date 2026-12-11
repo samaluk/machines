@@ -125,6 +125,30 @@ const installation = (
 const run = <A, E>(effect: Effect.Effect<A, E, any>) =>
   Effect.runPromise(effect.pipe(Effect.provide(BunServices.layer)) as Effect.Effect<A, E>);
 
+test("projects only the allowed connection into the native Grok Build config", async () => {
+  const root = make();
+  const grok = join(root, ".grok");
+  mkdirSync(grok);
+  const target = join(grok, "config.toml");
+  const setup = installation(
+    root,
+    { homes: ["lab/grok"], optional: [] },
+    {
+      "lab/grok": { harness: "grok", scope: "lab", path: grok },
+    },
+  );
+  await run(applyPlan(setup, {}));
+  expect(Bun.TOML.parse(readFileSync(target, "utf8"))).toEqual({
+    mcp_servers: { "executor-lab": { url: url("lab") } },
+  });
+
+  writeFileSync(
+    target,
+    `${readFileSync(target, "utf8")}\n[mcp_servers.other]\ncommand = "local-server"\n`,
+  );
+  expect((await run(computePlan(setup))).changes).toEqual([]);
+});
+
 test("migrates only selected Antigravity homes to scoped mcp-remote and can roll back", async () => {
   const root = make();
   const profilePath = join(root, instance("antigravity_work"));

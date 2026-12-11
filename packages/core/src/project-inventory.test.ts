@@ -687,6 +687,7 @@ test("skill discovery deduplicates shared project roots across configured harnes
       "work/fx": { harness: "fx", scope: "work", path: join(home, "fx") },
       "work/claude": { harness: "claude", scope: "work", path: join(home, "claude") },
       "work/cursor": { harness: "cursor", scope: "work", path: join(home, "cursor") },
+      "studio/grok": { harness: "grok", scope: "studio", path: join(home, ".grok") },
       "work/antigravity": {
         harness: "antigravity",
         scope: "work",
@@ -701,9 +702,13 @@ test("skill discovery deduplicates shared project roots across configured harnes
       { provider: "agents", relativeRoot: ".agents/skills" },
       { provider: "claude", relativeRoot: ".claude/skills" },
     ],
-    shared: [".agents/skills", ".gemini/config/skills", "claude/skills", "fx/.fx/skills"].map(
-      root => join(home, root),
-    ),
+    shared: [
+      ".agents/skills",
+      ".gemini/config/skills",
+      ".grok/skills",
+      "claude/skills",
+      "fx/.fx/skills",
+    ].map(root => join(home, root)),
     linkAuthoritySettings: [join(home, "fx/.fx/settings.json")],
     unsupported: ["work/unknown"],
   });

@@ -31,7 +31,7 @@ export interface HarnessHome {
 
 type ProjectSkillLayout = { readonly provider: "agents" | "claude"; readonly relativeRoot: string };
 type SkillDiscovery = {
-  readonly project: ProjectSkillLayout;
+  readonly project?: ProjectSkillLayout;
   readonly linkAuthoritySettings?: string;
 } & (
   | { readonly shared: "user"; readonly user: string; readonly home?: string }
@@ -62,6 +62,7 @@ const discovery = new Map<string, SkillDiscovery>([
     },
   ],
   ["cursor", sharedAgentSkills],
+  ["grok", { shared: "home", home: "skills" }],
   ["antigravity", { ...sharedAgentSkills, user: ".gemini/config/skills" }],
 ]);
 
@@ -82,7 +83,7 @@ export const skillLayout = (home: string, homes: readonly HarnessHome[]) => {
     shared.add(
       layout.shared === "user" ? `${home}/${layout.user}` : `${target.path}/${layout.home}`,
     );
-    project.set(layout.project.relativeRoot, layout.project);
+    if (layout.project) project.set(layout.project.relativeRoot, layout.project);
     if (layout.linkAuthoritySettings)
       linkAuthoritySettings.add(`${target.path}/${layout.linkAuthoritySettings}`);
   }
