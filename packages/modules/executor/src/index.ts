@@ -32,6 +32,7 @@ export const NATIVE: Readonly<Record<string, Native>> = {
   pi: { file: "mcp.json", format: "json", keys: ["mcpServers"] },
   opencode: { file: "opencode.json", format: "json", keys: ["mcp", "servers"], type: "remote" },
   fx: { file: ".fx/mcp.json", format: "json", keys: ["mcpServers"], type: "http" },
+  grok: { file: "config.toml", format: "toml", keys: ["mcp_servers"] },
   antigravity: { file: "mcp_config.json", format: "json", keys: ["mcpServers"] },
 };
 

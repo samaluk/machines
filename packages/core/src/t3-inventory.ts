@@ -30,7 +30,7 @@ function matchesHarness(
   }
   if (row.provider !== "agents") return row.provider === harness;
   return (
-    layout.project.provider === "agents" &&
+    layout.project?.provider === "agents" &&
     root === paths.join(project.checkout, layout.project.relativeRoot)
   );
 }
