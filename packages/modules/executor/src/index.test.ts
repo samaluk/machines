@@ -111,15 +111,135 @@ const make = () => {
   for (const path of directories) mkdirSync(join(root, path), { recursive: true });
   return root;
 };
-const installation = (root: string, overrides: Partial<typeof options> = {}): Installation => {
+const installation = (
+  root: string,
+  overrides: Partial<typeof options> = {},
+  declaredHomes = homes(),
+): Installation => {
   const expand = (path: string) => (path.startsWith("~/") ? join(root, path.slice(2)) : path);
   return {
     modules: [{ module: executor as never, options: { ...options, ...overrides } }],
-    context: { home: root, expand, homes: resolveHomes(homes(), expand) },
+    context: { home: root, expand, homes: resolveHomes(declaredHomes, expand) },
   };
 };
 const run = <A, E>(effect: Effect.Effect<A, E, any>) =>
   Effect.runPromise(effect.pipe(Effect.provide(BunServices.layer)) as Effect.Effect<A, E>);
+
+test("migrates only selected Antigravity homes to scoped mcp-remote and can roll back", async () => {
+  const root = make();
+  const profilePath = join(root, instance("antigravity_work"));
+  const filename = join(profilePath, "mcp_config.json");
+  mkdirSync(profilePath, { recursive: true });
+  writeFileSync(
+    filename,
+    json({
+      mcpServers: {
+        "executor-lab": { url: url("lab"), timeoutSeconds: 60 },
+        "executor-studio": { url: url("studio") },
+        unrelated: { command: "/usr/bin/other" },
+      },
+    }),
+  );
+  const executable = "~/bin/mcp-remote";
+  const withBridge = installation(root, { mcpRemote: { executable, homes: ["antigravity/lab"] } });
+  await run(applyPlan(withBridge, {}));
+  const document = JSON.parse(readFileSync(filename, "utf8"));
+  expect(Object.keys(document.mcpServers)).toEqual(["executor-lab", "unrelated"]);
+  expect(document.mcpServers["executor-lab"]).toEqual({
+    timeoutSeconds: 60,
+    command: join(root, "bin/mcp-remote"),
+    args: [
+      url("lab"),
+      "--resource",
+      url("lab"),
+      "--device-code",
+      "--transport",
+      "http-only",
+      "--static-oauth-client-metadata",
+      '{"grant_types":["authorization_code","urn:ietf:params:oauth:grant-type:device_code","refresh_token"]}',
+    ],
+    env: { MCP_REMOTE_CONFIG_DIR: join(profilePath, "executor-oauth/executor-lab") },
+  });
+  const studio = JSON.parse(
+    readFileSync(join(root, instance("antigravity"), "mcp_config.json"), "utf8"),
+  );
+  expect(studio.mcpServers["executor-lab"]).toEqual({ url: url("lab") });
+  expect((await run(computePlan(withBridge))).changes).toEqual([]);
+
+  const moved = installation(root, {
+    mcpRemote: { executable: "~/new/mcp-remote", homes: ["antigravity/lab"] },
+  });
+  await run(applyPlan(moved, {}));
+  const updated = JSON.parse(readFileSync(filename, "utf8"));
+  expect(updated.mcpServers["executor-lab"]).toEqual({
+    ...document.mcpServers["executor-lab"],
+    command: join(root, "new/mcp-remote"),
+  });
+
+  const direct = installation(root);
+  await run(applyPlan(direct, {}));
+  const reverted = JSON.parse(readFileSync(filename, "utf8"));
+  expect(reverted.mcpServers["executor-lab"]).toEqual({ url: url("lab"), timeoutSeconds: 60 });
+  expect(reverted.mcpServers.unrelated).toEqual({ command: "/usr/bin/other" });
+
+  document.mcpServers["executor-lab"].args[2] = url("studio");
+  writeFileSync(filename, json(document));
+  const refused = await run(Effect.flip(computePlan(withBridge)));
+  expect(refused).toMatchObject({
+    message: expect.stringContaining("unexpected mcp-remote configuration"),
+  });
+});
+
+test("sibling Antigravity homes keep separate credentials for the same connection", async () => {
+  const root = make();
+  const scopes = ["studio", "lab"];
+  const directories = scopes.map(scope => join(root, "antigravity", scope));
+  for (const directory of directories) mkdirSync(directory, { recursive: true });
+  const declaredHomes = Object.fromEntries(
+    scopes.map((scope, index) => [
+      `antigravity/${scope}`,
+      { harness: "antigravity", path: directories[index]!, scope },
+    ]),
+  );
+  const settings = { mcpRemote: { executable: "~/bin/mcp-remote", homes: ["antigravity/*"] } };
+  const withBridge = installation(root, settings, declaredHomes);
+  await run(applyPlan(withBridge, {}));
+  for (const directory of directories) {
+    const native = JSON.parse(readFileSync(join(directory, "mcp_config.json"), "utf8"));
+    const lab = native.mcpServers["executor-lab"];
+    expect(lab.args[0]).toBe(url("lab"));
+    expect(lab.env.MCP_REMOTE_CONFIG_DIR).toBe(join(directory, "executor-oauth/executor-lab"));
+  }
+  expect((await run(computePlan(withBridge))).changes).toEqual([]);
+});
+
+test("keeps the configured OAuth client when Antigravity stays on HTTP", async () => {
+  const root = make();
+  const filename = join(root, instance("antigravity"), "mcp_config.json");
+  const oauth = { clientId: "configured-http-client" };
+  writeFileSync(
+    filename,
+    json({ mcpServers: { "executor-studio": { url: browserUrl("studio"), oauth } } }),
+  );
+  const http = installation(root, { homes: ["antigravity/*"], elicitation: "automatic" });
+  await run(applyPlan(http, {}));
+  const native = JSON.parse(readFileSync(filename, "utf8"));
+  expect(native.mcpServers["executor-studio"]).toEqual({ url: url("studio"), oauth });
+
+  const executable = "~/bin/mcp-remote";
+  const remainingOnHttp = installation(root, {
+    homes: ["antigravity/*"],
+    mcpRemote: { executable, homes: ["antigravity/lab"] },
+  });
+  expect((await run(computePlan(remainingOnHttp))).changes).toEqual([]);
+
+  const bridge = installation(root, {
+    homes: ["antigravity/*"],
+    mcpRemote: { executable, homes: ["antigravity/studio"] },
+  });
+  const refused = await run(Effect.flip(computePlan(bridge)));
+  expect(refused.message).toContain("alternate authentication override");
+});
 
 test("preserves unrelated configuration and confines grants to each scope", async () => {
   const root = make();

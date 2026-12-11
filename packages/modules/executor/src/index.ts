@@ -76,6 +76,12 @@ export const ExecutorOptions = Schema.Struct({
    * no configuration file for a harness that must already have one); others must exist.
    */
   optional: Schema.optionalKey(Schema.Array(Schema.String)),
+  mcpRemote: Schema.optionalKey(
+    Schema.Struct({
+      executable: Schema.NonEmptyString,
+      homes: Schema.Array(Schema.String),
+    }),
+  ),
 });
 type Options = typeof ExecutorOptions.Type;
 
@@ -121,14 +127,43 @@ export const serverUrl = (
     ...(mode === "automatic" ? {} : { elicitation_mode: mode }),
   })}`;
 
+const deviceMetadata = JSON.stringify({
+  grant_types: [
+    "authorization_code",
+    "urn:ietf:params:oauth:grant-type:device_code",
+    "refresh_token",
+  ],
+});
+
+const bridgeArgs = (url: string) => [
+  url,
+  "--resource",
+  url,
+  "--device-code",
+  "--transport",
+  "http-only",
+  "--static-oauth-client-metadata",
+  deviceMetadata,
+];
+
 /**
  * Reserved names must point at their own grant; nothing else may reach the endpoint.
  * Returns each existing reserved name's validated URL and approval-mode parameter
  * (null when absent).
  */
-const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
+const verifyExisting = (
+  servers: unknown,
+  options: Options,
+  origin: URL,
+  bridgeState?: string,
+  bridgeRequested = false,
+) =>
   Effect.gen(function* () {
-    const modes = new Map<string, { readonly url: string; readonly mode: string | null }>();
+    const paths = yield* Path.Path;
+    const modes = new Map<
+      string,
+      { readonly url: string; readonly mode: string | null; readonly stdio: boolean }
+    >();
     if (servers === undefined) return modes;
     if (typeof servers !== "object" || servers === null || Array.isArray(servers))
       return yield* refuse("native MCP configuration is not an object.");
@@ -139,10 +174,22 @@ const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
       if (typeof server !== "object" || server === null || Array.isArray(server))
         return yield* refuse("a native MCP server is not an object.");
       const entry = server as Record<string, unknown>;
-      const parsed = typeof entry.url === "string" ? URL.parse(entry.url) : null;
+      const stdio =
+        bridgeState !== undefined &&
+        entry.url === undefined &&
+        typeof entry.command === "string" &&
+        entry.command.trim() !== "";
+      const args = Array.isArray(entry.args) ? entry.args : [];
+      const url = stdio ? args[0] : entry.url;
+      const parsed = typeof url === "string" ? URL.parse(url) : null;
       const context = reserved.get(name);
       if (context !== undefined) {
-        if (!parsed || parsed.origin !== origin.origin || parsed.pathname !== "/mcp") {
+        if (
+          typeof url !== "string" ||
+          !parsed ||
+          parsed.origin !== origin.origin ||
+          parsed.pathname !== "/mcp"
+        ) {
           return yield* refuse(
             "a reserved Executor name has an unexpected endpoint; review manually.",
           );
@@ -159,18 +206,41 @@ const verifyExisting = (servers: unknown, options: Options, origin: URL) =>
             "a reserved Executor name has an unexpected grant; review manually.",
           );
         }
+        const authKeys = ["headers", "http_headers", "bearer_token_env_var", "env_http_headers"];
         if (
-          ["command", "headers", "http_headers", "bearer_token_env_var", "env_http_headers"].some(
-            key => entry[key],
-          )
+          authKeys.some(key => entry[key]) ||
+          ((stdio || bridgeRequested) &&
+            (entry.serverUrl !== undefined || entry.oauth !== undefined)) ||
+          (!stdio &&
+            (entry.command ||
+              (bridgeRequested && (entry.args !== undefined || entry.env !== undefined))))
         ) {
           return yield* refuse(
             "a reserved Executor name has an alternate authentication override.",
           );
         }
+        if (stdio) {
+          const expected = bridgeArgs(url);
+          const stateKey = "MCP_REMOTE_CONFIG_DIR";
+          if (
+            entry.type !== undefined ||
+            args.length !== expected.length ||
+            !args.every((arg, index) => arg === expected[index]) ||
+            typeof entry.env !== "object" ||
+            entry.env === null ||
+            Object.keys(entry.env).length !== 1 ||
+            !(stateKey in entry.env) ||
+            entry.env[stateKey] !== paths.join(bridgeState, name)
+          ) {
+            return yield* refuse(
+              "a reserved Executor name has an unexpected mcp-remote configuration.",
+            );
+          }
+        }
         modes.set(name, {
-          url: entry.url as string,
+          url,
           mode: parsed.searchParams.get("elicitation_mode"),
+          stdio,
         });
       } else if (
         parsed &&
@@ -191,6 +261,7 @@ const planHome = Effect.fn("executor.planHome")(function* (
   origin: URL,
   optional: boolean,
   files: Workspace,
+  bridgeExecutable?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
@@ -258,6 +329,8 @@ const planHome = Effect.fn("executor.planHome")(function* (
     ];
     after = yield* editToml(text ?? "", operations);
   } else {
+    const bridgeState =
+      home.harness === "antigravity" ? paths.join(home.path, "executor-oauth") : undefined;
     const source = text === null || text.trim() === "" ? "{}\n" : text;
     const document = yield* parseJson(source);
     if (typeof document !== "object" || document === null || Array.isArray(document))
@@ -265,15 +338,51 @@ const planHome = Effect.fn("executor.planHome")(function* (
     let servers: unknown = document;
     for (const key of native.keys)
       servers = servers === undefined ? undefined : (servers as Record<string, unknown>)[key];
-    const wanted = project(yield* verifyExisting(servers, options, origin));
+    const existing = yield* verifyExisting(
+      servers,
+      options,
+      origin,
+      bridgeState,
+      bridgeExecutable !== undefined,
+    );
+    const wanted = project(existing);
     const operations: JsonOperation[] = [
       ...unwanted.map(name => ({ op: "delete", path: [...native.keys, name] }) as const),
-      ...wanted.flatMap(([name, url]) => [
-        { op: "set", path: [...native.keys, name, "url"], value: url } as const,
-        ...(native.type
-          ? [{ op: "set", path: [...native.keys, name, "type"], value: native.type } as const]
-          : []),
-      ]),
+      ...wanted.flatMap(([name, url]): JsonOperation[] => {
+        const entry = [...native.keys, name];
+        if (bridgeExecutable !== undefined && bridgeState !== undefined) {
+          if (!existing.get(name)?.stdio) {
+            files.note(
+              MODULE,
+              home.id,
+              "reauthorize",
+              `${name} uses a separate OAuth grant through mcp-remote`,
+            );
+          }
+          return [
+            { op: "delete", path: [...entry, "url"] },
+            { op: "delete", path: [...entry, "type"] },
+            { op: "set", path: [...entry, "command"], value: bridgeExecutable },
+            { op: "set", path: [...entry, "args"], value: bridgeArgs(url) },
+            {
+              op: "set",
+              path: [...entry, "env", "MCP_REMOTE_CONFIG_DIR"],
+              value: paths.join(bridgeState, name),
+            },
+          ];
+        }
+        return [
+          ...(existing.get(name)?.stdio
+            ? ["command", "args", "env"].map(
+                key => ({ op: "delete", path: [...entry, key] }) as const,
+              )
+            : []),
+          { op: "set", path: [...entry, "url"], value: url },
+          ...(native.type
+            ? [{ op: "set", path: [...entry, "type"], value: native.type } as const]
+            : []),
+        ];
+      }),
     ];
     after = yield* editJson(source, operations);
     // A missing or blank file whose projection adds nothing stays as it is.
@@ -290,12 +399,13 @@ const planHome = Effect.fn("executor.planHome")(function* (
 export const executor = defineModule({
   name: MODULE,
   options: ExecutorOptions,
-  plan: (options, { files, homes }) =>
+  plan: (options, { files, homes, expand }) =>
     Effect.gen(function* () {
       const origin = yield* validate(options);
       const unmatched = [
         ...unmatchedSelectors(homes, options.homes),
         ...unmatchedSelectors(homes, options.optional),
+        ...unmatchedSelectors(homes, options.mcpRemote?.homes),
       ];
       if (unmatched.length)
         return yield* refuse(`no declared home matches ${unmatched.join(", ")}.`);
@@ -303,7 +413,21 @@ export const executor = defineModule({
       if (!selected.length) return yield* refuse("no harness homes are selected.");
       // An omitted list makes no home optional (an undefined selector list selects all).
       const optional = new Set(selectHomes(homes, options.optional ?? []).map(home => home.id));
-      for (const home of selected)
-        yield* planHome(home, options, origin, optional.has(home.id), files);
+      const bridges = selectHomes(homes, options.mcpRemote?.homes ?? []);
+      if (bridges.some(home => home.harness !== "antigravity" || !selected.includes(home))) {
+        return yield* refuse("mcp-remote homes must be selected Antigravity homes.");
+      }
+      const bridgeHomes = new Set(bridges.map(home => home.id));
+      const executable = options.mcpRemote && expand(options.mcpRemote.executable);
+      for (const home of selected) {
+        yield* planHome(
+          home,
+          options,
+          origin,
+          optional.has(home.id),
+          files,
+          bridgeHomes.has(home.id) ? executable : undefined,
+        );
+      }
     }),
 });
