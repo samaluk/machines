@@ -125,6 +125,27 @@ const installation = (
 const run = <A, E>(effect: Effect.Effect<A, E, any>) =>
   Effect.runPromise(effect.pipe(Effect.provide(BunServices.layer)) as Effect.Effect<A, E>);
 
+test("projects Grok Build SDK registrations into the native Cursor MCP file", async () => {
+  const root = make();
+  const cursor = join(root, ".cursor");
+  const file = join(cursor, "mcp.json");
+  mkdirSync(cursor);
+  const other = { command: "existing" };
+  writeFileSync(file, json({ mcpServers: { other, "executor-studio": { url: url("studio") } } }));
+  const setup = installation(
+    root,
+    { homes: ["lab/cursor"], optional: [] },
+    {
+      "lab/cursor": { harness: "cursor", scope: "lab", path: cursor },
+    },
+  );
+  await run(applyPlan(setup, {}));
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+    mcpServers: { other, "executor-lab": { url: url("lab") } },
+  });
+  expect((await run(computePlan(setup))).changes).toEqual([]);
+});
+
 test("projects only the allowed connection into the native Grok Build config", async () => {
   const root = make();
   const grok = join(root, ".grok");
