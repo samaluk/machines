@@ -4,7 +4,8 @@
     tests/fuzz.py BINARY [--runs N] [--seed N]
 
 A trap in the native executable exits with 101, and a fault with a signal. Every run uses a
-private temporary home and a PATH whose tools are harmless stubs.
+private temporary home and a PATH whose tools are harmless stubs. Malformed settings can name paths
+outside that home, so only commands that write nothing see them.
 """
 
 import argparse
@@ -19,6 +20,9 @@ ODD = ["ä", "é", "😀", "\u2028", "\ufeff", "\x00", "\x7f", "\\", '"', "'", "
 NUMBERS = ["0", "-1", "9223372036854775807", "-9223372036854775808", "99999999999999999999", "1e400", "1e-400", "nan", "-inf", "0.1", "1_0", "0x7fffffffffffffff"]
 TIMES = ["1700-01-01T00:00:00Z", "1700-01-01", "2262-01-01", "9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2300-01-01", "1600-01-01", "2026-13-01", "2026-02-30T00:00:00+99:99", "x"]
 WORDS = ["plan", "apply", "status", "run", "bootstrap", "describe", "preview", "skill-layout", "codex-features", "project-plan", "--json", "--yes", "--check", "--module", "--local", "--help", "--", "-", "--only", "a,b", "--all", "--directory", ".", "codex", "claude", "catalog-status", "--target", "--no-json", "-h"]
+
+READS = [["plan", "--json"], ["plan"], ["plan", "--check"], ["status", "--local"], ["status", "--json"], ["status", "--local", "--json"], ["skill-layout"], ["bootstrap", "describe"], ["run", "codex", "catalog-status"]]
+WRITES = [["apply", "--yes"], ["apply", "--yes", "--plan", "plan.json"]]
 
 SETTINGS = """[bootstrap]
 directory = "."
@@ -173,14 +177,15 @@ def main():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             script = r.random() < 0.15
-            (home / "machines.config.toml").unlink(missing_ok=True)
+            for name in ("machines.config.toml", "machines.config.ts"):
+                (home / name).unlink(missing_ok=True)
             config = home / ("machines.config.ts" if script else "machines.config.toml")
             config.write_text(SCRIPT if script else settings)
             choice = r.randrange(3)
             if choice == 0:
                 arguments = [r.choice(WORDS + ODD[:3] + ["--" + r.choice(ODD[:3]), "-" + r.choice(ODD[:3])]) for _ in range(r.randrange(6))]
             else:
-                arguments = r.choice([["plan", "--json"], ["plan"], ["apply", "--yes"], ["apply", "--yes", "--plan", "plan.json"], ["status", "--local"], ["status", "--json"], ["status", "--local", "--json"], ["skill-layout"], ["bootstrap", "describe"], ["run", "codex", "catalog-status"]])
+                arguments = r.choice(READS if choice == 1 else READS + WRITES * 2)
                 target = config if choice == 1 else home / r.choice(list(FILES))
                 target.write_text(mutate(r, target.read_text()), errors="replace")
             env = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin", "F": str(home), "TMPDIR": str(root)}
