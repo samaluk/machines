@@ -12,6 +12,7 @@ import copy
 import difflib
 import gzip
 import json
+import os
 import pathlib
 import sys
 
@@ -34,6 +35,12 @@ def show(value):
 
 
 if options.record:
+    # Rosetta reports a missing program as started, which would be recorded as the contract.
+    try:
+        os.waitpid(os.posix_spawn("/nonexistent", ["nonexistent"], {}), 0)
+        sys.exit("This system hides failed launches, as Rosetta does. Record on a real kernel.")
+    except FileNotFoundError:
+        pass
     golden.parent.mkdir(exist_ok=True)
     recorded = json.loads(gzip.decompress(golden.read_bytes())) if options.k else {}
     recorded.update({name: execute(options.binary.resolve(), run) for name, run in selected.items()})
