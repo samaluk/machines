@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  platform:
     strategy:
       fail-fast: false
       matrix:
@@ -19,3 +19,14 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
       - run: mise exec -- hk check --all
+
+  # Branch rules require a check of exactly this name. A skipped job would count as passing, so this
+  # always runs and fails unless every platform passed.
+  check:
+    needs: platform
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.platform.result }}
