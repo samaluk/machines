@@ -66,7 +66,7 @@ priv fn server_origin(base: str) -> web.Url needs { std.sys.Fs } fails { host.Re
     origin
 }
 
-priv fn fetch(origin: web.Url, method: str, path: str, authorization: str) -> doc.Value needs { host.Net } fails { host.Reason } {
+priv fn fetch(origin: web.Url, method: str, path: str, authorization: str, signal: Option<i32>) -> doc.Value needs { host.Net } fails { host.Reason } {
     json(loopback.fetch(loopback.Request {
         method: method.clone(),
         host: origin.host.clone(),
@@ -75,11 +75,14 @@ priv fn fetch(origin: web.Url, method: str, path: str, authorization: str) -> do
         authorization: authorization.clone(),
         timeout_ns: host.seconds(5),
         limit: METADATA_LIMIT,
+        signal,
     })?)?
 }
 
+/// Runs to completion even when interrupted: a session issued unseen could not be revoked.
 priv fn native(argv: Vec<str>, seconds: u64) -> str needs { host.Os } fails { host.Reason } {
-    let result = host.capture(host.Command { argv: argv.clone(), limit: METADATA_LIMIT, timeout_ns: host.seconds(seconds) })?
+    let command = host.Command { argv: argv.clone(), limit: METADATA_LIMIT, timeout_ns: host.seconds(seconds) }
+    let result = host.capture_held(command, .None) { => () }?
     if result.code != 0 { fail .CommandFailed }
     result.stdout
 }
@@ -90,7 +93,7 @@ pub fn read(options: Options, context: harness.Context) -> doc.Value needs { hos
     let root = "${context.home}/.t3"
     if base is .Some(b) && b.len() > 0 { root = host.absolute(b) }
     let origin = server_origin(root)?
-    let descriptor = fetch(origin, "GET", "/.well-known/t3/environment", "")?
+    let descriptor = fetch(origin, "GET", "/.well-known/t3/environment", "", .None)?
     let environment = needed(descriptor, "environmentId")?
     let protocol = descriptor.get("orchestrationProtocolVersion") is .Some(p) && p.same(.Int(2))
     if !protocol { fail .UnsupportedProtocol }
@@ -104,12 +107,14 @@ pub fn read(options: Options, context: harness.Context) -> doc.Value needs { hos
     }
     if executable.len() == 0 { fail .MissingExecutable }
 
+    let hold = try { host.Hold.open()? } catch { _ => fail .ReadFailed }
+    defer hold.release()
     let session = json(native([
         executable.clone(), "auth", "session", "issue", "--base-dir", root.clone(), "--ttl", "2m", "--label",
         "machines project inventory", "--scope", "orchestration:read", "--json",
     ], 45)?)?
     let id = needed(session, "sessionId")?
-    let snapshots = try read_snapshots(origin, session)
+    let snapshots = try read_snapshots(origin, session, hold.signal())
     let revoked = try native([executable, "auth", "session", "revoke", "--base-dir", root, id], 5)
     if revoked is .Err(_) { std.sys.Stdio.eprintln("Could not revoke the temporary T3 session; it expires after two minutes.") }
     match snapshots {
@@ -125,11 +130,11 @@ pub fn read(options: Options, context: harness.Context) -> doc.Value needs { hos
 const METHODS: [str; 3] = ["server.getConfig", "orchestration.subscribeShell", "orchestration.getArchivedShellSnapshot"]
 const SUBSCRIBE: u64 = 1
 
-priv fn read_snapshots(origin: web.Url, session: doc.Value) -> Vec<doc.Member> needs { host.Net } fails { host.Reason } {
+priv fn read_snapshots(origin: web.Url, session: doc.Value, signal: Option<i32>) -> Vec<doc.Member> needs { host.Net } fails { host.Reason } {
     let token = needed(session, "token")?
-    let ticket = needed(fetch(origin, "POST", "/api/auth/websocket-ticket", "Bearer $token")?, "ticket")?
+    let ticket = needed(fetch(origin, "POST", "/api/auth/websocket-ticket", "Bearer $token", signal)?, "ticket")?
     let path = "/ws?wsTicket=${web.encode(ticket)}&orchestrationProtocol=2"
-    let socket = loopback.Socket.open(origin.host, origin.effective_port(), path, host.seconds(15), RPC_LIMIT)?
+    let socket = loopback.Socket.open(origin.host, origin.effective_port(), path, host.seconds(15), RPC_LIMIT, signal)?
     defer socket.close()
     let results: Vec<Option<doc.Value>> = [.None, .None, .None]
     for i in 0..3u64 {

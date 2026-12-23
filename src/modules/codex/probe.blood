@@ -66,14 +66,14 @@ priv fn isolated(binary: str, args: [str], home: str, cwd: str) -> host.Command 
     host.Command { argv, cwd: cwd.clone(), env, clean: true, limit: 33554432, timeout_ns: host.seconds(30) }
 }
 
-priv fn run_isolated(binary: str, args: [str], home: str, cwd: str) -> str needs { host.Os } fails { exit.Failure } {
-    let result = try { host.capture(isolated(binary, args, home, cwd))? } catch { _ => fail refuse(PROBE_FAILED) }
+priv fn run_isolated(binary: str, args: [str], home: str, cwd: str, signal: Option<i32>) -> str needs { host.Os } fails { exit.Failure } {
+    let result = try { host.capture_held(isolated(binary, args, home, cwd), signal) { => () }? } catch { _ => fail refuse(PROBE_FAILED) }
     if result.code != 0 { fail refuse(PROBE_FAILED) }
     result.stdout
 }
 
 /// Run one session against `server` and return the request it sent.
-priv fn verify_session(inputs: ProbeInputs, root: str, server: loopback.Server, expected: i64, extra: [str]) -> doc.Value needs { host.Os, host.Net } fails { exit.Failure } {
+priv fn verify_session(inputs: ProbeInputs, root: str, server: loopback.Server, expected: i64, extra: [str], signal: Option<i32>) -> doc.Value needs { host.Os, host.Net } fails { exit.Failure } {
     let home = "$root/home"
     try { host.make_dirs("$home/codex", 493)? } catch { _ => fail refuse("could not prepare the probe home.") }
     let args: Vec<str> = [
@@ -90,7 +90,7 @@ priv fn verify_session(inputs: ProbeInputs, root: str, server: loopback.Server, 
     let snapshots: Vec<doc.Value> = []
     let command = isolated(inputs.binary, args, home, "$root/workspace")
     let result = try {
-        host.capture_while(command) { =>
+        host.capture_held(command, signal) { =>
             while server.next(REQUEST_LIMIT) is .Some(e) { answer(move e, inputs.route, mut snapshots) }
         }?
     } catch { _ => fail refuse(PROBE_FAILED) }
@@ -213,8 +213,11 @@ priv fn descriptor_entry(inputs: ProbeInputs, instructions: str) -> doc.Value {
 
 /// Generate the catalog (bundled descriptors plus the verified route) or fail without publishing.
 priv fn verified_catalog(inputs: ProbeInputs) -> Verified needs { host.Os, host.Net } fails { exit.Failure } {
+    // An interrupt stops the running session, then the directory is removed.
+    let hold = try { host.Hold.open()? } catch { _ => fail refuse("could not create the probe directory.") }
+    defer hold.release()
     let root = try { host.temp_dir("machines-codex-probe-")? } catch { _ => fail refuse("could not create the probe directory.") }
-    let result = try verify_in(inputs, root)
+    let result = try verify_in(inputs, root, hold.signal())
     let _ = try std.sys.Fs.remove_tree(root)
     match result {
         .Ok(v) => v.clone(),
@@ -222,14 +225,14 @@ priv fn verified_catalog(inputs: ProbeInputs) -> Verified needs { host.Os, host.
     }
 }
 
-priv fn verify_in(inputs: ProbeInputs, root: str) -> Verified needs { host.Os, host.Net } fails { exit.Failure } {
+priv fn verify_in(inputs: ProbeInputs, root: str, signal: Option<i32>) -> Verified needs { host.Os, host.Net } fails { exit.Failure } {
     let workspace = "$root/workspace"
     try { host.make_dirs(workspace, 448)? } catch { _ => fail refuse("could not create the probe directory.") }
-    let version = run_isolated(inputs.binary, ["--version"], root, workspace)?.trim()
+    let version = run_isolated(inputs.binary, ["--version"], root, workspace, signal)?.trim()
     if version != "codex-cli ${inputs.version}" {
         fail refuse("descriptor generation requires verified Codex CLI ${inputs.version}; review the probe after upgrades.")
     }
-    let bundled = doc.parse_json(run_isolated(inputs.binary, ["debug", "models", "--bundled"], root, workspace)?)?
+    let bundled = doc.parse_json(run_isolated(inputs.binary, ["debug", "models", "--bundled"], root, workspace, signal)?)?
     let models = list_at(bundled, "models")
     if models.any({ m => (m.str_at("slug") ?? "") == inputs.route }) {
         fail refuse("the route already has a bundled descriptor; do not override it.")
@@ -237,7 +240,7 @@ priv fn verify_in(inputs: ProbeInputs, root: str) -> Verified needs { host.Os, h
     let server = try { loopback.Server.open()? } catch { _ => fail refuse("could not open the probe endpoint.") }
     defer server.close()
     let fallback_usable = usable(std.num.min<i64>(FALLBACK_WINDOW, inputs.context))
-    let fallback = verify_session(inputs, root, server, fallback_usable, [])?
+    let fallback = verify_session(inputs, root, server, fallback_usable, [], signal)?
     try { std.sys.Fs.remove_tree("$root/home")? } catch { _ => fail refuse("could not reset the probe home.") }
     let .Some(instructions) = base_instructions(fallback) else {
         fail refuse("Codex fallback base instructions were not in the expected location.")
@@ -249,7 +252,7 @@ priv fn verify_in(inputs: ProbeInputs, root: str) -> Verified needs { host.Os, h
     let catalog = "$root/catalog.json"
     try { std.sys.write_text(catalog, raw)? } catch { _ => fail refuse("could not write the candidate catalog.") }
     let wanted = usable(inputs.context)
-    let candidate = verify_session(inputs, root, server, wanted, ["-c", "model_catalog_json=${doc.quoted(catalog)}"])?
+    let candidate = verify_session(inputs, root, server, wanted, ["-c", "model_catalog_json=${doc.quoted(catalog)}"], signal)?
     if !search_equivalent(fallback, candidate) {
         fail refuse("the candidate changed synthetic request instructions, input or tools beyond deferring tool namespaces behind tool_search.")
     }

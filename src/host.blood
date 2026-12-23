@@ -132,20 +132,42 @@ pub fn make_dirs(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoEr
 
 const INTERRUPTED: u8 = 130
 
-priv fn watch_interrupts() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
-    std.sys.Signals.open([.Int, .Term])?
+/// Interrupts held back while something must be finished or undone. Long waits inside watch
+/// `signal()` and give up early.
+pub linear struct Hold { priv watcher: std.sys.SignalWatcher }
+
+pub fn Hold.open() -> Hold needs { std.sys.Signals } fails { std.sys.IoError } {
+    Hold { watcher: std.sys.Signals.open([.Int, .Term])? }
 }
 
-/// Release the watcher and honor an interrupt that arrived while it was held.
-priv fn finish_interrupts(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Process } {
+/// A descriptor that is readable once an interrupt has arrived.
+pub fn Hold.signal(h: Hold) -> Option<i32> needs { std.sys.Signals } {
+    if std.sys.Signals.poll_fd(h.watcher) is .Some(fd) { .Some(fd.raw_fd()) } else { .None }
+}
+
+/// Stop holding, and exit if an interrupt arrived meanwhile.
+pub fn Hold.release(move h: Hold) needs { std.sys.Signals, std.sys.Process } {
+    let Hold { watcher } = move h
     let pending = (try std.sys.Signals.try_recv(watcher)).ok() is .Some(signal) && signal is .Some(_)
     let _ = try std.sys.Signals.close(move watcher)
     if pending { std.sys.Process.exit(INTERRUPTED) }
 }
 
+/// Whether `fd` has input within `timeout_ns`. Fails `Interrupted` once `signal` is readable.
+/// Descriptors below zero are ignored.
+pub fn has_input(fd: i32, signal: Option<i32>, timeout_ns: u64) -> bool needs { std.os.Libc } fails { Reason } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: signal ?? -1, events: std.os.POLLIN, revents: 0 }
+    let ms = std.num.min<u64>((timeout_ns + 999999) / 1000000, 60000).to_i32()
+    let polled = (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms)).ok() ?? 0
+    if polled <= 0 { return false }
+    if fds.items[1].revents != 0 { fail .Interrupted }
+    fds.items[0].revents != 0
+}
+
 /// Sleep, exiting at once on an interrupt.
 pub fn pause(ns: u64) needs { std.sys.Signals, std.sys.Process } {
-    let watcher = try { watch_interrupts()? } catch { std.sys.IoError { .. } => return }
+    let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => return }
     let hit = (try std.sys.Signals.wait(watcher, .Some(ns))).ok() is .Some(signal) && signal is .Some(_)
     let _ = try std.sys.Signals.close(move watcher)
     if hit { std.sys.Process.exit(INTERRUPTED) }
@@ -185,8 +207,8 @@ priv fn same_bytes(state: Option<FileState>, bytes: Option<Vec<u8>>) -> bool {
 /// mode (0600 for new files), then rename. Refuses when the file no longer holds `expected`, and
 /// verifies the result. An interrupt is honored only before or after a whole replacement.
 pub fn write_atomic(path: str, bytes: [u8], expected: Option<Vec<u8>>) needs { host.Os } fails { exit.Failure } {
-    let watcher = try { watch_interrupts()? } catch { _ => fail .Refusal("Could not write $path.") }
-    defer finish_interrupts(move watcher)
+    let hold = try { Hold.open()? } catch { _ => fail .Refusal("Could not write $path.") }
+    defer hold.release()
     let current = read_regular(path)?
     if !same_bytes(current, expected) { fail .Refusal("$path changed since planning; rerun the plan.") }
     let mode = if current is .Some(s) { s.mode } else { PRIVATE_FILE }
@@ -258,6 +280,7 @@ pub enum Reason {
     UnsupportedProtocol
     UnsafeOrigin
     RpcRejected
+    Interrupted
 }
 
 pub fn Reason.code(r: Reason) -> str {
@@ -272,6 +295,7 @@ pub fn Reason.code(r: Reason) -> str {
         .UnsupportedProtocol => "unsupported-protocol",
         .UnsafeOrigin => "unsafe-origin",
         .RpcRejected => "rpc-rejected",
+        .Interrupted => "interrupted",
     }
 }
 
@@ -328,10 +352,16 @@ const POLL: u64 = 50000000
 
 /// Run a child to completion with bounded output and time. Stderr is discarded; an interrupt stops
 /// the child's process group before exiting.
-pub fn capture(spec: Command) -> Captured needs { host.Os } fails { Reason } { capture_while(spec) { => () }? }
+pub fn capture(spec: Command) -> Captured needs { host.Os } fails { Reason } {
+    let hold = try { Hold.open()? } catch { _ => fail .ReadFailed }
+    defer hold.release()
+    capture_held(spec, hold.signal()) { => () }?
+}
 
-/// Like `capture`, calling `tick` between reads so the caller can serve the child.
-pub fn capture_while(spec: Command, tick: () -> ()) -> Captured needs { host.Os } fails { Reason } {
+/// `capture` for a caller that holds interrupts: one seen through `signal` stops the child and
+/// fails `Interrupted`; without `signal` the child runs to completion. `tick` is called between
+/// reads so the caller can serve the child.
+pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captured needs { host.Os } fails { Reason } {
     if spec.argv.len() == 0 { fail .MissingExecutable }
     let options = std.sys.SpawnOptions {
         stdin: if spec.input is .Some(_) { .Pipe } else { .Null },
@@ -340,8 +370,6 @@ pub fn capture_while(spec: Command, tick: () -> ()) -> Captured needs { host.Os 
         own_group: true,
         reset_sigpipe: true,
     }
-    let watcher = try { watch_interrupts()? } catch { _ => fail .ReadFailed }
-    defer finish_interrupts(move watcher)
     let deadline = std.sys.Clock.now() + spec.timeout_ns
     let child = try { std.sys.spawn_io(std_command(spec), options)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -369,11 +397,7 @@ pub fn capture_while(spec: Command, tick: () -> ()) -> Captured needs { host.Os 
         if read == 0 { break .None }
         if out.len() > spec.limit { break .Some(.TooLarge) }
         if std.sys.Clock.now() >= deadline { break .Some(.Timeout) }
-        if (try std.sys.Signals.try_recv(watcher)).ok() is .Some(signal) && signal is .Some(_) {
-            stop_child(move child)
-            std.sys.Process.exit(INTERRUPTED)
-            fail .ReadFailed
-        }
+        if (try has_input(-1, signal, 0)) is .Err(reason) { break .Some(reason) }
     }
     if stopped is .Some(reason) {
         stop_child(move child)

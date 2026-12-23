@@ -52,9 +52,11 @@ priv linear struct Link {
     rx: std.bytes.Bytes
     deadline: u64
     budget: u64
+    /// See `host.Hold.signal`.
+    signal: Option<i32>
 }
 
-priv fn open_link(name: str, port: u64, timeout_ns: u64, budget: u64) -> Link needs { host.Net } fails { host.Reason } {
+priv fn open_link(name: str, port: u64, timeout_ns: u64, budget: u64, signal: Option<i32>) -> Link needs { host.Net } fails { host.Reason } {
     let deadline = std.sys.Clock.now() + timeout_ns
     let fd = try { dial(name, port, timeout_ns)? } catch {
         _ => {
@@ -62,19 +64,24 @@ priv fn open_link(name: str, port: u64, timeout_ns: u64, budget: u64) -> Link ne
             fail .ReadFailed
         },
     }
-    Link { fd, rx: std.bytes.Bytes.new(), deadline, budget }
+    Link { fd, rx: std.bytes.Bytes.new(), deadline, budget, signal }
 }
 
 priv fn close_link(move link: Link) needs { std.sys.Net } {
-    let Link { fd, rx: _, deadline: _, budget: _ } = move link
+    let Link { fd, rx: _, deadline: _, budget: _, signal: _ } = move link
     std.sys.Net.close_quiet(move fd)
 }
 
 /// Read more; false at end of stream.
 priv fn fill(mut link: Link) -> bool needs { host.Net } fails { host.Reason } {
-    let now = std.sys.Clock.now()
-    if now >= link.deadline { fail .Timeout }
     let raw = link.fd.borrow().raw_fd()
+    let now = std.sys.Clock.now()
+    loop {
+        if now >= link.deadline { fail .Timeout }
+        let ready = host.has_input(raw, link.signal, link.deadline - now)?
+        now = std.sys.Clock.now()
+        if ready && now < link.deadline { break }
+    }
     let got = try { std.sys.read_fd_within(raw, "", mut link.rx, link.deadline - now, false)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .TimedOut { fail .Timeout }
@@ -176,6 +183,8 @@ pub struct Request {
     pub authorization: str = ""
     pub timeout_ns: u64
     pub limit: u64
+    /// Fail `Interrupted` once this is readable; see `host.Hold.signal`.
+    pub signal: Option<i32> = .None
 }
 
 priv fn send(link: Link, text: str) needs { std.sys.Net } fails { host.Reason } {
@@ -188,7 +197,7 @@ priv fn head_text(method: str, name: str, port: u64, path: str) -> str {
 
 /// The body of a 2xx response.
 pub fn fetch(r: Request) -> str needs { host.Net } fails { host.Reason } {
-    let link = open_link(r.host, r.port, r.timeout_ns, r.limit)?
+    let link = open_link(r.host, r.port, r.timeout_ns, r.limit, r.signal)?
     defer close_link(move link)
     let text = head_text(r.method, r.host, r.port, r.path)
     text.push("Accept: application/json\r\nConnection: close\r\n")
@@ -204,8 +213,8 @@ pub fn fetch(r: Request) -> str needs { host.Net } fails { host.Reason } {
 /// An open WebSocket carrying text messages.
 pub linear struct Socket { priv link: Link }
 
-pub fn Socket.open(name: str, port: u64, path: str, timeout_ns: u64, limit: u64) -> Socket needs { host.Net } fails { host.Reason } {
-    let link = open_link(name, port, timeout_ns, limit)?
+pub fn Socket.open(name: str, port: u64, path: str, timeout_ns: u64, limit: u64, signal: Option<i32>) -> Socket needs { host.Net } fails { host.Reason } {
+    let link = open_link(name, port, timeout_ns, limit, signal)?
     let upgraded = try upgrade(mut link, name, port, path)
     if upgraded is .Err(reason) {
         close_link(move link)
@@ -311,7 +320,7 @@ pub fn Server.next(s: Server, limit: u64) -> Option<Exchange> needs { host.Net }
         .Ok(fd) => move fd,
         .Err(_) => return .None,
     }
-    let link = Link { fd, rx: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + host.seconds(10), budget: limit + 65536 }
+    let link = Link { fd, rx: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + host.seconds(10), budget: limit + 65536, signal: .None }
     let read = try read_request(mut link, limit)
     match read {
         .Ok(r) => .Some(Exchange { link, method: r.0.clone(), path: r.1.clone(), body: r.2.clone() }),
