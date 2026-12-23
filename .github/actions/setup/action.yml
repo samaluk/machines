@@ -1,5 +1,5 @@
 name: Set up Machines tooling
-description: Install repository tools and locked workspace dependencies
+description: Install the pinned Blood compiler and repository tools
 runs:
   using: composite
   steps:
@@ -9,5 +9,12 @@ runs:
         cache: false
         env: false
         reshim: false
+    # Blood 0.0.19 needs a Clang that declares its own intrinsics (anomalyco/blood#1135).
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang-19 lld-19
+        echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
     - shell: bash
-      run: mise exec -- pnpm install --frozen-lockfile
+      run: mise exec -- blood pkg fetch

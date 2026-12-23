@@ -3,10 +3,18 @@
   "scripts": [
     {
       "name": "Install",
-      "command": "mise install && mise exec -- pnpm install --frozen-lockfile",
+      "command": "mise install && mise exec -- blood pkg fetch",
       "icon": "configure"
     },
-    { "name": "Check", "command": "mise exec -- hk check --all", "icon": "test" },
-    { "name": "Test", "command": "mise exec -- pnpm exec vp run test:bun", "icon": "test" }
+    {
+      "name": "Check",
+      "command": "mise exec -- hk check --all",
+      "icon": "test"
+    },
+    {
+      "name": "Test",
+      "command": "mise exec -- blood test",
+      "icon": "test"
+    }
   ]
 }

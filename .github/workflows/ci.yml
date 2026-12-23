@@ -10,24 +10,12 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
       - run: mise exec -- hk check --all
-
-  fallow:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Report new code quality findings
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        # Audit against the base without limiting findings to added lines.
-        # A removed call can make an export in an unchanged file unused.
-        run: mise --env fallow exec -- pnpm exec vp run fallow:ci

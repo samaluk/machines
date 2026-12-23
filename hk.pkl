@@ -3,15 +3,20 @@ amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.
 min_hk_version = "2.15.0"
 
 local fullChecks = new Mapping<String, Step> {
-  ["static"] {
-    check = "pnpm exec vp check"
+  ["check"] {
+    check = "blood check"
   }
-  ["effect-diagnostics"] {
-    check = "pnpm exec vp run effect:diagnostics"
+  ["lint"] {
+    check = "blood lint src"
+    depends = List("check")
   }
   ["tests"] {
-    check = "pnpm exec vp run test:bun"
-    depends = List("static", "effect-diagnostics")
+    check = "blood test"
+    depends = List("lint")
+  }
+  ["contract"] {
+    check = "scripts/check-contract.sh"
+    depends = List("tests")
   }
 }
 
@@ -20,11 +25,10 @@ hooks {
     steps = fullChecks
   }
   ["pre-commit"] {
-    stash = "git"
     steps {
-      ["static"] {
-        glob = List("**/*.ts", "**/*.json", "**/*.yml", "**/*.yaml", "**/*.md")
-        check = "pnpm exec vp check --no-error-on-unmatched-pattern -- {{files}}"
+      ["check"] {
+        glob = List("**/*.blood")
+        check = "blood check"
       }
     }
   }
