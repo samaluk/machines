@@ -53,6 +53,9 @@ Upgrade both together, because Blood has no backward compatibility before 1.0.
 - **Linux** needs Clang 19 and LLD. Clang 16 rejects the code Blood 0.0.19
   generates, and other versions are untested
   ([anomalyco/blood#1135](https://github.com/anomalyco/blood/issues/1135)).
+- **Older Linux systems.** The build fails if the executable needs a glibc newer
+  than 2.34, and CI also starts it on that version. Otherwise a build on a newer
+  system could pass every test there and still not start on an older one.
 - **Linux from macOS** needs Docker. The script builds inside the container that
   `scripts/linux.Dockerfile` describes.
 

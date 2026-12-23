@@ -38,6 +38,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/smoke"
           tar -xzf dist/machines-*-"$TARGET".tar.gz -C "$RUNNER_TEMP/smoke"
           env -i HOME="$RUNNER_TEMP/smoke" PATH=/usr/bin:/bin "$RUNNER_TEMP/smoke/machines" --version | grep -Fx "machines $GITHUB_REF_NAME"
+          # AlmaLinux 9 has glibc 2.34, the oldest supported. The runner's own is newer.
+          if [ "$TARGET" = linux-x64 ]; then
+            docker run --rm -v "$RUNNER_TEMP/smoke:/smoke:ro" almalinux:9 /smoke/machines --version
+          fi
           mise exec -- python3 scripts/quickstart.py "$RUNNER_TEMP/smoke/machines"
           python3 scripts/bench.py "$GITHUB_REF_NAME=$RUNNER_TEMP/smoke/machines" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

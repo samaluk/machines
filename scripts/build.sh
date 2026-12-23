@@ -17,6 +17,17 @@ fi
 
 compile() { blood build machines.main "$@"; }
 
+# The oldest glibc the Linux executable promises to start on.
+glibc=2.34
+
+# Fails when a Linux executable names a glibc version, or a loader feature, newer than that.
+check_glibc() {
+  needs=$(LC_ALL=C grep -aoE 'GLIBC_(ABI_[A-Z_]+|[0-9][0-9.]*)' "$1" | sort -u)
+  [ -n "$needs" ] || { echo "$1 names no glibc version." >&2; exit 1; }
+  newest=$(printf 'GLIBC_%s\n%s\n' "$glibc" "$needs" | sort -V | tail -1)
+  [ "$newest" = "GLIBC_$glibc" ] || { echo "$1 needs $newest, but must start on glibc $glibc." >&2; exit 1; }
+}
+
 mkdir -p dist
 rm -f dist/machines-* dist/SHA256SUMS
 for target; do
@@ -24,17 +35,20 @@ for target; do
   case $target in
     darwin-arm64) compile -o "$executable" ;;
     linux-x64)
+      # Packed relative relocations need the loader of glibc 2.36. Blood uses them where the build host can.
+      export BLOOD_NO_RELR=1
       if [ "$(uname -s)" = Linux ]; then
         compile --target x86_64-unknown-linux-gnu -o "$executable"
       else
         docker build --quiet --tag machines-linux --file scripts/linux.Dockerfile scripts >/dev/null
         # The container gets its own Blood store and copies of the sources, never this checkout's.
-        COPYFILE_DISABLE=1 tar --no-xattrs -cf - package.blood package.lock src | docker run --rm --interactive machines-linux sh -ec '
+        COPYFILE_DISABLE=1 tar --no-xattrs -cf - package.blood package.lock src | docker run --rm --interactive --env BLOOD_NO_RELR machines-linux sh -ec '
           mkdir /tmp/build && cd /tmp/build && tar -xf - && blood pkg fetch >&2
           blood build machines.main --target x86_64-unknown-linux-gnu -o machines >&2
           cat machines' > "$executable"
         chmod 755 "$executable"
       fi
+      check_glibc "$executable"
       ;;
     *) echo "Unknown target $target. Available: darwin-arm64, linux-x64." >&2; exit 2 ;;
   esac
