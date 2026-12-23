@@ -1,0 +1,67 @@
+/// Managed text blocks: a body between one begin and one end marker line. Only the lines between
+/// the markers are owned; text outside them stays byte-identical.
+namespace doc
+
+pub struct Markers {
+    pub begin: str
+    pub end: str
+    /// Prefix identifying an existing begin line.
+    pub prefix: str
+}
+
+/// mise's native `dot` block markers, so an existing mise-managed block is taken over in place.
+pub fn mise_markers(id: str) -> Markers {
+    Markers {
+        begin: "# >>> mise:$id >>> managed by mise — do not edit between markers",
+        end: "# <<< mise:$id <<<",
+        prefix: "# >>> mise:$id >>>",
+    }
+}
+
+/// HTML comment markers for Markdown files that render comments invisibly.
+pub fn html_markers(id: str) -> Markers {
+    let begin = "<!-- BEGIN $id -->"
+    Markers { begin: begin.clone(), end: "<!-- END $id -->", prefix: begin }
+}
+
+priv fn without_line_end(line: str) -> str {
+    let end = if line.ends_with("\r\n") { line.len() - 2 } else if line.ends_with("\n") { line.len() - 1 } else { line.len() }
+    cut(line, 0, end)
+}
+
+priv fn block_body(body: str, eol: str) -> str {
+    if body.len() == 0 { return "" }
+    let unix = body.replace("\r\n", "\n")
+    let lines = without_line_end(unix).replace("\n", eol)
+    "$lines$eol"
+}
+
+/// Replace the block body and normalize its begin line, or append a new block.
+pub fn write_block(source: str, markers: Markers, body: str) -> str fails { exit.Failure } {
+    let eol = line_ending(source)
+    let content = block_body(body, eol)
+    let begin: Option<(u64, u64)> = .None
+    let end: Option<u64> = .None
+    let begins: u64 = 0
+    let ends: u64 = 0
+    let at: u64 = 0
+    while at < source.len() {
+        let next = if (try source.find_from("\n", at)).ok() is .Some(newline) { newline + 1 } else { source.len() }
+        let line = without_line_end(source[at..next])
+        if line.starts_with(markers.prefix) { begins += 1; begin = .Some((at, next)) }
+        if line == markers.end { ends += 1; end = .Some(at) }
+        at = next
+    }
+    if begins == 0 && ends == 0 {
+        let block = "${markers.begin}$eol$content${markers.end}$eol"
+        if source.len() == 0 { return block }
+        let gap = if source.ends_with("\n") { "" } else { eol }
+        return "$source$gap$block"
+    }
+    if begins == 1 && ends == 1 && begin is .Some(b) && end is .Some(e) && e >= b.1 {
+        let old: str = source[b.0..b.1]
+        let line = if without_line_end(old) == markers.begin { old } else { "${markers.begin}$eol" }
+        return "${source[..b.0]}$line$content${source[e..]}"
+    }
+    fail .Refusal("The managed block markers are incomplete or repeated; edit this file manually.")
+}

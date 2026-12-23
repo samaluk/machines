@@ -1,0 +1,53 @@
+/// Skill Home: reads installed skill status and declared intent for project inventory by running a
+/// Skill Home command that prints JSON, and can run its native bootstrap.
+namespace skills
+
+pub struct Options {
+    /// Command prefix; `{home}` is replaced with the inspected home directory.
+    priv command: Vec<str>
+    priv bootstrap: bool
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["command", "bootstrap"])?
+    Options { command: cpa.decode_command(v, "command")?, bootstrap: doc.opt_bool(v, "", "bootstrap")? ?? false }
+}
+
+priv fn command(options: Options, context: harness.Context) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in options.command { out.push(context.expand(part.replace("{home}", context.home))) }
+    out
+}
+
+pub fn bootstrap(options: Options, context: harness.Context) needs { host.Os } fails { exit.Failure } {
+    if !options.bootstrap { fail .Refusal("Skill Home bootstrap is not enabled in this installation.") }
+    host.run_native("Skill Home", command(options, context), ["bootstrap"])?
+}
+
+priv fn read_json(argv: Vec<str>) -> doc.Value needs { host.Os } fails { host.Reason } {
+    let result = host.capture(host.Command { argv: argv.clone() })?
+    if result.code != 0 { fail .CommandFailed }
+    try { doc.parse_json(result.stdout)? } catch { _ => fail .InvalidResponse }
+}
+
+/// Skill Home's version-1 `status` JSON.
+pub fn read_status(options: Options, context: harness.Context) -> doc.Value needs { host.Os } fails { host.Reason } {
+    let argv = command(options, context)
+    argv.push("status")
+    read_json(argv)?
+}
+
+/// Skill Home's version-1 `intent` JSON, optionally for a draft configuration and machine.
+pub fn read_intent(options: Options, context: harness.Context, draft: Option<(str, str)>) -> doc.Value needs { host.Os } fails { host.Reason } {
+    let argv = command(options, context)
+    // Test seam: an absolute executable that replaces the intent source.
+    if std.sys.Env.var("MACHINES_SKILL_HOME_INTENT_SOURCE") is .Some(source) {
+        if !source.starts_with("/") { fail .MissingExecutable }
+        argv = [source.clone()]
+    }
+    argv.push("intent")
+    if draft is .Some(d) {
+        for word in ["--config", d.0.clone(), "--machine", d.1.clone()] { argv.push(word.clone()) }
+    }
+    read_json(argv)?
+}

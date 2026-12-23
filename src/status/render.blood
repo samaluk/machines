@@ -1,0 +1,204 @@
+/// Reports as JSON, terminal text and a self-contained page.
+namespace status
+
+priv fn check_value(c: health.Check) -> doc.Value {
+    .Object([
+        doc.member("name", doc.text(c.name)),
+        doc.member("state", doc.text(c.state.name())),
+        doc.member("detail", doc.text(c.detail)),
+        doc.member("action", doc.text(c.action)),
+        doc.member("fix", doc.text(c.fix)),
+    ])
+}
+
+pub fn Snapshot.value(s: Snapshot) -> doc.Value {
+    let checks: Vec<doc.Value> = []
+    for c in s.checks { checks.push(check_value(c)) }
+    let versions: Vec<doc.Member> = []
+    for (name, version) in s.versions { versions.push(doc.member(name, doc.text(version))) }
+    let disks: Vec<doc.Value> = []
+    for d in s.disks {
+        disks.push(.Object([doc.member("path", doc.text(d.path)), doc.member("percent", .Float(d.percent)), doc.member("freeGib", .Float(d.free_gib))]))
+    }
+    let recent: Vec<doc.Value> = []
+    for (started, state) in s.recent {
+        recent.push(.Object([doc.member("startedAt", doc.text(started)), doc.member("status", doc.text(state))]))
+    }
+    .Object([
+        doc.member("host", doc.text(s.host)),
+        doc.member("checkedAt", doc.text(s.checked_at)),
+        doc.member("checks", .List(checks)),
+        doc.member("versions", .Object(versions)),
+        doc.member("disks", .List(disks)),
+        doc.member("recent", .List(recent)),
+    ])
+}
+
+pub fn Report.value(r: Report) -> doc.Value {
+    let hosts: Vec<doc.Value> = []
+    for s in r.hosts { hosts.push(s.value()) }
+    .Object([doc.member("checkedAt", doc.text(r.checked_at)), doc.member("hosts", .List(hosts))])
+}
+
+priv fn state_named(name: str, at: str) -> health.State fails { doc.Invalid } {
+    doc.one_of(name, at, ["ok", "attention", "unknown", "info"])?
+    if name == "ok" { .Ok } else if name == "attention" { .Attention } else if name == "info" { .Info } else { .Unknown }
+}
+
+/// A peer's own report.
+priv fn decode_snapshot(v: doc.Value) -> Snapshot fails { doc.Invalid } {
+    let checks: Vec<health.Check> = []
+    for c in doc.items(doc.need(v, "", "checks")?, "checks")? {
+        checks.push(health.Check {
+            name: doc.need_str(c, "checks", "name")?,
+            state: state_named(doc.need_str(c, "checks", "state")?, "checks.state")?,
+            detail: doc.need_str(c, "checks", "detail")?,
+            action: doc.need_str(c, "checks", "action")?,
+            fix: doc.need_str(c, "checks", "fix")?,
+        })
+    }
+    let versions: Vec<(str, str)> = []
+    for m in doc.members(doc.need(v, "", "versions")?, "versions")? { versions.push((m.key.clone(), doc.string(m.value, "versions")?)) }
+    let disks: Vec<Usage> = []
+    for d in doc.items(doc.need(v, "", "disks")?, "disks")? {
+        disks.push(Usage {
+            path: doc.need_str(d, "disks", "path")?,
+            percent: doc.number(doc.need(d, "disks", "percent")?, "disks.percent")?,
+            free_gib: doc.number(doc.need(d, "disks", "freeGib")?, "disks.freeGib")?,
+        })
+    }
+    let recent: Vec<(str, str)> = []
+    for r in doc.items(doc.need(v, "", "recent")?, "recent")? {
+        recent.push((doc.need_str(r, "recent", "startedAt")?, doc.need_str(r, "recent", "status")?))
+    }
+    Snapshot { host: doc.need_str(v, "", "host")?, checked_at: doc.need_str(v, "", "checkedAt")?, checks, versions, disks, recent }
+}
+
+priv fn steps(c: health.Check) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in c.fix.split("\n") {
+        if line.trim().len() > 0 { out.push(line.trim()) }
+    }
+    out
+}
+
+priv fn joined_versions(s: Snapshot, between: str) -> str {
+    let parts: Vec<str> = []
+    for (name, version) in s.versions { parts.push("$name $version") }
+    if parts.len() == 0 { "versions unknown" } else { std.text.join(parts, between) }
+}
+
+/// Terminal summary: what needs attention, how to fix it, then informational reminders.
+pub fn Report.text(r: Report) -> str {
+    let lines: Vec<str> = ["Checked ${r.checked_at}. Older than 45 minutes is unknown, not healthy.", ""]
+    for s in r.hosts {
+        let issues: Vec<str> = []
+        for c in s.checks {
+            if c.needs_attention() { issues.push(c.name.clone()) }
+        }
+        let verdict = if s.healthy() { "OK" } else { "CHECK" }
+        let summary = if issues.len() == 0 { "nothing needs attention" } else { std.text.join(issues, ", ") }
+        lines.push("${s.host}: $verdict · ${joined_versions(s, ", ")} · $summary")
+    }
+    let reminders: Vec<str> = []
+    for s in r.hosts {
+        for c in s.checks {
+            if c.state is .Info {
+                let review = if c.action.len() > 0 { " Review: ${c.action}" } else { "" }
+                reminders.push("  ${s.host} · ${c.name}: ${c.detail}$review")
+            }
+            if !c.needs_attention() { continue }
+            lines.push("")
+            lines.push("${s.host} · ${c.name}: ${c.detail}")
+            let list = steps(c)
+            for i in 0..list.len() { lines.push("  ${i + 1}. ${list[i]}") }
+            if c.action.len() > 0 { lines.push("  Inspect: ${c.action}") }
+        }
+    }
+    if reminders.len() > 0 {
+        lines.push("")
+        lines.push("Review reminders (informational, not failures):")
+        lines.append_move(move reminders)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// Escaped text whose `code` spans become elements.
+priv fn with_code(s: str) -> str {
+    let parts = escape(s).split("`")
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        // A span needs a nonempty body and a closing backtick.
+        if i + 2 < parts.len() && parts[i + 1].len() > 0 {
+            out.push("${parts[i]}<code>${parts[i + 1]}</code>")
+            i += 2
+        } else {
+            out.push(parts[i])
+            if i + 1 < parts.len() { out.push("`") }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn fix_block(c: health.Check) -> str {
+    let list = steps(c)
+    if list.len() == 0 { return "" }
+    let items = ""
+    for step in list { items.push("<li>${with_code(step)}</li>") }
+    "<div class=\"fix\"><span>How to fix</span><ol>$items</ol></div>"
+}
+
+priv fn badge(name: str) -> str { "<span class=\"badge $name\">$name</span>" }
+
+priv fn summary(r: Report) -> str {
+    let entries = ""
+    let count: u64 = 0
+    for s in r.hosts {
+        for c in s.checks {
+            if !c.needs_attention() { continue }
+            count += 1
+            entries.push("<li><div class=\"what\">${badge(c.state.name())}<strong>${escape(s.host)} · ${escape(c.name)}</strong></div>")
+            entries.push("<p>${escape(c.detail)}</p>${fix_block(c)}")
+            if c.action.len() > 0 { entries.push("<p class=\"inspect\">Inspect: <code>${escape(c.action)}</code></p>") }
+            entries.push("</li>")
+        }
+    }
+    if count == 0 {
+        return "<section id=\"attention\" class=\"summary clear\"><h2>Nothing needs attention</h2><p>All monitored checks are healthy.</p></section>"
+    }
+    "<section id=\"attention\" class=\"summary\"><h2>Needs attention · $count</h2><ol class=\"issues\">$entries</ol></section>"
+}
+
+priv fn card(s: Snapshot) -> str {
+    let rows = ""
+    for c in s.checks {
+        let state = c.state.name()
+        rows.push("<li data-state=\"$state\">${badge(state)}<div><strong>${escape(c.name)}</strong><p>${escape(c.detail)}</p>")
+        if c.needs_attention() { rows.push(fix_block(c)) }
+        if c.action.len() > 0 { rows.push("<code>${escape(c.action)}</code>") }
+        rows.push("</div></li>")
+    }
+    let runs = s.recent.clone()
+    runs.sort_by { a, b => a.0.cmp(b.0) }
+    let trend = ""
+    for (started, state) in runs {
+        let class = if state == "ok" { "ok" } else { "attention" }
+        trend.push("<span class=\"run $class\" title=\"${escape(started)} · ${escape(state)}\"></span>")
+    }
+    if trend.len() == 0 { trend = "No recorded runs" }
+    let verdict = if s.healthy() { "ok" } else { "attention" }
+    "<section><header><h2>${escape(s.host)}</h2>${badge(verdict)}</header><p>${escape(joined_versions(s, " · "))}</p><ul>$rows</ul><h3>Recorded applies · past 24 hours</h3><div class=\"trend\">$trend</div></section>"
+}
+
+/// Self-contained dashboard page. `#attention` focuses the summary and filters to problems.
+pub fn Report.page(r: Report) -> str {
+    let cards = ""
+    for s in r.hosts { cards.push(card(s)) }
+    "$PAGE_HEAD${escape(r.checked_at)}$PAGE_NOTE${summary(r)}<div class=\"grid\">$cards$PAGE_FOOT${doc.quoted(r.checked_at)}$PAGE_SCRIPT"
+}

@@ -1,0 +1,166 @@
+/// Reading untrusted values into typed ones. Messages name the place and the expected shape, never
+/// the value found there.
+namespace doc
+
+pub struct Invalid { pub message: str }
+
+pub fn invalid(at: str, expected: str) -> Invalid {
+    Invalid { message: if at.len() == 0 { expected.clone() } else { "$at: $expected" } }
+}
+
+pub fn ensure(ok: bool, at: str, expected: str) fails { Invalid } {
+    if !ok { fail invalid(at, expected) }
+}
+
+pub fn members(v: Value, at: str) -> Vec<Member> fails { Invalid } {
+    let .Object(found) = v else { fail invalid(at, "expected a table") }
+    found.clone()
+}
+
+/// An object holding only `allowed` keys.
+pub fn shape(v: Value, at: str, allowed: [str]) fails { Invalid } {
+    let .Object(found) = v else { fail invalid(at, "expected a table") }
+    for m in found {
+        let known = false
+        for name in allowed { known = known || name == m.key }
+        if !known { fail invalid(at, "unexpected key ${quoted(m.key)}") }
+    }
+}
+
+pub fn under(at: str, key: str) -> str { if at.len() == 0 { key.clone() } else { "$at.$key" } }
+
+pub fn string(v: Value, at: str) -> str fails { Invalid } {
+    let .Str(s) = v else { fail invalid(at, "expected a string") }
+    s.clone()
+}
+
+pub fn strings(v: Value, at: str) -> Vec<str> fails { Invalid } {
+    let .List(items) = v else { fail invalid(at, "expected an array of strings") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(string(items[i], "$at[$i]")?) }
+    out
+}
+
+pub fn items(v: Value, at: str) -> Vec<Value> fails { Invalid } {
+    let .List(found) = v else { fail invalid(at, "expected an array") }
+    found.clone()
+}
+
+pub fn need(v: Value, at: str, key: str) -> view Value from { v } fails { Invalid } {
+    let .Some(found) = v.get(key) else { fail invalid(under(at, key), "is required") }
+    found
+}
+
+pub fn need_str(v: Value, at: str, key: str) -> str fails { Invalid } { string(need(v, at, key)?, under(at, key))? }
+
+pub fn opt_str(v: Value, at: str, key: str) -> Option<str> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return .None }
+    .Some(string(found, under(at, key))?)
+}
+
+/// A string that may also be absent or null.
+pub fn loose_str(v: Value, at: str, key: str) -> Option<str> fails { Invalid } {
+    if v.get(key) is .Some(found) && found is .Null { return .None }
+    opt_str(v, at, key)?
+}
+
+pub fn opt_strs(v: Value, at: str, key: str) -> Option<Vec<str>> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return .None }
+    .Some(strings(found, under(at, key))?)
+}
+
+pub fn opt_bool(v: Value, at: str, key: str) -> Option<bool> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return .None }
+    let .Bool(b) = found else { fail invalid(under(at, key), "expected a boolean") }
+    .Some(b)
+}
+
+pub fn opt_items(v: Value, at: str, key: str) -> Vec<Value> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return [] }
+    items(found, under(at, key))?
+}
+
+/// An integer, accepting integral floats as JavaScript does.
+/// Integers beyond this lose precision in JSON tools, so they are refused.
+const MAX_INTEGER: i64 = 9007199254740991
+
+pub fn integer(v: Value, at: str) -> i64 fails { Invalid } {
+    if v is .Int(n) && n >= -MAX_INTEGER && n <= MAX_INTEGER { return n }
+    if v is .Float(f) && f >= -MAX_INTEGER.to_f64() && f <= MAX_INTEGER.to_f64() && f == f.to_i64().to_f64() { return f.to_i64() }
+    fail invalid(at, "expected an integer")
+}
+
+pub fn opt_int(v: Value, at: str, key: str) -> Option<i64> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return .None }
+    .Some(integer(found, under(at, key))?)
+}
+
+pub fn number(v: Value, at: str) -> f64 fails { Invalid } {
+    if v is .Int(n) { return n.to_f64() }
+    if v is .Float(f) && !f.is_nan() && !f.is_infinite() { return f }
+    fail invalid(at, "expected a finite number")
+}
+
+pub fn opt_number(v: Value, at: str, key: str) -> Option<f64> fails { Invalid } {
+    let .Some(found) = v.get(key) else { return .None }
+    .Some(number(found, under(at, key))?)
+}
+
+pub fn one_of(s: str, at: str, choices: [str]) fails { Invalid } {
+    let list = ""
+    for c in choices {
+        if c == s { return }
+        if list.len() > 0 { list.push(", ") }
+        list.push(c)
+    }
+    fail invalid(at, "expected one of $list")
+}
+
+/// Whether the ASCII `set` holds the byte `c`.
+pub fn has_byte(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+/// `[a-z][a-z0-9<extra>]*`
+pub fn is_slug(s: str, extra: str) -> bool {
+    if s.len() == 0 || !std.text.is_ascii_lower(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || has_byte(extra, c)) { return false }
+    }
+    true
+}
+
+/// `[A-Za-z0-9][A-Za-z0-9<extra>]*`
+pub fn is_label(s: str, extra: str) -> bool {
+    if s.len() == 0 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || has_byte(extra, c)) { return false }
+    }
+    true
+}
+
+/// `localeCompare` for ASCII names: punctuation, then digits, then letters ignoring case.
+pub fn collate(a: str, b: str) -> Ordering {
+    let shared = std.num.min<u64>(a.len(), b.len())
+    for i in 0..shared {
+        let order = rank(a.byte(i)).cmp(rank(b.byte(i)))
+        if !(order is .Equal) { return order }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    // Equal apart from case: lowercase first.
+    b.cmp(a)
+}
+
+priv fn rank(c: u8) -> u64 {
+    if c == '_' { return 0 }
+    if c == '-' { return 1 }
+    if std.text.is_ascii_digit(c) { return 512 + c.to_u64() }
+    if std.text.is_ascii_alpha(c) { return 1024 + std.text.ascii_lower(c).to_u64() }
+    if c >= 128 { return 2048 + c.to_u64() }
+    2 + c.to_u64()
+}

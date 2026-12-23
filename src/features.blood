@@ -1,0 +1,138 @@
+/// `machines codex-features preview`: compares a feature-only policy with on-disk and effective
+/// Codex settings without changing either.
+namespace features
+
+const MIB: u64 = 1048576
+
+priv fn read_toml(path: str, label: str) -> doc.Value needs { std.sys.Fs } fails { exit.Failure } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Refusal("Could not inspect $label.") }
+    if !(st.kind is .File) || st.len > MIB { fail .Refusal("$label must be a regular file no larger than 1 MiB.") }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Refusal("Could not read $label.") }
+    try { doc.parse_toml(text)? } catch { _ => fail .Refusal("Invalid TOML in $label.") }
+}
+
+priv fn decode_policy(v: doc.Value) -> Vec<(str, bool)> fails { doc.Invalid } {
+    doc.shape(v, "", ["features"])?
+    let out: Vec<(str, bool)> = []
+    for m in doc.members(doc.need(v, "", "features")?, "features")? {
+        doc.ensure(doc.is_slug(m.key, "_"), "features", "expected lowercase names")?
+        let .Bool(on) = m.value else { fail doc.invalid("features.${m.key}", "expected a boolean") }
+        out.push((m.key.clone(), on))
+    }
+    out
+}
+
+priv fn read_policy(path: str) -> Vec<(str, bool)> needs { std.sys.Fs } fails { exit.Failure } {
+    let policy = try { decode_policy(read_toml(path, "the feature policy")?)? } catch {
+        doc.Invalid { .. } => fail .Refusal("The policy must contain only a [features] table of named boolean flags."),
+        _ => ?,
+    }
+    if policy.len() == 0 { fail .Refusal("Declare at least one feature in [features].") }
+    policy.sort_by { a, b => doc.collate(a.0, b.0) }
+    policy
+}
+
+priv struct Listed {
+    name: str
+    stage: str
+    on: bool
+}
+
+/// One `name  stage  true|false` row: at least two spaces after the name.
+priv fn parse_row(line: str) -> Option<Listed> {
+    let text = line.trim()
+    let gap = (try text.find("  ")).ok() ?? 0
+    let name = doc.cut(text, 0, gap)
+    let last = std.num.max<u64>((try text.rfind(" ")).ok() ?? 0, (try text.rfind("\t")).ok() ?? 0)
+    let value = doc.cut(text, last + 1, text.len())
+    if gap == 0 || last < gap || (value != "true" && value != "false") { return .None }
+    let stage = doc.cut(text, gap, last).trim()
+    if !doc.is_slug(name, "_.") || !doc.is_slug(stage, " ") { return .None }
+    for i in 0..stage.len() {
+        if std.text.is_ascii_digit(stage.byte(i)) { return .None }
+    }
+    .Some(Listed { name, stage, on: value == "true" })
+}
+
+priv fn list_features(home: str, executable: str) -> Vec<Listed> needs { host.Os } fails { exit.Failure } {
+    let command = host.Command {
+        argv: [executable.clone(), "features", "list"],
+        cwd: home.clone(),
+        env: [("CODEX_HOME", .Some(home.clone()))],
+        limit: 262144,
+        timeout_ns: host.seconds(10),
+    }
+    let result = try { host.capture(command)? } catch { _ => fail .Refusal("Could not run the selected Codex executable.") }
+    if result.code != 0 { fail .Refusal("Codex could not list features for this home.") }
+    let out: Vec<Listed> = []
+    for line in result.stdout.trim_end().split("\n") {
+        let .Some(row) = parse_row(line) else { fail .Refusal("Unrecognized output from codex features list.") }
+        if out.any({ r => r.name == row.name }) { fail .Refusal("Duplicate features in the Codex listing.") }
+        out.push(row)
+    }
+    out
+}
+
+priv struct Compared {
+    rows: Vec<doc.Value>
+    verified: bool
+}
+
+priv fn compare(home: str, executable: str, policy: Vec<(str, bool)>) -> Compared needs { host.Os } fails { exit.Failure } {
+    let config = read_toml(std.path.join(home, "config.toml"), "the Codex config")?
+    let configured: doc.Value = if config.get("features") is .Some(f) { f.to_owned() } else { .Object([]) }
+    if !(configured is .Object(_)) { fail .Refusal("The Codex config has an invalid [features] table.") }
+    let listed = list_features(home, executable)?
+    let out = Compared { rows: [], verified: true }
+    for (name, desired) in policy {
+        let current: Option<bool> = .None
+        if configured.get(name) is .Some(v) {
+            let .Bool(on) = v else { fail .Refusal("The configured value of $name is not boolean.") }
+            current = .Some(on)
+        }
+        let native: Option<Listed> = if listed.find_index({ r => r.name == name }) is .Some(i) { .Some(listed[i].clone()) } else { .None }
+        let state = "unsupported"
+        if native is .Some(n) && n.stage != "removed" {
+            state = if !(current is .Some(on) && on == desired) { "pending" } else if n.on != desired { "effective-mismatch" } else { "aligned" }
+        }
+        if state == "unsupported" || state == "effective-mismatch" { out.verified = false }
+        out.rows.push(.Object([
+            doc.member("name", doc.text(name)),
+            doc.member("desired", .Bool(desired)),
+            doc.member("configured", if current is .Some(on) { .Bool(on) } else { .Null }),
+            doc.member("stage", if native is .Some(n) { doc.text(n.stage) } else { .Null }),
+            doc.member("effective", if native is .Some(n) { .Bool(n.on) } else { .Null }),
+            doc.member("state", doc.text(state)),
+        ]))
+    }
+    out
+}
+
+pub fn preview(policy_path: str, executable: str, homes: Vec<str>) needs { host.Os } fails { exit.Failure } {
+    if !executable.starts_with("/") || homes.any({ h => !h.starts_with("/") }) {
+        fail .Refusal("Use absolute paths for the native Codex executable and Codex homes.")
+    }
+    let policy = read_policy(policy_path)?
+    let seen: Vec<str> = []
+    let targets: Vec<doc.Value> = []
+    let verified = true
+    for given in homes {
+        let home = std.path.normalize(given)
+        if seen.contains(home) { continue }
+        seen.push(home.clone())
+        let result = try compare(home, executable, policy)
+        match result {
+            .Ok(found) => {
+                verified = verified && found.verified
+                targets.push(.Object([doc.member("home", doc.text(home)), doc.member("features", .List(found.rows.clone()))]))
+            },
+            .Err(problem) => {
+                verified = false
+                targets.push(.Object([doc.member("home", doc.text(home)), doc.member("issue", doc.text(problem.message()))]))
+            },
+        }
+    }
+    let report: doc.Value = .Object([doc.member("targets", .List(targets))])
+    host.print(report.json())
+    if !verified { fail .Refusal("Some Codex targets could not be verified. Review the preview before applying.") }
+}

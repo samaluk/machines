@@ -1,0 +1,258 @@
+/// Reconciling declared skill placements with installed receipts.
+namespace inventory
+
+priv struct Receipt {
+    destination: str
+    entry: str
+    target: str
+    profile: str
+    provider: str
+    link: Option<str>
+    /// Checkout this was installed for, with its policy scope when it had one.
+    cwd: Option<str>
+    scope: Option<doc.Value>
+}
+
+priv struct Installed {
+    checked_at: str
+    interrupted: Vec<str>
+    machine: Option<str>
+    enrolled_machine: Option<str>
+    receipts: Vec<Receipt>
+    /// Destination and observed state.
+    observations: Vec<(str, str)>
+}
+
+priv fn decode_receipt(destination: str, v: doc.Value) -> Receipt fails { doc.Invalid } {
+    let link = doc.loose_str(v, "", "link")?
+    if link is .Some(l) { doc.ensure(l.starts_with("/"), "link", "expected an absolute path")? }
+    let cwd: Option<str> = .None
+    let scope: Option<doc.Value> = .None
+    if v.get("project") is .Some(p) && !(p is .Null) {
+        cwd = .Some(doc.need_str(p, "project", "cwd")?)
+        if p.get("scope") is .Some(s) && !(s is .Null) {
+            let kept: Vec<doc.Member> = []
+            for key in ["kind", "id", "match", "origin"] {
+                let text = doc.loose_str(s, "scope", key)?
+                if s.has(key) { kept.push(doc.member(key, doc.opt_text(text))) }
+            }
+            scope = .Some(.Object(kept))
+        }
+    }
+    Receipt {
+        destination: destination.clone(),
+        entry: doc.need_str(v, "", "entry")?,
+        target: doc.need_str(v, "", "target")?,
+        profile: doc.need_str(v, "", "profile")?,
+        provider: doc.need_str(v, "", "provider")?,
+        link,
+        cwd,
+        scope,
+    }
+}
+
+priv fn decode_installed(v: doc.Value) -> Installed fails { doc.Invalid } {
+    doc.ensure(doc.integer(doc.need(v, "", "version")?, "version")? == 1, "version", "expected 1")?
+    let state = doc.need(v, "", "state")?
+    let _ = doc.need(state, "state", "machine")?
+    let receipts: Vec<Receipt> = []
+    for m in doc.members(doc.need(state, "state", "paths")?, "state.paths")? {
+        doc.ensure(m.key.starts_with("/"), "state.paths", "expected absolute paths")?
+        receipts.push(decode_receipt(m.key, m.value)?)
+    }
+    let observations: Vec<(str, str)> = []
+    for m in doc.members(doc.need(v, "", "observations")?, "observations")? {
+        let _ = doc.members(m.value, "observations")?
+        observations.push((m.key.clone(), doc.loose_str(m.value, "observations", "state")? ?? ""))
+    }
+    let enrolled_machine: Option<str> = .None
+    if v.get("bootstrap") is .Some(b) && !(b is .Null) {
+        for key in ["machine", "configuration", "hash"] { let _ = doc.loose_str(b, "bootstrap", key)? }
+        enrolled_machine = doc.loose_str(b, "bootstrap", "machine")?
+    }
+    Installed {
+        checked_at: doc.need_str(v, "", "checkedAt")?,
+        interrupted: doc.strings(doc.need(v, "", "interrupted")?, "interrupted")?,
+        machine: doc.loose_str(state, "state", "machine")?,
+        enrolled_machine,
+        receipts,
+        observations,
+    }
+}
+
+/// One reported placement and what matching harnesses need to know about it.
+pub struct Row {
+    pub destination: str
+    pub provider: str
+    pub global: bool
+    pub value: doc.Value
+}
+
+pub struct SkillReport {
+    pub rows: Vec<Row>
+    /// Installed destinations and the `SKILL.md` each links to.
+    pub owned: Vec<(str, Option<str>)>
+    pub value: doc.Value
+}
+
+priv fn scope_value(kind: str, id: str) -> doc.Value { .Object([doc.member("kind", doc.text(kind)), doc.member("id", doc.text(id))]) }
+
+/// The declared scope of a placement, or the recorded one when nothing declares it.
+priv fn row_scope(rule: Option<Placement>, evidence: Option<Receipt>) -> doc.Value {
+    if rule is .Some(p) {
+        let .Some(project) = p.project else { return scope_value("global", p.profile) }
+        if project.scope is .Some(s) { return s.clone() }
+        return scope_value("checkout", p.target)
+    }
+    let .Some(r) = evidence else { return .Null }
+    if r.scope is .Some(s) { return s.clone() }
+    scope_value(if r.cwd is .Some(_) { "checkout" } else { "global" }, r.target)
+}
+
+priv fn matches_scope(scope: doc.Value, r: Receipt) -> bool {
+    let kind = scope.str_at("kind") ?? ""
+    if kind == "global" { return r.cwd is .None }
+    if r.cwd is .None { return false }
+    if kind == "checkout" { return r.scope is .None }
+    let .Some(recorded) = r.scope else { return false }
+    for key in ["kind", "id", "match", "origin"] {
+        let want = scope.get(key)
+        let same = if recorded.get(key) is .Some(have) { want is .Some(w) && have.same(w) } else { want is .None }
+        if !same { return false }
+    }
+    true
+}
+
+/// How trustworthy the installed state is, and whether a policy exists at all.
+@derive(Copy)
+priv struct Basis {
+    observed: bool
+    configured: bool
+}
+
+priv fn reconcile(c: Checkout, destination: str, rule: Option<Placement>, evidence: Option<Receipt>, observation: str, basis: Basis) -> Row needs { host.Os } {
+    let scope = row_scope(rule, evidence)
+    let global = (scope.str_at("kind") ?? "") == "global"
+    let git: Option<Visibility> = if global { .None } else { .Some(c.visibility(destination, c.path)) }
+    let visible = if git is .Some(g) { g.state.clone() } else { "" }
+    let observed = observation == "aligned" || observation == "drift" || observation == "unavailable"
+    let mismatch = rule is .Some(_) && evidence is .Some(r) && !matches_scope(scope, r)
+    let state = ""
+    if rule is .Some(_) && visible == "tracked" { state = "blocked" }
+    else if !basis.observed || visible == "unavailable" { state = "unavailable" }
+    else if evidence is .Some(r) {
+        if !observed || observation == "unavailable" { state = "unavailable" }
+        else if rule is .Some(p) {
+            let same = r.entry == p.entry && r.target == p.target && r.profile == p.profile && r.provider == p.provider
+            let hidden = git is .None || visible == "ignored"
+            state = if same && !mismatch && observation == "aligned" && hidden { "aligned" } else { "drift" }
+        } else { state = if basis.configured { "not-declared" } else { "observed-only" } }
+    } else {
+        let there = presence(destination)
+        state = if there == "present" { "unmanaged" } else if there == "absent" { "drift" } else { "unavailable" }
+    }
+    let provider = ""
+    let out: Vec<doc.Member> = []
+    if rule is .Some(p) {
+        provider = p.provider.clone()
+        out.append_cloned(p.value)
+    } else if evidence is .Some(r) {
+        provider = r.provider.clone()
+        for (key, value) in [("destination", destination.clone()), ("entry", r.entry.clone()), ("provider", r.provider.clone()), ("profile", r.profile.clone()), ("target", r.target.clone())] {
+            out.push(doc.member(key, doc.text(value)))
+        }
+    }
+    out.push(doc.member("scope", scope))
+    out.push(doc.member("state", doc.text(state)))
+    out.push(doc.member("declared", .Bool(rule is .Some(_))))
+    out.push(doc.member("owned", .Bool(evidence is .Some(_))))
+    out.push(doc.member("observed", if evidence is .Some(_) && observed { doc.text(observation) } else { .Null }))
+    out.push(doc.member("gitVisibility", if git is .None { .Null } else { doc.text(visible) }))
+    if git is .Some(g) && g.issue is .Some(issue) { out.push(doc.member("gitIssue", doc.text(issue))) }
+    if state == "blocked" { out.push(doc.member("reason", doc.text("tracked-path"))) }
+    else if state == "drift" && mismatch { out.push(doc.member("reason", doc.text("scope-mismatch"))) }
+    Row { destination: destination.clone(), provider, global, value: .Object(out) }
+}
+
+pub fn inspect_skills(c: Checkout, status: Observation, intent: Observation) -> SkillReport needs { host.Os } {
+    let installed = (try decode_installed(status.value)).ok()
+    let policy = select_policy(c, intent)
+    let configured: Option<Configured> = if policy is .Configured(found) { .Some(found.clone()) } else { .None }
+    let recorded: Option<str> = if installed is .Some(i) { i.machine.clone() } else { .None }
+    let machine: Option<str> = recorded.clone()
+    if installed is .Some(i) && i.enrolled_machine is .Some(m) { machine = .Some(m.clone()) }
+    if configured is .Some(found) { machine = .Some(found.machine.clone()) }
+    let wrong_machine = recorded is .Some(r) && r.len() > 0 && machine is .Some(m) && m.len() > 0 && r != m
+    let observed = installed is .Some(_) && !wrong_machine
+
+    let owned: Vec<Receipt> = []
+    if installed is .Some(i) && observed {
+        for r in i.receipts {
+            let here = true
+            if r.cwd is .Some(cwd) { here = c.worktree(cwd) is .Some(w) && w == c.path }
+            if here { owned.push(r.clone()) }
+        }
+    }
+    let declared: Vec<Placement> = []
+    let destinations: Vec<str> = []
+    if configured is .Some(found) {
+        for p in found.placements {
+            if p.project is .Some(project) && project.cwd != c.path { continue }
+            // A later placement for the same destination replaces an earlier one.
+            if declared.find_index({ d => d.destination == p.destination }) is .Some(at) { declared[at] = p.clone(); continue }
+            declared.push(p.clone())
+            destinations.push(p.destination.clone())
+        }
+    }
+    for r in owned {
+        if !destinations.contains(r.destination) { destinations.push(r.destination.clone()) }
+    }
+    let basis = Basis { observed, configured: configured is .Some(_) }
+    let rows: Vec<Row> = []
+    for destination in destinations {
+        let rule: Option<Placement> = if declared.find_index({ d => d.destination == destination }) is .Some(i) { .Some(declared[i].clone()) } else { .None }
+        let evidence: Option<Receipt> = if owned.find_index({ r => r.destination == destination }) is .Some(i) { .Some(owned[i].clone()) } else { .None }
+        let observation = ""
+        if installed is .Some(i) && i.observations.find_index({ o => o.0 == destination }) is .Some(at) { observation = i.observations[at].1.clone() }
+        rows.push(reconcile(c, destination, rule, evidence, observation, basis))
+    }
+    let links: Vec<(str, Option<str>)> = []
+    for r in owned {
+        links.push((r.destination.clone(), if r.link is .Some(l) { .Some(std.path.join(l, "SKILL.md")) } else { .None }))
+    }
+
+    let state = match policy {
+        .Unavailable(_) => "unavailable",
+        .NotConfigured => "not-configured",
+        .Configured(_) => "configured",
+    }
+    let out: Vec<doc.Member> = [doc.member("state", doc.text(state)), doc.member("machine", doc.opt_text(machine))]
+    let bindings: Vec<doc.Value> = []
+    if configured is .Some(found) {
+        out.push(doc.member("enrollment", doc.text(found.enrollment)))
+        out.push(doc.member("catalogRevision", doc.text(found.revision)))
+        for b in found.bindings {
+            let value = b.value.clone()
+            value.push(doc.member("state", doc.text("configured")))
+            bindings.push(.Object(value))
+        }
+    }
+    if policy is .Unavailable(reason) { out.push(doc.member("reason", doc.text(reason))) }
+    if installed is .Some(i) && observed {
+        out.push(doc.member("observation", .Object([
+            doc.member("state", doc.text("available")),
+            doc.member("checkedAt", doc.text(i.checked_at)),
+            doc.member("interrupted", doc.texts(i.interrupted)),
+        ])))
+    } else {
+        let reason = if wrong_machine { "machine-mismatch" } else { status.reason() }
+        out.push(doc.member("observation", .Object([doc.member("state", doc.text("unavailable")), doc.member("reason", doc.text(reason))])))
+    }
+    let project_policy = if bindings.len() > 0 { "configured" } else if policy is .Unavailable(_) { "unavailable" } else { "not-configured" }
+    out.push(doc.member("projectPolicy", doc.text(project_policy)))
+    out.push(doc.member("projectBindings", .List(bindings)))
+    let placements: Vec<doc.Value> = []
+    for r in rows { placements.push(r.value.clone()) }
+    out.push(doc.member("placements", .List(placements)))
+    SkillReport { rows, owned: links, value: .Object(out) }
+}

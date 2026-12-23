@@ -1,0 +1,293 @@
+/// Format-preserving JSON edits for owned members.
+///
+/// Values are replaced in their exact byte range; new members are appended using the separators
+/// and indentation already around them; removed members take only their own comma. Every result is
+/// parsed and compared with the expected document, or the edit fails closed.
+namespace doc
+
+priv struct JsonMember {
+    key: str
+    key_start: u64
+    key_end: u64
+    value: JsonNode
+}
+
+priv enum JsonShape {
+    Object(Vec<JsonMember>)
+    Array(Vec<JsonNode>)
+    Scalar
+}
+
+priv struct JsonNode {
+    start: u64
+    end: u64
+    shape: JsonShape
+}
+
+priv const JSON_INVALID: str = "The JSON file could not be parsed; inspect it locally."
+
+priv fn from_std_json(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(n) => {
+            let plain = !(n.text.contains(".") || n.text.contains("e") || n.text.contains("E"))
+            if plain {
+                if (try std.num.parse_i64(n.text)).ok() is .Some(i) { return .Int(i) }
+            }
+            .Float(std.num.parse_f64(n.text) ?? 0.0)
+        },
+        .Str(s) => .Str(s.clone()),
+        .List(items) => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() { out.push(from_std_json(items.get(i))) }
+            .List(out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<Member> = []
+            for i in 0..keys.len() {
+                let value = from_std_json(values.get(i))
+                if out.find_index({ m => m.key == keys.get(i) }) is .Some(at) { out[at].value = value }
+                else { out.push(Member { key: keys.get(i).clone(), value }) }
+            }
+            .Object(out)
+        },
+    }
+}
+
+/// Parse JSON text, failing without echoing its contents.
+pub fn parse_json(source: str) -> Value fails { exit.Failure } {
+    let parsed = try { std.json.Value.parse(source)? } catch { std.json.Bad { .. } => fail .Refusal(JSON_INVALID.clone()) }
+    from_std_json(parsed)
+}
+
+priv fn json_space(s: str, mut at: u64) {
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t' || s.byte(at) == '\r' || s.byte(at) == '\n') { at += 1 }
+}
+
+priv fn json_string_end(s: str, from: u64) -> u64 {
+    let at = from + 1
+    while at < s.len() && s.byte(at) != '"' { at += if s.byte(at) == '\\' { 2 } else { 1 } }
+    at + 1
+}
+
+priv fn json_key(s: str) -> str {
+    let parsed = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => return s.clone() }
+    if parsed is .Str(key) { key.clone() } else { s.clone() }
+}
+
+/// Byte ranges of an already validated document.
+priv fn json_node(s: str, mut at: u64) -> JsonNode {
+    json_space(s, mut at)
+    let start = at
+    let c = s.byte(at)
+    if c == '{' {
+        at += 1
+        let members: Vec<JsonMember> = []
+        loop {
+            json_space(s, mut at)
+            if s.byte(at) == '}' { break }
+            if s.byte(at) == ',' { at += 1; continue }
+            let key_start = at
+            at = json_string_end(s, at)
+            let key_end = at
+            json_space(s, mut at)
+            at += 1
+            let value = json_node(s, mut at)
+            members.push(JsonMember { key: json_key(cut(s, key_start, key_end)), key_start, key_end, value })
+        }
+        at += 1
+        return JsonNode { start, end: at, shape: .Object(members) }
+    }
+    if c == '[' {
+        at += 1
+        let items: Vec<JsonNode> = []
+        loop {
+            json_space(s, mut at)
+            if s.byte(at) == ']' { break }
+            if s.byte(at) == ',' { at += 1; continue }
+            items.push(json_node(s, mut at))
+        }
+        at += 1
+        return JsonNode { start, end: at, shape: .Array(items) }
+    }
+    if c == '"' { at = json_string_end(s, at) }
+    else {
+        while at < s.len() {
+            let b = s.byte(at)
+            if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\r' || b == '\n' { break }
+            at += 1
+        }
+    }
+    JsonNode { start, end: at, shape: .Scalar }
+}
+
+priv fn json_tree(s: str) -> JsonNode {
+    let at: u64 = 0
+    json_node(s, mut at)
+}
+
+/// Whether any nonempty container spans lines, and whether there is any nonempty container.
+priv fn json_containers(s: str, node: JsonNode, mut any: bool, mut lines: bool) {
+    match node.shape {
+        .Object(members) => {
+            if members.len() > 0 {
+                any = true
+                if s[node.start..node.end].contains("\n") { lines = true }
+            }
+            for m in members { json_containers(s, m.value, mut any, mut lines) }
+        },
+        .Array(items) => {
+            if items.len() > 0 {
+                any = true
+                if s[node.start..node.end].contains("\n") { lines = true }
+            }
+            for item in items { json_containers(s, item, mut any, mut lines) }
+        },
+        .Scalar => (),
+    }
+}
+
+/// The first indented line's unit, as `/\n([ \t]+)\S/` finds it.
+priv fn json_unit(s: str) -> str {
+    let at: u64 = 0
+    while (try s.find_from("\n", at)).ok() is .Some(newline) {
+        let from = newline + 1
+        let end = from
+        while end < s.len() && (s.byte(end) == ' ' || s.byte(end) == '\t') { end += 1 }
+        at = from
+        if end == from || end >= s.len() || s.byte(end) == '\n' || s.byte(end) == '\r' { continue }
+        if s.byte(from) == '\t' { return "\t" }
+        let width = end - from
+        return if width >= 2 { std.text.repeat(" ", std.num.min<u64>(width, 8)) } else { "  " }
+    }
+    "  "
+}
+
+priv fn json_layout(s: str, root: JsonNode) -> Layout {
+    let any = false
+    let lines = false
+    json_containers(s, root, mut any, mut lines)
+    if any && !lines { return Layout {} }
+    Layout { unit: json_unit(s), eol: line_ending(s), colon: ": " }
+}
+
+priv fn line_indent(s: str, offset: u64) -> str {
+    let start = offset
+    while start > 0 && s.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while end < s.len() && (s.byte(end) == ' ' || s.byte(end) == '\t') { end += 1 }
+    cut(s, start, end)
+}
+
+pub fn splice(s: str, start: u64, end: u64, insert: str) -> str {
+    let out = std.text.with_capacity(s.len() + insert.len())
+    out.push(s[..start])
+    out.push(insert)
+    out.push(s[end..])
+    out
+}
+
+priv fn json_find(members: Vec<JsonMember>, key: str) -> Option<u64> fails { exit.Failure } {
+    let found: Option<u64> = .None
+    for i in 0..members.len() {
+        if members[i].key != key { continue }
+        if found is .Some(_) { fail .Refusal("Duplicate JSON key ${quoted(key)}; edit this file manually.") }
+        found = .Some(i)
+    }
+    found
+}
+
+/// Replace, or append into the deepest existing object.
+priv fn json_set(s: str, node: JsonNode, layout: Layout, path: [Seg], depth: u64, value: Value) -> str fails { exit.Failure } {
+    if depth == path.len() {
+        return splice(s, node.start, node.end, value.render(layout, line_indent(s, node.start)))
+    }
+    let place = if depth == 0 { "The document" } else { path_text(path[..depth]) }
+    match path[depth] {
+        .Index(i) => {
+            let .Array(items) = node.shape else { fail .Refusal("$place is not a JSON array.") }
+            if i >= items.len() { fail .Refusal("A JSON array index is out of range.") }
+            json_set(s, items[i], layout, path, depth + 1, value)?
+        },
+        .Key(key) => {
+            let .Object(members) = node.shape else { fail .Refusal("$place is not a JSON object.") }
+            if json_find(members, key)? is .Some(i) {
+                return json_set(s, members[i].value, layout, path, depth + 1, value)?
+            }
+            for rest in path[depth + 1..] {
+                if rest is .Index(_) { fail .Refusal("A missing JSON container must be an object.") }
+            }
+            json_append(s, node, members, layout, key, put(.Null, path[depth + 1..], value))
+        },
+    }
+}
+
+priv fn json_append(s: str, node: JsonNode, members: Vec<JsonMember>, layout: Layout, key: str, value: Value) -> str {
+    if members.len() == 0 {
+        let base = line_indent(s, node.start)
+        if layout.unit.len() == 0 {
+            return splice(s, node.start, node.end, "{${quoted(key)}:${value.render(layout, "")}}")
+        }
+        let inner = "$base${layout.unit}"
+        let body = "{${layout.eol}$inner${quoted(key)}: ${value.render(layout, inner)}${layout.eol}$base}"
+        return splice(s, node.start, node.end, body)
+    }
+    let last = members.len() - 1
+    let colon: str = s[members[last].key_end..members[last].value.start]
+    let opening: str = s[node.start + 1..members[last].key_start]
+    let separator = if members.len() > 1 {
+        let comma = s.find_from(",", members[last - 1].value.end) ?? members[last].key_start
+        cut(s, comma + 1, members[last].key_start)
+    } else if opening.contains("\n") { opening.clone() }
+    else if colon.contains(" ") { " " }
+    else { "" }
+    let indent = if separator.contains("\n") { line_indent(s, members[last].key_start) } else { "" }
+    let end = members[last].value.end
+    splice(s, end, end, ",$separator${quoted(key)}$colon${value.render(layout, indent)}")
+}
+
+priv fn json_delete(s: str, node: JsonNode, path: [Seg]) -> str fails { exit.Failure } {
+    match path[0] {
+        .Index(i) => {
+            let .Array(items) = node.shape else { return s.clone() }
+            if path.len() == 1 || i >= items.len() { return s.clone() }
+            json_delete(s, items[i], path[1..])?
+        },
+        .Key(key) => {
+            let .Object(members) = node.shape else { return s.clone() }
+            let .Some(i) = json_find(members, key)? else { return s.clone() }
+            if path.len() > 1 { return json_delete(s, members[i].value, path[1..])? }
+            if members.len() == 1 { return splice(s, node.start, node.end, "{}") }
+            if i == 0 { return splice(s, members[0].key_start, members[1].key_start, "") }
+            splice(s, members[i - 1].value.end, members[i].value.end, "")
+        },
+    }
+}
+
+/// Apply edits to JSON text; unchanged values leave the text byte-identical.
+pub fn edit_json(source: str, edits: Vec<Edit>) -> str fails { exit.Failure } {
+    let current = parse_json(source)?
+    let expected = current.clone()
+    let result = source.clone()
+    for edit in edits {
+        match edit.value {
+            .Some(value) => {
+                if current.at(edit.path) is .Some(v) && v.same(value) { continue }
+                let tree = json_tree(result)
+                result = json_set(result, tree, json_layout(result, tree), edit.path, 0, value)?
+                expected = put(move expected, edit.path, value)
+            },
+            .None => {
+                if current.at(edit.path) is .None { continue }
+                result = json_delete(result, json_tree(result), edit.path)?
+                expected = without(move expected, edit.path)
+            },
+        }
+        current = parse_json(result)?
+    }
+    if !pruned(current).same(pruned(expected)) {
+        fail .Refusal("A JSON edit would change unowned content; edit this file manually.")
+    }
+    result
+}

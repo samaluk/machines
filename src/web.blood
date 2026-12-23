@@ -1,0 +1,130 @@
+/// Absolute URLs, read closely enough to WHATWG rules to compare origins and refuse credentials.
+namespace web
+
+pub struct Url {
+    pub scheme: str
+    pub userinfo: bool
+    pub host: str
+    /// The port when it isn't the scheme's default.
+    pub port: Option<u64>
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+}
+
+priv fn default_port(scheme: str) -> u64 {
+    if scheme == "http" || scheme == "ws" { 80 } else if scheme == "https" || scheme == "wss" { 443 } else { 0 }
+}
+
+/// Resolves `.` and `..` segments.
+priv fn resolve_dots(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == ".." {
+            let _ = try out.pop()
+            if last { out.push("") }
+        } else if parts[i] == "." {
+            if last { out.push("") }
+        } else { out.push(parts[i].clone()) }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+/// `None` for anything that isn't an absolute URL with a host.
+pub fn parse(text: str) -> Option<Url> {
+    let s = text.trim()
+    let .Some(colon) = (try s.find(":")).ok() else { return .None }
+    let scheme = std.text.ascii_lower_str(doc.cut(s, 0, colon))
+    if !doc.is_slug(scheme, "+-.") { return .None }
+    let rest = doc.cut(s, colon + 1, s.len())
+    let fragment: Option<str> = .None
+    if (try rest.find("#")).ok() is .Some(at) {
+        fragment = .Some(doc.cut(rest, at + 1, rest.len()))
+        rest = doc.cut(rest, 0, at)
+    }
+    let query: Option<str> = .None
+    if (try rest.find("?")).ok() is .Some(at) {
+        query = .Some(doc.cut(rest, at + 1, rest.len()))
+        rest = doc.cut(rest, 0, at)
+    }
+    rest = rest.replace("\\", "/")
+    if !rest.starts_with("//") { return .None }
+    let start: u64 = 2
+    let slash = (try rest.find_from("/", start)).ok() ?? rest.len()
+    let authority = doc.cut(rest, start, slash)
+    let userinfo = false
+    if (try authority.rfind("@")).ok() is .Some(at) {
+        userinfo = at > 0
+        authority = doc.cut(authority, at + 1, authority.len())
+    }
+    let port: Option<u64> = .None
+    let host_end = authority.len()
+    if (try authority.rfind(":")).ok() is .Some(at) && !authority[at..].contains("]") {
+        host_end = at
+        if at + 1 < authority.len() {
+            let .Some(n) = (try std.num.parse_u64(authority[at + 1..])).ok() else { return .None }
+            if n > 65535 { return .None }
+            if n != default_port(scheme) { port = .Some(n) }
+        }
+    }
+    let name = std.text.ascii_lower_str(doc.cut(authority, 0, host_end))
+    if name.len() == 0 { return .None }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || c == '%' || c == '<' || c == '>' || c == '^' || c == '|' || c == 127 { return .None }
+    }
+    let path = if slash < rest.len() { resolve_dots(rest[slash..]) } else { "/" }
+    .Some(Url { scheme, userinfo, host: name, port, path, query, fragment })
+}
+
+/// `host` or `host:port`, omitting a default port.
+pub fn Url.authority(u: Url) -> str { if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() } }
+pub fn Url.origin(u: Url) -> str { "${u.scheme}://${u.authority()}" }
+pub fn Url.effective_port(u: Url) -> u64 { u.port ?? default_port(u.scheme) }
+
+priv fn decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() + 0 && std.enc.hex_nibble(s.byte(i + 1)) is .Some(hi) && std.enc.hex_nibble(s.byte(i + 2)) is .Some(lo) {
+            out.push_byte((hi << 4) | lo)
+            i += 3
+            continue
+        }
+        out.push_byte(if c == '+' { ' ' } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The query's decoded name and value pairs.
+pub fn Url.params(u: Url) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(query) = u.query else { return out }
+    for part in query.split("&") {
+        if part.len() == 0 { continue }
+        let equal = (try part.find("=")).ok() ?? part.len()
+        let value = if equal < part.len() { decode(part[equal + 1..]) } else { "" }
+        out.push((decode(part[..equal]), value))
+    }
+    out
+}
+
+/// Percent-encode a query value.
+pub fn encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '*' { out.push_byte(c & 127); continue }
+        out.push("%")
+        out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()) & 127)
+        out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()) & 127)
+    }
+    out
+}
+
+/// Percent-encode a file path for a URL, keeping its separators.
+pub fn encode_path(s: str) -> str { encode(s).replace("%2F", "/") }

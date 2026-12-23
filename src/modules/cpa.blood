@@ -1,0 +1,49 @@
+/// CLIProxyAPI client: runs the configured native client and reports only counts.
+namespace cpa
+
+pub struct Options { priv command: Vec<str> }
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["command"])?
+    Options { command: decode_command(v, "command")? }
+}
+
+/// A nonempty argv.
+pub fn decode_command(v: doc.Value, key: str) -> Vec<str> fails { doc.Invalid } {
+    let command = doc.strings(doc.need(v, "", key)?, key)?
+    doc.ensure(command.len() > 0, key, "expected at least one word")?
+    command
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("CPA: $message") }
+
+priv fn receipt(text: str) -> (str, i64, u64) fails { doc.Invalid } {
+    let v = try { doc.parse_json(text)? } catch { _ => fail doc.invalid("", "expected JSON") }
+    let mode = doc.need_str(v, "", "mode")?
+    doc.one_of(mode, "mode", ["preview", "apply"])?
+    let changed = doc.integer(doc.need(v, "", "changedFiles")?, "changedFiles")?
+    doc.ensure(changed >= 0, "changedFiles", "expected a count")?
+    let profiles = doc.items(doc.need(v, "", "profiles")?, "profiles")?
+    (mode, changed, profiles.len())
+}
+
+pub fn refresh(options: Options, context: harness.Context, apply: bool) needs { host.Os } fails { exit.Failure } {
+    let argv: Vec<str> = []
+    for part in options.command { argv.push(context.expand(part)) }
+    if argv[0].len() == 0 { fail refuse("no native client was configured.") }
+    if apply { argv.push("--apply") }
+    let result = try { host.capture(host.Command { argv, limit: 1048576, timeout_ns: host.seconds(180) })? } catch {
+        _ => fail refuse("the native client could not complete."),
+    }
+    if result.code != 0 { fail .Exit(result.code) }
+    let (mode, changed, profiles) = try { receipt(result.stdout)? } catch {
+        _ => fail refuse("the native client returned no valid refresh receipt; check for a concurrent refresh."),
+    }
+    if (mode == "apply") != apply { fail refuse("the receipt did not match the requested mode.") }
+    let summary: doc.Value = .Object([
+        doc.member("mode", doc.text(mode)),
+        doc.member("changedFiles", .Int(changed)),
+        doc.member("profiles", doc.count(profiles)),
+    ])
+    host.print(summary.compact())
+}

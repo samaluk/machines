@@ -1,0 +1,144 @@
+/// The `[status]` settings: how to check each machine.
+namespace status
+
+pub struct Disk {
+    pub path: str
+    pub label: str
+    pub threshold: f64
+}
+
+pub struct Listener {
+    pub name: str
+    pub port: u64
+    pub address: str
+    /// Command whose first output word is the listener address.
+    pub address_command: Vec<str>
+    pub fix: str
+}
+
+pub struct Mount {
+    pub name: str
+    pub path: str
+    pub fix: str
+}
+
+pub struct Host {
+    pub name: str
+    pub os: str
+    /// Exact output of `hostname`, needed to tell machines on the same OS apart.
+    pub hostname: Option<str>
+    pub ssh: str
+    /// Scheduler running the apply task: a launchd label or a systemd user unit.
+    pub launchd: str
+    pub systemd: str
+    pub disks: Vec<Disk>
+    pub tcp: Vec<Listener>
+    pub mounts: Vec<Mount>
+}
+
+pub struct Origin {
+    pub url: str
+    pub branch: str
+}
+
+pub struct Options {
+    pub apply_task: str
+    pub apply_minutes: f64
+    pub origin: Option<Origin>
+    pub sync_minutes: f64
+    pub versions: Vec<str>
+    pub peer_command: str
+    pub hosts: Vec<Host>
+}
+
+const MAX_AGE_MINUTES: f64 = 45.0
+
+priv fn minutes(v: doc.Value, key: str) -> f64 fails { doc.Invalid } {
+    let found = doc.opt_number(v, "status", key)? ?? MAX_AGE_MINUTES
+    doc.ensure(found > 0.0, "status.$key", "expected a positive number of minutes")?
+    found
+}
+
+priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
+    doc.shape(v, at, ["name", "os", "hostname", "ssh", "schedule", "disks", "tcp", "mounts"])?
+    let os = doc.need_str(v, at, "os")?
+    doc.one_of(os, "$at.os", ["darwin", "linux"])?
+    let hostname = doc.opt_str(v, at, "hostname")?
+    if hostname is .Some(h) { doc.ensure(h.len() > 0, "$at.hostname", "expected a name")? }
+    let launchd = ""
+    let systemd = ""
+    if v.get("schedule") is .Some(s) {
+        doc.shape(s, "$at.schedule", ["launchd", "systemd"])?
+        launchd = doc.opt_str(s, "$at.schedule", "launchd")? ?? ""
+        systemd = doc.opt_str(s, "$at.schedule", "systemd")? ?? ""
+    }
+    let disks: Vec<Disk> = []
+    for d in doc.opt_items(v, at, "disks")? {
+        doc.shape(d, "$at.disks", ["path", "label", "threshold"])?
+        let path = doc.need_str(d, "$at.disks", "path")?
+        disks.push(Disk {
+            label: doc.opt_str(d, "$at.disks", "label")? ?? "Disk $path",
+            threshold: doc.opt_number(d, "$at.disks", "threshold")? ?? 85.0,
+            path,
+        })
+    }
+    let tcp: Vec<Listener> = []
+    for l in doc.opt_items(v, at, "tcp")? {
+        doc.shape(l, "$at.tcp", ["name", "port", "address", "addressCommand", "fix"])?
+        let port = doc.integer(doc.need(l, "$at.tcp", "port")?, "$at.tcp.port")?
+        doc.ensure(port > 0 && port < 65536, "$at.tcp.port", "expected a TCP port")?
+        tcp.push(Listener {
+            name: doc.need_str(l, "$at.tcp", "name")?,
+            port: port.to_u64(),
+            address: doc.opt_str(l, "$at.tcp", "address")? ?? "",
+            address_command: doc.opt_strs(l, "$at.tcp", "addressCommand")? ?? [],
+            fix: doc.opt_str(l, "$at.tcp", "fix")? ?? "Restart the service listening on port $port.",
+        })
+    }
+    let mounts: Vec<Mount> = []
+    for m in doc.opt_items(v, at, "mounts")? {
+        doc.shape(m, "$at.mounts", ["name", "path", "fix"])?
+        let path = doc.need_str(m, "$at.mounts", "path")?
+        mounts.push(Mount {
+            name: doc.need_str(m, "$at.mounts", "name")?,
+            fix: doc.opt_str(m, "$at.mounts", "fix")? ?? "Mount $path again.",
+            path,
+        })
+    }
+    Host { name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    let at = "status"
+    doc.shape(v, at, ["applyTask", "applyMaxAgeMinutes", "origin", "syncMaxAgeMinutes", "versions", "peerCommand", "hosts"])?
+    let origin: Option<Origin> = .None
+    if v.get("origin") is .Some(o) {
+        doc.shape(o, "status.origin", ["url", "branch"])?
+        origin = .Some(Origin { url: doc.need_str(o, "status.origin", "url")?, branch: doc.need_str(o, "status.origin", "branch")? })
+    }
+    let hosts: Vec<Host> = []
+    let items = doc.items(doc.need(v, at, "hosts")?, "status.hosts")?
+    for i in 0..items.len() { hosts.push(decode_host(items[i], "status.hosts[$i]")?) }
+    Options {
+        apply_task: doc.need_str(v, at, "applyTask")?,
+        apply_minutes: minutes(v, "applyMaxAgeMinutes")?,
+        origin,
+        sync_minutes: minutes(v, "syncMaxAgeMinutes")?,
+        versions: doc.opt_strs(v, at, "versions")? ?? [],
+        peer_command: doc.opt_str(v, at, "peerCommand")? ?? "machines",
+        hosts,
+    }
+}
+
+/// Identify this host by hostname when several hosts share an OS.
+pub fn select_local(options: Options, os: str, hostname: str) -> Option<u64> {
+    let same_os: Vec<u64> = []
+    let named: Vec<u64> = []
+    for i in 0..options.hosts.len() {
+        if options.hosts[i].os != os { continue }
+        same_os.push(i)
+        if options.hosts[i].hostname is .Some(h) && h == hostname { named.push(i) }
+    }
+    if same_os.len() == 1 && options.hosts[same_os[0]].hostname is .None { return .Some(same_os[0]) }
+    if named.len() == 1 { .Some(named[0]) } else { .None }
+}

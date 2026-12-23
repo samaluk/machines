@@ -1,0 +1,340 @@
+/// Pure health evaluation: native observations in, checks out. Every check that can need attention
+/// says what is wrong, how to fix it, and what to inspect.
+namespace status
+
+pub struct Snapshot {
+    pub host: str
+    pub checked_at: str
+    pub checks: Vec<health.Check>
+    pub versions: Vec<(str, str)> = []
+    pub disks: Vec<Usage> = []
+    /// Apply runs of the past 24 hours: start time and status.
+    pub recent: Vec<(str, str)> = []
+}
+
+pub struct Usage {
+    pub path: str
+    pub percent: f64
+    pub free_gib: f64
+}
+
+pub struct Report {
+    pub checked_at: str
+    pub hosts: Vec<Snapshot>
+}
+
+pub fn Snapshot.healthy(s: Snapshot) -> bool { s.checks.len() > 0 && !s.checks.any({ c => c.needs_attention() }) }
+
+/// How to run mise on this host, and what counts as fresh.
+pub struct Ground {
+    pub now: std.time.Timestamp
+    /// The command prefix shown in fixes, e.g. `mise -C ~`.
+    pub mise: str
+}
+
+priv fn timestamp(text: str, at: str) -> std.time.Timestamp fails { doc.Invalid } {
+    if (try std.time.parse_rfc3339(text)).ok() is .Some(t) { return t }
+    if (try std.time.parse_rfc3339("${text}T00:00:00Z")).ok() is .Some(t) { return t }
+    fail doc.invalid(at, "expected a timestamp")
+}
+
+/// Seconds from `t` to `now`. Floats, as distant times are further apart than a duration holds.
+priv fn seconds_since(t: std.time.Timestamp, now: std.time.Timestamp) -> f64 { (now.ns.to_f64() - t.ns.to_f64()) / 1000000000.0 }
+
+/// Seconds since `t`, tolerating five minutes of clock skew.
+priv fn age_seconds(t: std.time.Timestamp, ground: Ground) -> f64 fails { doc.Invalid } {
+    let age = seconds_since(t, ground.now)
+    doc.ensure(age >= -300.0, "", "future timestamp")?
+    if age < 0.0 { 0.0 } else { age }
+}
+
+priv struct ApplyRun {
+    started: str
+    at: std.time.Timestamp
+    status: str
+    exit_code: Option<i64>
+    duration_ms: f64
+}
+
+priv fn decode_runs(v: doc.Value) -> Vec<ApplyRun> fails { doc.Invalid } {
+    let out: Vec<ApplyRun> = []
+    for r in doc.items(v, "")? {
+        let started = doc.need_str(r, "", "started_at")?
+        let state = doc.need_str(r, "", "status")?
+        doc.ensure(state.len() > 0, "status", "expected a status")?
+        out.push(ApplyRun {
+            at: timestamp(started, "started_at")?,
+            started,
+            status: state,
+            exit_code: if r.get("exit_code") is .Some(c) && c is .Null { .None } else { doc.opt_int(r, "", "exit_code")? },
+            duration_ms: if r.get("duration_ms") is .Some(d) && d is .Null { 0.0 } else { doc.opt_number(r, "", "duration_ms")? ?? 0.0 },
+        })
+    }
+    out
+}
+
+priv fn whole_minutes(seconds: f64) -> str { "${(seconds / 60.0).to_i64()}" }
+
+priv fn apply_check(runs: Vec<ApplyRun>, ground: Ground, task: str, limit: f64) -> health.Check fails { doc.Invalid } {
+    let mise = ground.mise.clone()
+    let action = "$mise tasks history $task; $mise tasks log $task"
+    if runs.len() == 0 {
+        return health.check("Apply", .Unknown, "No recorded apply yet", action, "Run `$mise $task` once to record an apply.")
+    }
+    let latest: u64 = 0
+    for i in 1..runs.len() {
+        if runs[i].at.ns > runs[latest].at.ns { latest = i }
+    }
+    let run = runs[latest].clone()
+    let age = age_seconds(run.at, ground)?
+    if run.status != "ok" || !(run.exit_code is .Some(c) && c == 0) {
+        let code = if run.exit_code is .Some(c) { "$c" } else { "none" }
+        return health.check("Apply", .Attention, "Last apply ${run.status}; exit $code", action,
+            "Read the failing step with `$mise tasks log $task`, fix it, then run `$mise $task`.")
+    }
+    if age / 60.0 > limit {
+        return health.check("Apply", .Attention, "Last successful apply ${whole_minutes(age)}m ago (limit ${doc.number_text(limit)}m)", action,
+            "Check what runs the apply task, then run `$mise $task` once.")
+    }
+    health.good("Apply", "Applied ${whole_minutes(age)}m ago; ${std.text.fmt_f64_fixed(run.duration_ms / 1000.0, 1)}s")
+}
+
+/// mise's `dot status --json` history, reduced to what the checks need.
+priv struct History {
+    enabled: Option<bool>
+    tracked: Option<i64>
+    unavailable: bool
+    watcher: str
+    /// Unsaved changes: `None` when mise couldn't tell.
+    unsaved: Option<bool>
+    has_sync: bool
+    origin: str
+    branch: str
+    mode: str
+    conflicts: bool
+    last_error: str
+    application_failure: bool
+    validation_error: bool
+    last_fetch: Option<std.time.Timestamp>
+    pending: bool
+    declarations_changed: Option<bool>
+    failing: bool
+    last_reconcile: Option<std.time.Timestamp>
+}
+
+priv fn loose(v: doc.Value, key: str) -> str fails { doc.Invalid } { doc.loose_str(v, "", key)? ?? "" }
+
+priv fn loose_time(v: doc.Value, key: str) -> Option<std.time.Timestamp> fails { doc.Invalid } {
+    let .Some(s) = doc.loose_str(v, "", key)? else { return .None }
+    .Some(timestamp(s, key)?)
+}
+
+/// An object member that may be absent or null.
+priv fn section(v: doc.Value, key: str) -> doc.Value fails { doc.Invalid } {
+    let .Some(found) = v.get(key) else { return .Null }
+    if !(found is .Null) { let _ = doc.members(found, key)? }
+    found.to_owned()
+}
+
+priv fn some_items(v: doc.Value, key: str) -> bool fails { doc.Invalid } { doc.opt_items(v, "", key)?.len() > 0 }
+
+priv fn decode_history(v: doc.Value) -> History fails { doc.Invalid } {
+    let _ = doc.members(v, "history")?
+    let sync = section(v, "sync")?
+    let watcher = section(section(v, "health")?, "watcher")?
+    let failures = doc.opt_int(watcher, "", "consecutive_failures")? ?? 0
+    doc.ensure(failures >= 0, "consecutive_failures", "expected a count")?
+    let unsaved: Option<bool> = .None
+    if v.get("unsaved") is .Some(u) && !(u is .Null) { unsaved = .Some(doc.strings(u, "unsaved")?.len() > 0) }
+    History {
+        enabled: doc.opt_bool(v, "", "enabled")?,
+        tracked: doc.opt_int(v, "", "tracked_entries")?,
+        unavailable: loose(v, "unavailable")?.len() > 0,
+        watcher: loose(v, "watcher")?,
+        unsaved,
+        has_sync: sync is .Object(_),
+        origin: loose(sync, "origin")?,
+        branch: loose(sync, "branch")?,
+        mode: loose(sync, "mode")?,
+        conflicts: some_items(sync, "conflicts")?,
+        last_error: loose(sync, "last_error")?,
+        application_failure: loose(sync, "application_failure")?.len() > 0,
+        validation_error: loose(sync, "validation_error")?.len() > 0,
+        last_fetch: loose_time(sync, "last_fetch")?,
+        pending: some_items(sync, "pending_applications")?,
+        declarations_changed: doc.opt_bool(sync, "", "declarations_changed")?,
+        failing: failures > 0 || some_items(watcher, "degraded")?,
+        last_reconcile: loose_time(watcher, "last_reconcile")?,
+    }
+}
+
+priv fn stale(t: Option<std.time.Timestamp>, ground: Ground, limit: f64) -> bool fails { doc.Invalid } {
+    let .Some(at) = t else { return true }
+    age_seconds(at, ground)? / 60.0 > limit
+}
+
+priv struct Issue {
+    label: str
+    fix: str
+}
+
+priv fn sync_issues(h: History, ground: Ground, origin: Option<Origin>, limit: f64) -> Vec<Issue> fails { doc.Invalid } {
+    let mise = ground.mise.clone()
+    let out: Vec<Issue> = []
+    let off = h.enabled is .Some(on) && !on
+    let watcher = "Run `$mise dot status` and restart the configured history watcher."
+    if !off && h.watcher == "running" {
+        if h.failing { out.push(Issue { label: "watcher degraded", fix: watcher.clone() }) }
+        if stale(h.last_reconcile, ground, limit)? { out.push(Issue { label: "watcher heartbeat stale/missing", fix: watcher.clone() }) }
+    } else if h.watcher != "not-declared" && h.enabled is .Some(on) && on {
+        out.push(Issue { label: "history watcher not running", fix: watcher.clone() })
+    }
+    if h.unavailable { out.push(Issue { label: "history unavailable", fix: "Run `$mise dot status` to inspect the local history error." }) }
+    if origin is .Some(o) && (h.origin != o.url || h.branch != o.branch) {
+        out.push(Issue { label: "unexpected sync origin/branch", fix: "Use the configured branch and URL with `$mise dot origin set --branch BRANCH URL`." })
+    }
+    if h.conflicts {
+        out.push(Issue { label: "sync conflicts", fix: "Inspect conflicts with `$mise dot status` and choose a side for each path with `$mise dot pull --take-remote PATH` or `--keep-local PATH`." })
+    }
+    if h.last_error.contains("looks like a secret") {
+        out.push(Issue { label: "publication blocked by secret-safety scan; review locally", fix: "Run `$mise dot sync` to see the flagged file and line. Remove and rotate exposed secrets. For a false positive, add the exact value to `history.allow_secret_values` in your mise config." })
+    } else if h.last_error.len() > 0 {
+        out.push(Issue { label: "sync error", fix: "Run `$mise dot status`. Check network access and the Git credentials for the configured origin." })
+    }
+    if h.application_failure {
+        out.push(Issue { label: "native apply failure", fix: "Run `$mise dot pull` to see which file failed to apply, fix it, then pull again." })
+    }
+    if h.validation_error {
+        out.push(Issue { label: "invalid declarations", fix: "Run `$mise dot status` to see the error. Fix the TOML in the named file, or update mise if the key is newer than this host's version." })
+    }
+    if h.origin.len() > 0 && h.mode != "manual" && stale(h.last_fetch, ground, limit)? {
+        out.push(Issue { label: "origin fetch stale/missing", fix: "Run `$mise dot status` and check how this host fetches from its Git origin." })
+    }
+    if !off && !(h.tracked is .Some(n) && n == 0) && h.unsaved is .None {
+        out.push(Issue { label: "tracked changes unverified", fix: "Run `$mise dot status` and check that mise can read the tracked files." })
+    }
+    if (h.unsaved is .Some(u) && u) || h.pending {
+        out.push(Issue { label: "source changes pending", fix: "Review pending changes with `$mise dot status` and apply incoming changes with `$mise dot pull`." })
+    }
+    out
+}
+
+priv fn sync_check(h: History, ground: Ground, origin: Option<Origin>, limit: f64) -> health.Check fails { doc.Invalid } {
+    let labels: Vec<str> = []
+    let fixes: Vec<str> = []
+    for issue in sync_issues(h, ground, origin, limit)? {
+        labels.push(issue.label.clone())
+        if !fixes.contains(issue.fix) { fixes.push(issue.fix.clone()) }
+    }
+    if labels.len() > 0 {
+        return health.check("Sync", .Attention, std.text.join(labels, "; "), "${ground.mise} dot status", std.text.join(fixes, "\n"))
+    }
+    if h.enabled is .Some(on) && !on { return health.check("Sync", .Info, "Native history disabled", "", "") }
+    health.good("Sync", "No history issues reported")
+}
+
+priv fn declarations_check(h: History, mise: str) -> health.Check {
+    let action = "$mise bootstrap --dry-run"
+    let .Some(changed) = h.declarations_changed else {
+        return health.check("Declarations", .Unknown, "Native declaration-review state unavailable", action,
+            "Run `$mise dot status` on this host to see why the state is missing.")
+    }
+    if !changed { return health.good("Declarations", "No native declaration-review marker") }
+    health.check("Declarations", .Info, "Configuration changed since full bootstrap; informational reminder, not detected drift", action, "Review with `$action`.")
+}
+
+priv fn unhealthy_entries(v: doc.Value, key: str) -> u64 fails { doc.Invalid } {
+    let drift: u64 = 0
+    for item in doc.items(doc.need(v, "", key)?, key)? {
+        let state = doc.need_str(item, key, "state")?
+        doc.ensure(state.len() > 0, key, "expected a state")?
+        if state != "applied" && state != "tracked" && state != "absent" && state != "not_on_machine" { drift += 1 }
+    }
+    drift
+}
+
+/// Sync, declaration and dotfile checks from one `dot status --json` reply.
+priv fn dot_checks(v: doc.Value, ground: Ground, options: Options) -> Vec<health.Check> fails { doc.Invalid } {
+    let drift = unhealthy_entries(v, "files")? + unhealthy_entries(v, "edits")?
+    if v.get("orphaned") is .Some(o) && !(o is .Null) { drift += doc.items(o, "orphaned")?.len() }
+    let h = decode_history(doc.need(v, "", "history")?)?
+    let out: Vec<health.Check> = [sync_check(h, ground, options.origin, options.sync_minutes)?]
+    if h.has_sync || options.origin is .Some(_) { out.push(declarations_check(h, ground.mise)) }
+    let mise = ground.mise.clone()
+    out.push(if drift == 0 { health.good("Dotfiles", "Declared dotfiles match") } else {
+        health.check("Dotfiles", .Attention, "$drift entries need inspection", "$mise dot status",
+            "Run `$mise dot status` to see each entry, then `$mise dot apply PATH` to restore the declared version.")
+    })
+    out
+}
+
+priv fn tools_check(v: doc.Value, mise: str) -> health.Check fails { doc.Invalid } {
+    let tools = doc.members(v, "")?
+    let missing: u64 = 0
+    for tool in tools {
+        let versions = doc.items(tool.value, tool.key)?
+        doc.ensure(versions.len() > 0, tool.key, "expected at least one version")?
+        for version in versions {
+            let _ = doc.need(version, tool.key, "installed")?
+            if !(doc.opt_bool(version, tool.key, "installed")? ?? false) { missing += 1 }
+        }
+    }
+    if tools.len() == 0 {
+        return health.check("Tools", .Unknown, "No selected tools reported", "$mise ls --current", "Run `$mise ls --current` to inspect the selected tools.")
+    }
+    if missing > 0 {
+        return health.check("Tools", .Attention, "$missing requested installations missing", "$mise install", "Run `$mise install`.")
+    }
+    health.good("Tools", "${tools.len()} selected tools installed")
+}
+
+priv fn disk_check(d: Disk, u: Usage, mise: str) -> health.Check {
+    let detail = "${doc.number_text(u.percent)}% allocated; ${doc.number_text(u.free_gib)} GiB free"
+    if u.percent < d.threshold { return health.good(d.label, detail) }
+    health.check(d.label, .Attention, detail, "df -h",
+        "Use `df -h` to identify the full filesystem. To review unused mise installs, run `$mise prune --dry-run`.")
+}
+
+priv fn launchd_check(output: str, label: str, mise: str) -> health.Check {
+    let loaded = false
+    for line in output.split("\n") { loaded = loaded || line.trim() == "type = LaunchAgent" }
+    let failed = false
+    let marker = "last exit code = "
+    if (try output.find(marker)).ok() is .Some(at) {
+        let from = at + marker.len()
+        let end = from
+        if end < output.len() && output.byte(end) == '-' { end += 1 }
+        let digits = end
+        while end < output.len() && std.text.is_ascii_digit(output.byte(end)) { end += 1 }
+        failed = end > digits && (std.num.parse_i64(doc.cut(output, from, end)) ?? 1) != 0
+    }
+    if loaded && !failed { return health.good("LaunchAgent", "Apply LaunchAgent loaded") }
+    health.check("LaunchAgent", .Attention, "Apply LaunchAgent needs inspection", "launchctl print gui/$$(id -u)/$label",
+        "Restart it with `launchctl kickstart -k gui/$$(id -u)/$label`. If it is not loaded, review `$mise bootstrap --dry-run` and apply its services part.")
+}
+
+priv fn systemd_check(output: str, unit: str) -> health.Check {
+    let lines = output.split("\n")
+    if lines.contains("LoadState=loaded") && lines.contains("ActiveState=active") && lines.contains("UnitFileState=enabled") {
+        return health.good("Schedule", "Scheduled systemd timer enabled and active")
+    }
+    health.check("Schedule", .Attention, "Apply timer stopped, disabled or missing", "systemctl --user status $unit",
+        "Enable it with `systemctl --user enable --now $unit`.")
+}
+
+/// `df -kP PATH` as percent allocated and free GiB. Allocated is total minus available, so APFS
+/// volumes report their shared container.
+priv fn parse_df(output: str, path: str) -> Usage fails { doc.Invalid } {
+    let lines = output.trim().split("\n")
+    let fields: Vec<str> = []
+    for f in lines[lines.len() - 1].replace("\t", " ").split(" ") {
+        if f.len() > 0 { fields.push(f.clone()) }
+    }
+    doc.ensure(fields.len() > 3, "", "unexpected df output")?
+    let total = std.num.parse_f64(fields[1]) ?? 0.0
+    let available = std.num.parse_f64(fields[3]) ?? -1.0
+    doc.ensure(total > 0.0 && available >= 0.0, "", "unexpected df output")?
+    Usage { path: path.clone(), percent: rounded(100.0 * (total - available) / total), free_gib: rounded(available / 1048576.0) }
+}
+
+priv fn rounded(x: f64) -> f64 { (x + 0.5).floor() }

@@ -1,0 +1,110 @@
+/// Proposed file changes. Modules read through `Files`, which includes earlier proposals, and
+/// propose complete new contents; nothing here writes to disk.
+namespace plan
+
+pub struct Change {
+    pub module: str
+    pub path: str
+    pub reasons: Vec<str>
+    /// Contents the plan was computed against; `None` when the file does not exist yet.
+    pub before: Option<Vec<u8>>
+    pub after: str
+}
+
+pub struct Note {
+    pub module: str
+    pub target: str
+    pub state: str
+    pub detail: str
+}
+
+pub struct Files {
+    pub changes: Vec<Change>
+    pub notes: Vec<Note>
+    priv disk: Map<str, Option<host.FileState>>
+}
+
+pub fn Files.new() -> Files { Files { changes: [], notes: [], disk: Map.new() } }
+
+priv fn original(mut files: Files, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { exit.Failure } {
+    if !files.disk.contains(path) { files.disk.insert(path.clone(), host.read_regular(path)?) }
+    let .Some(state) = files.disk.get_view(path) else { return .None }
+    if state is .Some(s) { .Some(s.bytes.clone()) } else { .None }
+}
+
+/// Current text: proposed, else on disk; `None` when missing.
+pub fn Files.read(mut files: Files, path: str) -> Option<str> needs { std.sys.Fs } fails { exit.Failure } {
+    if files.changes.find_index({ c => c.path == path }) is .Some(i) { return .Some(files.changes[i].after.clone()) }
+    let .Some(bytes) = original(mut files, path)? else { return .None }
+    .Some(host.utf8(path, bytes)?)
+}
+
+/// Propose complete new contents for `path`; equal contents propose nothing.
+pub fn Files.propose(mut files: Files, module: str, path: str, after: str, reason: str) needs { std.sys.Fs } fails { exit.Failure } {
+    let before = original(mut files, path)?
+    let unchanged = before is .Some(b) && std.bytes.eq(b, after)
+    if files.changes.find_index({ c => c.path == path }) is .Some(i) {
+        if files.changes[i].after == after { return }
+        if unchanged {
+            let _ = try files.changes.remove(i)
+            return
+        }
+        files.changes[i].after = after.clone()
+        files.changes[i].reasons.push(reason.clone())
+        if files.changes[i].module != module { files.changes[i].module.push(",$module") }
+        return
+    }
+    if unchanged { return }
+    files.changes.push(Change { module: module.clone(), path: path.clone(), reasons: [reason.clone()], before, after: after.clone() })
+}
+
+pub fn Files.note(mut files: Files, module: str, target: str, state: str, detail: str) {
+    files.notes.push(Note { module: module.clone(), target: target.clone(), state: state.clone(), detail: detail.clone() })
+}
+
+/// The reviewable report: paths, reason labels and content hashes, never contents.
+pub fn Files.report(files: Files) -> doc.Value {
+    let changes: Vec<doc.Value> = []
+    for c in files.changes {
+        let before: Option<str> = if c.before is .Some(b) { .Some(host.sha256_hex(b)) } else { .None }
+        changes.push(.Object([
+            doc.member("module", doc.text(c.module)),
+            doc.member("path", doc.text(c.path)),
+            doc.member("reasons", doc.texts(c.reasons)),
+            doc.member("state", doc.text(if before is .None { "create" } else { "update" })),
+            doc.member("before", doc.opt_text(before)),
+            doc.member("after", doc.text(host.sha256_hex(c.after))),
+        ]))
+    }
+    let notes: Vec<doc.Value> = []
+    for n in files.notes {
+        notes.push(.Object([
+            doc.member("module", doc.text(n.module)),
+            doc.member("target", doc.text(n.target)),
+            doc.member("state", doc.text(n.state)),
+            doc.member("detail", doc.text(n.detail)),
+        ]))
+    }
+    .Object([
+        doc.member("version", .Int(1)),
+        doc.member("changes", .List(changes)),
+        doc.member("notes", .List(notes)),
+    ])
+}
+
+pub fn Note.line(n: Note) -> str { "${n.module} ${n.target}: ${n.state} (${n.detail})" }
+
+pub fn Files.describe(files: Files) -> str {
+    let lines: Vec<str> = []
+    for c in files.changes {
+        let sign = if c.before is .None { "+" } else { "~" }
+        lines.push("$sign ${c.path}\n    ${c.module}: ${std.text.join(c.reasons, "; ")}")
+    }
+    if files.notes.len() > 0 {
+        lines.push("")
+        lines.push("Notes:")
+        for n in files.notes { lines.push("  ${n.line()}") }
+    }
+    lines.push(if files.changes.len() > 0 { "\n${files.changes.len()} file(s) would change." } else { "No changes." })
+    std.text.join(lines, "\n")
+}

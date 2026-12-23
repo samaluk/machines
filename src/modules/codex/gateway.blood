@@ -1,0 +1,171 @@
+/// Gateway catalogs: exact profile homes that use their active provider's `/models` endpoint.
+namespace codex
+
+priv fn gateway_homes(options: Options, context: harness.Context) -> Vec<harness.Home> fails { exit.Failure } {
+    validate_catalogs(options)?
+    let homes: Vec<harness.Home> = []
+    for id in options.gateway_homes {
+        let .Some(at) = context.homes.find_index({ h => h.id == id && h.harness == NAME }) else {
+            fail refuse("gateway catalog home $id is not a declared Codex home.")
+        }
+        if context.homes[at].vendor || id.starts_with("default/") { fail refuse("$id: gateway catalogs cannot manage default homes.") }
+        homes.push(context.homes[at].clone())
+    }
+    homes
+}
+
+/// The catalog URL for a provider's credential-free HTTP(S) base URL.
+priv fn models_url(base: str) -> Option<str> {
+    let .Some(url) = web.parse(base) else { return .None }
+    let plain = url.scheme == "http" || url.scheme == "https"
+    if !plain || url.userinfo || url.query is .Some(_) || url.fragment is .Some(_) { return .None }
+    .Some("${url.origin()}${harness.without_trailing_slashes(url.path)}/models")
+}
+
+priv fn propose_gateway(home: harness.Home, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let file = "${home.path}/config.toml"
+    let .Some(text) = files.read(file)? else {
+        files.note(NAME, home.id, "deferred", "gateway catalog: config.toml is not provisioned")
+        return
+    }
+    let config = doc.parse_toml(text)?
+    let provider = config.str_at("model_provider") ?? ""
+    let table = doc.keys(["model_providers", provider.clone()])
+    let active: Option<doc.Value> = .None
+    if provider.len() > 0 && config.at(table) is .Some(t) && t is .Object(_) { active = .Some(t.to_owned()) }
+    let .Some(settings) = active else {
+        fail refuse("${home.id}: gateway catalog requires model_provider to name a table in model_providers.")
+    }
+    let .Some(url) = models_url(settings.str_at("base_url") ?? "") else {
+        fail refuse("${home.id}: gateway catalog requires the active model provider's base_url to be an absolute HTTP(S) URL without credentials, query or fragment.")
+    }
+    let edits: Vec<doc.Edit> = []
+    let names: Vec<str> = []
+    if !(settings.str_at("model_catalog_url") is .Some(u) && u == url) {
+        edits.push(doc.set(["model_providers", provider.clone(), "model_catalog_url"], doc.text(url)))
+        names.push("model_providers.$provider.model_catalog_url")
+    }
+    for key in ["model_catalog_json", "model_context_window"] {
+        if !config.has(key) { continue }
+        edits.push(doc.delete([key.clone()]))
+        names.push(key.clone())
+    }
+    if edits.len() == 0 {
+        files.note(NAME, home.id, "aligned", "gateway catalog")
+        return
+    }
+    files.propose(NAME, file, doc.edit_toml(text, edits)?, "gateway catalog: ${std.text.join(names, ", ")}")?
+}
+
+const FALLBACK_WINDOW: i64 = 272000
+const USABLE_PERCENT: i64 = 95
+
+priv fn usable(window: i64) -> i64 { window * USABLE_PERCENT / 100 }
+
+/// `1234567` as `1,234,567`.
+priv fn grouped(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(digits.byte(i) & 127)
+    }
+    out
+}
+
+pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { std.sys.Fs, std.sys.Clock } {
+    let action = "machines plan --module codex"
+    let homes = try { gateway_homes(options, context)? } catch {
+        e => return [health.check("Codex gateway catalogs", .Unknown, e.message(), action, "Correct the gateway catalog declarations.")],
+    }
+    let out: Vec<health.Check> = []
+    for home in homes {
+        let name = "Codex ${home.id} gateway catalog"
+        // A profile without a readable recent session is not a fault; only the fallback is.
+        let .Some(window) = latest_window(home.path) else {
+            out.push(health.check(name, .Info, "No context window observed in the latest session", "", ""))
+            continue
+        }
+        if window == usable(FALLBACK_WINDOW) {
+            out.push(health.check(name, .Attention, "Latest session started at the 258,400-token catalog fallback", action,
+                "Check the provider's catalog endpoint and authentication, then start a new Codex session in this profile."))
+        } else { out.push(health.good(name, "Latest session started with ${grouped(window)} usable tokens")) }
+    }
+    out
+}
+
+/// Every file below `dir`, relative to it.
+priv fn files_below(dir: str, prefix: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let name = "$prefix${e.name}"
+        if e.kind is .Dir && depth < 8 { files_below("$dir/${e.name}", "$name/", mut out, depth + 1) }
+        else { out.push(name) }
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let .Some(at) = (try path.rfind("/")).ok() else { return path.clone() }
+    doc.cut(path, at + 1, path.len())
+}
+
+/// `rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`
+priv fn is_rollout(name: str) -> bool {
+    let shape = "rollout-dddd-dd-ddTdd-dd-dd-"
+    if name.len() <= shape.len() + 6 || !name.ends_with(".jsonl") { return false }
+    for i in 0..shape.len() {
+        let want = shape.byte(i)
+        let digit = want == 'd'
+        if digit != std.text.is_ascii_digit(name.byte(i)) || (!digit && want != name.byte(i)) { return false }
+    }
+    true
+}
+
+/// The context window in a `token_count` event line.
+priv fn token_window(line: str) -> Option<doc.Value> {
+    if !line.contains("\"token_count\"") { return .None }
+    let .Some(event) = (try doc.parse_json(line)).ok() else { return .None }
+    if (event.str_at("type") ?? "") != "event_msg" { return .None }
+    let counted = event.at(doc.keys(["payload", "type"])) is .Some(kind) && kind.same(doc.text("token_count"))
+    if !counted { return .None }
+    if event.at(doc.keys(["payload", "info", "model_context_window"])) is .Some(w) { .Some(w.to_owned()) } else { .None }
+}
+
+/// The startup context of the newest rollout, not of a later turn or resume. Gives up after five
+/// seconds.
+priv fn latest_window(home: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions = "$home/sessions"
+    let names: Vec<str> = []
+    files_below(sessions, "", mut names, 0)
+    let latest = ""
+    for name in names {
+        if !is_rollout(base_name(name)) { continue }
+        if latest.len() == 0 || !(doc.collate(base_name(name), base_name(latest)) is .Less) { latest = name.clone() }
+    }
+    if latest.len() == 0 { return .None }
+    let deadline = std.sys.Clock.now() + host.seconds(5)
+    let fd = try { std.sys.Fs.open("$sessions/$latest", .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pending = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        let got = try { std.sys.Fs.read_some(fd, mut pending)? } catch { std.sys.IoError { .. } => return .None }
+        let from: u64 = 0
+        for i in scanned..pending.len() {
+            if pending.view_of()[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(pending.view_of()[from..i])
+            from = i + 1
+            if token_window(line) is .Some(w) && w is .Int(n) && n > 0 { return .Some(n) }
+        }
+        if got == 0 {
+            let last = std.text.from_utf8_lossy(pending.view_of()[from..])
+            if token_window(last) is .Some(w) && w is .Int(n) && n > 0 { return .Some(n) }
+            return .None
+        }
+        if std.sys.Clock.now() >= deadline { return .None }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(pending.view_of()[from..])
+        pending = rest
+        scanned = pending.len()
+    }
+}

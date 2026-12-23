@@ -1,0 +1,4 @@
+namespace machines
+
+/// The release version; the release workflow checks it against the pushed tag.
+pub const VERSION: str = "0.11.0"

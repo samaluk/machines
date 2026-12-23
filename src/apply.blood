@@ -1,0 +1,80 @@
+/// Computing, reviewing and applying plans across the enabled modules.
+namespace apply
+
+/// `only` limits the plan to these module names; empty means every module.
+pub fn compute(installation: registry.Installation, only: Vec<str>) -> plan.Files needs { host.Os } fails { exit.Failure } {
+    let unknown: Vec<str> = []
+    for name in only {
+        if !installation.modules.any({ m => m.name() == name }) { unknown.push(name.clone()) }
+    }
+    if unknown.len() > 0 { fail .Refusal("Module not enabled: ${std.text.join(unknown, ", ")}.") }
+    let files = plan.Files.new()
+    for m in installation.modules {
+        if only.len() == 0 || only.contains(m.name()) { m.propose(installation.context, mut files)? }
+    }
+    files
+}
+
+/// One `path`, `before` and `after` row of a reviewed plan, in a comparable form.
+priv fn fingerprint(report: doc.Value) -> Vec<str> fails { doc.Invalid } {
+    let version = doc.integer(doc.need(report, "", "version")?, "version")?
+    doc.ensure(version == 1, "version", "expected 1")?
+    let rows: Vec<str> = []
+    for c in doc.items(doc.need(report, "", "changes")?, "changes")? {
+        let _ = doc.need(c, "", "before")?
+        let row: doc.Value = .List([
+            doc.text(doc.need_str(c, "", "path")?),
+            doc.opt_text(doc.loose_str(c, "", "before")?),
+            doc.text(doc.need_str(c, "", "after")?),
+        ])
+        rows.push(row.compact())
+    }
+    rows.sort()
+    rows
+}
+
+/// The comparable rows of a `machines plan --json` file.
+pub fn read_review(path: str) -> Vec<str> needs { std.sys.Fs } fails { exit.Failure } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Refusal("Could not read the reviewed plan.") }
+    let bad = "The reviewed plan is not `machines plan --json` output."
+    let report = try { doc.parse_json(text)? } catch { _ => fail .Refusal(bad) }
+    try { fingerprint(report)? } catch { _ => fail .Refusal(bad) }
+}
+
+priv fn hold_locks(installation: registry.Installation, only: Vec<str>) -> host.Locks needs { host.Os } fails { exit.Failure } {
+    let held = host.no_locks()
+    errdefer held.release()
+    let primary = host.apply_lock(installation.context.home)
+    held.take(primary)?
+    let more: Vec<host.LockSpec> = []
+    for m in installation.modules {
+        if only.len() > 0 && !only.contains(m.name()) { continue }
+        for lock in m.locks(installation.context) {
+            if lock.path != primary.path && !more.any({ l => l.path == lock.path }) { more.push(lock.clone()) }
+        }
+    }
+    // One global order, so two applies can't wait on each other.
+    more.sort_by { a, b => a.path.cmp(b.path) }
+    for lock in more { held.take(lock)? }
+    move held
+}
+
+/// Hold the apply locks, plan again, refuse if the plan differs from a reviewed one, write each
+/// change atomically, and verify that a fresh plan is empty.
+pub fn run(installation: registry.Installation, only: Vec<str>, review: Option<Vec<str>>) -> plan.Files needs { host.Os } fails { exit.Failure } {
+    let held = hold_locks(installation, only)?
+    defer held.release()
+    let files = compute(installation, only)?
+    if review is .Some(expected) {
+        let current = try { fingerprint(files.report())? } catch { e => fail .Refusal(e.message.clone()) }
+        if current != expected { fail .Refusal("The planned changes differ from the reviewed plan; review a new plan.") }
+    }
+    for c in files.changes { host.write_atomic(c.path, c.after, c.before)? }
+    let again = compute(installation, only)?
+    if again.changes.len() > 0 {
+        let paths: Vec<str> = []
+        for c in again.changes { paths.push(c.path.clone()) }
+        fail .Refusal("Applied changes did not converge: ${std.text.join(paths, ", ")}.")
+    }
+    files
+}

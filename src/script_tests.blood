@@ -1,0 +1,33 @@
+namespace script
+
+priv fn evaluated(source: str) -> str {
+    let result = try evaluate(source, [])
+    match result {
+        .Ok(v) => v.compact(),
+        .Err(e) => "line ${e.line}",
+    }
+}
+
+test "data in a module's default export is read without running anything" {
+    assert evaluated("export default { a: [1, -2.5, 'x', \"y\", `z`,], 'b c': { d: null, e: true }, } satisfies Config;") == "{\"a\":[1,-2.5,\"x\",\"y\",\"z\"],\"b c\":{\"d\":null,\"e\":true}}"
+    assert evaluated("// {\n/* } */ import type { A, B } from './x.ts';\nconst n: Name = 'v' as const;\nexport default ({ n, m: n });") == "{\"n\":\"v\",\"m\":\"v\"}"
+    assert evaluated("export default '\\u00e9\\n\\x41\\ud83d\\ude00';") == "\"é\\nA😀\""
+}
+
+test "anything computed is refused with its line" {
+    for body in ["process.env.HOME", "f()", "[...x]", "`a$${b}`", "1 + 1", "() => 1", "{ a() {} }", "x ? 1 : 2"] {
+        assert evaluated("\nexport default $body;") == "line 2"
+    }
+    assert evaluated("throw new Error('no');") == "line 1"
+    // Half a surrogate pair is no character.
+    for body in ["'\\ud800'", "'\\udc00'", "'\\ud800\\u0041'"] { assert evaluated("export default $body;") == "line 1" }
+    assert evaluated("const a = 1;") == "line 1"
+    assert evaluated("import fs from 'node:fs';\nexport default {};") == "line 1"
+}
+
+test "only relative data files are imported" {
+    let found = imports("import type { T } from 'pkg';\nimport a from \"./a.toml\" with { type: \"toml\" };\nimport b from '../b.json';\nexport default a;")?
+    assert found.len() == 2 && found[0].path == "./a.toml" && found[1].name == "b"
+    assert (try imports("import a from './a.ts';")) is .Err(_)
+    assert (try imports("import a from 'pkg/a.toml';")) is .Err(_)
+}

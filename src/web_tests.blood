@@ -1,0 +1,25 @@
+namespace web
+
+priv fn described(text: str) -> str {
+    let .Some(u) = parse(text) else { return "none" }
+    let marks = if u.userinfo { "@" } else { "" }
+    "$marks${u.origin()} ${u.path}"
+}
+
+test "equivalent spellings of a URL compare equal" {
+    assert described("https://E.test:443/a/../mcp") == "https://e.test /mcp"
+    assert described(" HTTP://e.test:80 ") == "http://e.test /"
+    assert described("https://e.test:8444\\mcp") == "https://e.test:8444 /mcp"
+    assert described("http://[::1]:3000/x?q#f") == "http://[::1]:3000 /x"
+    assert described("https://user:secret@e.test/") == "@https://e.test /"
+}
+
+test "text that isn't an absolute URL is refused" {
+    for text in ["", "/v1", "e.test/x", "file:///x", "https://", "https://e.test:99999/", "https://a b/"] { assert described(text) == "none" }
+}
+
+test "query parameters decode and encode" {
+    let .Some(u) = parse("https://e.test/?a=1%202+3&b&a=%C3%A9") else { assert false; return }
+    assert u.params() == [("a", "1 2 3"), ("b", ""), ("a", "é")]
+    assert encode("a b/&é") == "a%20b%2F%26%C3%A9"
+}

@@ -9,25 +9,27 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
       - run: mise exec -- hk check --all
+      # AlmaLinux 9 has glibc 2.34, the oldest supported. The runner's own is newer.
+      - if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD/dist:/dist:ro" almalinux:9 /dist/machines-linux-x64 --version
 
-  fallow:
-    if: github.event_name == 'pull_request'
+  # Branch rules require a check of exactly this name. A skipped job would count as passing, so this
+  # always runs and fails unless every platform passed.
+  check:
+    needs: platform
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Report new code quality findings
+      - run: test "$RESULT" = success
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        # Audit against the base without limiting findings to added lines.
-        # A removed call can make an export in an unchanged file unused.
-        run: mise --env fallow exec -- pnpm exec vp run fallow:ci
+          RESULT: ${{ needs.platform.result }}

@@ -1,0 +1,356 @@
+/// Bounded HTTP/1.1 and WebSocket clients for services on this machine. Plain TCP only: no
+/// proxies, redirects or TLS.
+namespace loopback
+
+pub enum Dialed {
+    Ok
+    Refused
+    Unreachable
+}
+
+priv fn spec(ns: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+}
+
+priv fn addresses(name: str) -> Vec<str> needs { std.sys.Dns } {
+    if name == "localhost" { return ["127.0.0.1", "::1"] }
+    if name.starts_with("[") && name.ends_with("]") { return [doc.cut(name, 1, name.len() - 1)] }
+    if (try std.sys.IpAddr.parse(name)).ok() is .Some(_) { return [name.clone()] }
+    std.sys.Dns.resolve(name) ?? []
+}
+
+/// Connect to the first address that accepts. Fails `Refused` only when nothing else went wrong.
+priv fn dial(name: str, port: u64, timeout_ns: u64) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { Dialed } {
+    let refused = false
+    let other = false
+    for address in addresses(name) {
+        let .Some(ip) = (try std.sys.IpAddr.parse(address)).ok() else { continue }
+        let connected = try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port.to_u16()), .Some(spec(timeout_ns)))
+        match move connected {
+            .Ok(fd) => return move fd,
+            .Err(e) => {
+                if e.kind is .Other(code) && code == std.os.ECONNREFUSED { refused = true } else { other = true }
+            },
+        }
+    }
+    if refused && !other { fail .Refused }
+    fail .Unreachable
+}
+
+/// Whether a TCP listener accepts connections.
+pub fn probe(name: str, port: u64, timeout_ns: u64) -> Dialed needs { std.sys.Net, std.sys.Dns } {
+    try {
+        let fd = dial(name, port, timeout_ns)?
+        std.sys.Net.close_quiet(move fd)
+        .Ok
+    } catch { reason => reason }
+}
+
+/// A connection with one deadline and one byte budget for everything read from it.
+priv linear struct Link {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    deadline: u64
+    budget: u64
+    /// See `host.Hold.signal`.
+    signal: Option<i32>
+}
+
+priv fn open_link(name: str, port: u64, timeout_ns: u64, budget: u64, signal: Option<i32>) -> Link needs { host.Net } fails { host.Reason } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let fd = try { dial(name, port, timeout_ns)? } catch {
+        _ => {
+            if std.sys.Clock.now() >= deadline { fail .Timeout }
+            fail .ReadFailed
+        },
+    }
+    Link { fd, rx: std.bytes.Bytes.new(), deadline, budget, signal }
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net } {
+    let Link { fd, rx: _, deadline: _, budget: _, signal: _ } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Read more; false at end of stream.
+priv fn fill(mut link: Link) -> bool needs { host.Net } fails { host.Reason } {
+    let raw = link.fd.borrow().raw_fd()
+    let now = std.sys.Clock.now()
+    loop {
+        if now >= link.deadline { fail .Timeout }
+        let ready = host.has_input(raw, link.signal, link.deadline - now)?
+        now = std.sys.Clock.now()
+        if ready && now < link.deadline { break }
+    }
+    let got = try { std.sys.read_fd_within(raw, "", mut link.rx, link.deadline - now, false)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail .Timeout }
+            fail .ReadFailed
+        },
+    }
+    if got > link.budget { fail .TooLarge }
+    link.budget -= got
+    got > 0
+}
+
+/// Take the first `n` buffered bytes, reading until they have arrived.
+priv fn take(mut link: Link, n: u64) -> Vec<u8> needs { host.Net } fails { host.Reason } {
+    if n > link.rx.len() + link.budget { fail .TooLarge }
+    while link.rx.len() < n {
+        if !fill(mut link)? { fail .ReadFailed }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(link.rx.view_of()[..n])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(link.rx.view_of()[n..])
+    link.rx = rest
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Take text up to and including `end`, without `end`.
+priv fn take_until(mut link: Link, end: str) -> str needs { host.Net } fails { host.Reason } {
+    loop {
+        let text = std.text.from_utf8_lossy(link.rx.view_of())
+        if (try text.find(end)).ok() is .Some(at) {
+            let _ = take(mut link, at + end.len())?
+            return doc.cut(text, 0, at)
+        }
+        if link.rx.len() > 65536 { fail .InvalidResponse }
+        if !fill(mut link)? { fail .ReadFailed }
+    }
+}
+
+priv struct Head {
+    status: u64
+    headers: Vec<(str, str)>
+}
+
+priv fn Head.get(h: Head, name: str) -> str {
+    for (key, value) in h.headers {
+        if key == name { return value.clone() }
+    }
+    ""
+}
+
+priv fn read_head(mut link: Link) -> Head needs { host.Net } fails { host.Reason } {
+    let lines = take_until(mut link, "\r\n\r\n")?.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail .InvalidResponse }
+    let .Some(status) = (try std.num.parse_u64(first[1])).ok() else { fail .InvalidResponse }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let colon = (try lines[i].find(":")).ok() ?? lines[i].len()
+        if colon == lines[i].len() { continue }
+        headers.push((std.text.ascii_lower_str(doc.cut(lines[i], 0, colon)), doc.cut(lines[i], colon + 1, lines[i].len()).trim()))
+    }
+    Head { status, headers }
+}
+
+priv fn read_body(mut link: Link, head: Head) -> str needs { host.Net } fails { host.Reason } {
+    let out = std.bytes.Bytes.new()
+    if std.text.ascii_lower_str(head.get("transfer-encoding")).contains("chunked") {
+        loop {
+            let line = take_until(mut link, "\r\n")?
+            let size: u64 = 0
+            let digits: u64 = 0
+            for i in 0..line.len() {
+                let .Some(d) = std.enc.hex_nibble(line.byte(i)) else { break }
+                if digits == 8 { fail .TooLarge }
+                size = size * 16 + d.to_u64()
+                digits += 1
+            }
+            if digits == 0 { fail .InvalidResponse }
+            if size == 0 { break }
+            out.push_bytes(take(mut link, size)?)
+            let _ = take(mut link, 2)?
+        }
+    } else if head.get("content-length").len() > 0 {
+        let .Some(size) = (try std.num.parse_u64(head.get("content-length"))).ok() else { fail .InvalidResponse }
+        out.push_bytes(take(mut link, size)?)
+    } else {
+        while fill(mut link)? {}
+        out.push_bytes(link.rx.view_of())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct Request {
+    pub method: str = "GET"
+    pub host: str
+    pub port: u64
+    pub path: str
+    /// `Authorization` header value.
+    pub authorization: str = ""
+    pub timeout_ns: u64
+    pub limit: u64
+    /// Fail `Interrupted` once this is readable; see `host.Hold.signal`.
+    pub signal: Option<i32> = .None
+}
+
+priv fn send(link: Link, text: str) needs { std.sys.Net } fails { host.Reason } {
+    try { std.sys.Net.send(link.fd, text)? } catch { _ => fail .ReadFailed }
+}
+
+priv fn head_text(method: str, name: str, port: u64, path: str) -> str {
+    "$method $path HTTP/1.1\r\nHost: $name:$port\r\n"
+}
+
+/// The body of a 2xx response.
+pub fn fetch(r: Request) -> str needs { host.Net } fails { host.Reason } {
+    let link = open_link(r.host, r.port, r.timeout_ns, r.limit, r.signal)?
+    defer close_link(move link)
+    let text = head_text(r.method, r.host, r.port, r.path)
+    text.push("Accept: application/json\r\nConnection: close\r\n")
+    if r.method != "GET" { text.push("Content-Length: 0\r\n") }
+    if r.authorization.len() > 0 { text.push("Authorization: ${r.authorization}\r\n") }
+    text.push("\r\n")
+    send(link, text)?
+    let head = read_head(mut link)?
+    if head.status < 200 || head.status > 299 { fail .ReadFailed }
+    read_body(mut link, head)?
+}
+
+/// An open WebSocket carrying text messages.
+pub linear struct Socket { priv link: Link }
+
+pub fn Socket.open(name: str, port: u64, path: str, timeout_ns: u64, limit: u64, signal: Option<i32>) -> Socket needs { host.Net } fails { host.Reason } {
+    let link = open_link(name, port, timeout_ns, limit, signal)?
+    let upgraded = try upgrade(mut link, name, port, path)
+    if upgraded is .Err(reason) {
+        close_link(move link)
+        fail reason
+    }
+    Socket { link }
+}
+
+priv fn upgrade(mut link: Link, name: str, port: u64, path: str) needs { host.Net } fails { host.Reason } {
+    let nonce = try { std.sys.Random.bytes(16)? } catch { _ => fail .ReadFailed }
+    let key = std.enc.base64_str(nonce, .Standard)
+    let text = head_text("GET", name, port, path)
+    text.push("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n")
+    send(link, text)?
+    let head = read_head(mut link)?
+    let proof: [u8; 20] = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    if head.status != 101 || head.get("sec-websocket-accept") != std.enc.base64_str(proof, .Standard) { fail .ReadFailed }
+}
+
+pub fn Socket.close(move s: Socket) needs { std.sys.Net } {
+    let Socket { link } = move s
+    close_link(move link)
+}
+
+const TEXT: u8 = 1
+const PONG: u8 = 10
+
+priv fn write_frame(link: Link, opcode: u8, payload: [u8]) needs { host.Net } fails { host.Reason } {
+    let mask = try { std.sys.Random.bytes(4)? } catch { _ => fail .ReadFailed }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(128 | opcode)
+    if payload.len() < 126 { out.push_byte(128 | payload.len().to_u8()) }
+    else if payload.len() < 65536 {
+        out.push_byte(254)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(255)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(mask)
+    for i in 0..payload.len() { out.push_byte(payload[i] ^ mask[i % 4]) }
+    try { std.sys.Net.send(link.fd, out.view_of())? } catch { _ => fail .ReadFailed }
+}
+
+pub fn Socket.send(s: Socket, text: str) needs { host.Net } fails { host.Reason } { write_frame(s.link, TEXT, text)? }
+
+/// The next complete message.
+pub fn Socket.receive(mut s: Socket) -> str needs { host.Net } fails { host.Reason } {
+    let message = std.bytes.Bytes.new()
+    loop {
+        let head = take(mut s.link, 2)?
+        let opcode = head[0] & 15
+        let size = (head[1] & 127).to_u64()
+        if size >= 126 {
+            let extended = take(mut s.link, if size == 126 { 2 } else { 8 })?
+            size = 0
+            for b in extended { size = (size << 8) | b.to_u64() }
+        }
+        // Servers must not mask; control frames are short and unfragmented.
+        if head[1] >= 128 { fail .ReadFailed }
+        let payload = take(mut s.link, size)?
+        if opcode == 8 { fail .ReadFailed }
+        if opcode == 9 { write_frame(s.link, PONG, payload)?; continue }
+        if opcode > 2 { continue }
+        message.push_bytes(payload)
+        if head[0] >= 128 { return std.text.from_utf8_lossy(message.view_of()) }
+    }
+}
+
+/// A listener on a free loopback port.
+pub linear struct Server {
+    priv fd: std.os.Fd
+    pub port: u64
+}
+
+pub fn Server.open() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { backlog: 16 }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?.to_u64()
+    Server { fd, port }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { fd, port: _ } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// One received request awaiting its reply.
+pub linear struct Exchange {
+    priv link: Link
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+/// The next waiting request, or `None` when none is waiting or it could not be read. A body needs
+/// a `Content-Length` of at most `limit`.
+pub fn Server.next(s: Server, limit: u64) -> Option<Exchange> needs { host.Net } {
+    let accepted = try std.sys.Net.accept_nonblocking(s.fd)
+    let fd = match move accepted {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let link = Link { fd, rx: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + host.seconds(10), budget: limit + 65536, signal: .None }
+    let read = try read_request(mut link, limit)
+    match read {
+        .Ok(r) => .Some(Exchange { link, method: r.0.clone(), path: r.1.clone(), body: r.2.clone() }),
+        .Err(_) => {
+            close_link(move link)
+            .None
+        },
+    }
+}
+
+priv fn read_request(mut link: Link, limit: u64) -> (str, str, str) needs { host.Net } fails { host.Reason } {
+    let lines = take_until(mut link, "\r\n\r\n")?.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 { fail .InvalidResponse }
+    let size: u64 = 0
+    for line in lines {
+        if std.text.ascii_lower_str(line).starts_with("content-length:") {
+            size = std.num.parse_u64(doc.cut(line, 15, line.len()).trim()) ?? 0
+        }
+    }
+    if size > limit { size = 0 }
+    let body = std.text.from_utf8_lossy(take(mut link, size)?)
+    (first[0].clone(), first[1].clone(), body)
+}
+
+pub fn Exchange.reply(move e: Exchange, status: u64, kind: str, body: str) needs { host.Net } {
+    let Exchange { link, method: _, path: _, body: _ } = move e
+    let phrase = if status == 200 { "OK" } else { "Bad Request" }
+    let head = "HTTP/1.1 $status $phrase\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n"
+    if kind.len() > 0 { head.push("Content-Type: $kind\r\n") }
+    let _ = try std.sys.Net.send(link.fd, "$head\r\n$body")
+    close_link(move link)
+}

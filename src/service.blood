@@ -1,0 +1,178 @@
+/// User services through launchd or systemd: unit files Machines may own, and supervisor calls.
+namespace service
+
+@derive(Copy, Eq)
+pub enum Supervisor {
+    Launchd
+    Systemd
+}
+
+pub fn supervisor() -> Supervisor { if std.os.target() is .MacOs { .Launchd } else { .Systemd } }
+
+pub struct Spec {
+    pub label: str
+    pub program: str
+    pub args: Vec<str> = []
+    pub state_home: str = ""
+    pub search_path: Vec<str> = []
+    pub keep_alive: bool = false
+}
+
+pub struct Unit {
+    pub path: str
+    pub label: str
+    pub program: str
+    pub supervisor: Supervisor
+    pub contents: str
+    priv marker: str
+}
+
+pub fn is_service_label(s: str) -> bool { doc.is_label(s, "_.-") }
+
+/// An absolute path without control characters.
+pub fn is_safe_path(path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return false }
+    }
+    path.starts_with("/")
+}
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn unit_arg(s: str) -> str { doc.quoted(s.replace("%", "%%")) }
+
+pub fn unit(home: str, supervisor: Supervisor, spec: Spec) -> Unit {
+    let environment: Vec<(str, str)> = []
+    if spec.state_home.len() > 0 { environment.push(("XDG_STATE_HOME", spec.state_home.clone())) }
+    if spec.search_path.len() > 0 { environment.push(("PATH", std.text.join(spec.search_path, ":"))) }
+    let argv: Vec<str> = [spec.program.clone()]
+    for a in spec.args { argv.push(a.clone()) }
+    let lines: Vec<str> = []
+    let label = spec.label.clone()
+    if supervisor is .Launchd {
+        let marker = "<!-- Managed by Machines: $label -->"
+        lines.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        lines.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">")
+        lines.push(marker.clone())
+        lines.push("<plist version=\"1.0\"><dict>")
+        lines.push("  <key>Label</key><string>${xml(label)}</string>")
+        lines.push("  <key>ProgramArguments</key><array>")
+        for a in argv { lines.push("    <string>${xml(a)}</string>") }
+        lines.push("  </array>")
+        if environment.len() > 0 {
+            lines.push("  <key>EnvironmentVariables</key><dict>")
+            for (key, value) in environment { lines.push("    <key>$key</key><string>${xml(value)}</string>") }
+            lines.push("  </dict>")
+        }
+        lines.push("  <key>RunAtLoad</key><true/>")
+        lines.push("  <key>LimitLoadToSessionType</key><string>Aqua</string>")
+        if spec.keep_alive {
+            lines.push("  <key>KeepAlive</key><true/>")
+            lines.push("  <key>ThrottleInterval</key><integer>10</integer>")
+        }
+        lines.push("</dict></plist>\n")
+        return Unit {
+            path: "$home/Library/LaunchAgents/$label.plist", label, program: spec.program.clone(),
+            supervisor, contents: std.text.join(lines, "\n"), marker,
+        }
+    }
+    let marker = "# Managed by Machines: $label"
+    lines.push(marker.clone())
+    lines.push("[Unit]\nDescription=$label\n\n[Service]")
+    let quoted: Vec<str> = []
+    for a in argv { quoted.push(unit_arg(a)) }
+    // The ":" prefix disables systemd's environment-variable expansion in argv.
+    lines.push("ExecStart=:${std.text.join(quoted, " ")}")
+    for (key, value) in environment { lines.push("Environment=${unit_arg("$key=$value")}") }
+    if spec.keep_alive { lines.push("Restart=always\nRestartSec=10s") }
+    lines.push("\n[Install]\nWantedBy=default.target\n")
+    Unit {
+        path: "$home/.config/systemd/user/$label.service", label, program: spec.program.clone(),
+        supervisor, contents: std.text.join(lines, "\n"), marker,
+    }
+}
+
+priv fn refuse(u: Unit, message: str) -> exit.Failure { .Refusal("${u.label}: $message") }
+
+/// The installed unit's text, refusing a file Machines did not write.
+priv fn installed(u: Unit, mut files: plan.Files) -> Option<str> needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(before) = files.read(u.path)? else { return .None }
+    let lines = before.split("\n")
+    for i in 0..std.num.min<u64>(lines.len(), 4) {
+        if lines[i] == u.marker { return .Some(before) }
+    }
+    fail refuse(u, "the unit path already contains an unmanaged file.")
+}
+
+pub fn propose(module: str, u: Unit, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let _ = installed(u, mut files)?
+    if !host.exists(std.path.parent(u.path) ?? "/") {
+        files.note(module, u.label, "deferred", "run the install operation to create the user service directory")
+        return
+    }
+    let kind = if u.supervisor is .Launchd { "launchd" } else { "systemd" }
+    files.propose(module, u.path, u.contents, "$kind user service definition")?
+}
+
+pub fn install(home: str, u: Unit) needs { host.Os } fails { exit.Failure } {
+    let locks = host.no_locks()
+    defer locks.release()
+    locks.take(host.apply_lock(home))?
+    let files = plan.Files.new()
+    let before = installed(u, mut files)?
+    if !(before is .Some(b) && b == u.contents) {
+        try { host.make_dirs(std.path.parent(u.path) ?? "/", 493)? } catch {
+            _ => fail refuse(u, "could not create the unit directory."),
+        }
+        let expected: Option<Vec<u8>> = if before is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
+        host.write_atomic(u.path, u.contents, expected)?
+    }
+    host.print("${u.label}: unit file installed.")
+}
+
+priv fn call(supervisor: Supervisor, args: [str]) -> bool needs { host.Os } fails { exit.Failure } {
+    let tool = if supervisor is .Launchd { "launchctl" } else { "systemctl" }
+    let argv: Vec<str> = [tool.clone()]
+    if supervisor is .Systemd { argv.push("--user") }
+    for a in args { argv.push(a.clone()) }
+    let result = try { host.capture(host.Command { argv, timeout_ns: host.seconds(35) })? } catch {
+        _ => fail .Refusal("$tool could not complete the user service operation."),
+    }
+    result.code == 0
+}
+
+priv fn gui(label: str) -> str {
+    let uid = std.os.current_euid() ?? 0
+    if label.len() == 0 { "gui/$uid" } else { "gui/$uid/$label" }
+}
+
+pub fn agent_loaded(label: str) -> bool needs { host.Os } fails { exit.Failure } { call(.Launchd, ["print", gui(label)])? }
+
+pub fn Unit.active(u: Unit) -> bool needs { host.Os } fails { exit.Failure } {
+    if u.supervisor is .Launchd { return agent_loaded(u.label)? }
+    call(.Systemd, ["is-active", "--quiet", "${u.label}.service"])?
+}
+
+pub fn Unit.require_installed(u: Unit) needs { std.sys.Fs } fails { exit.Failure } {
+    let files = plan.Files.new()
+    let current = installed(u, mut files)?
+    if !(current is .Some(c) && c == u.contents) { fail refuse(u, "install or apply the reviewed unit before loading it.") }
+    if !host.is_executable(u.program) { fail refuse(u, "the configured executable is missing or cannot be executed.") }
+}
+
+pub fn Unit.load(u: Unit) needs { host.Os } fails { exit.Failure } {
+    if u.supervisor is .Launchd {
+        if !agent_loaded(u.label)? && !call(.Launchd, ["bootstrap", gui(""), u.path.clone()])? {
+            fail refuse(u, "launchd bootstrap failed. Inspect the user agent locally.")
+        }
+        return
+    }
+    if !call(.Systemd, ["daemon-reload"])? || !call(.Systemd, ["enable", "--now", "${u.label}.service"])? {
+        fail refuse(u, "systemd could not enable or start the user unit.")
+    }
+}
+
+pub fn Unit.restart(u: Unit) needs { host.Os } fails { exit.Failure } {
+    let restarted = if u.supervisor is .Launchd { call(.Launchd, ["kickstart", "-k", gui(u.label)])? }
+    else { call(.Systemd, ["restart", "${u.label}.service"])? }
+    if !restarted { fail refuse(u, "the user service restart failed.") }
+}

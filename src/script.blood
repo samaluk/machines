@@ -1,0 +1,271 @@
+/// The data subset of TypeScript configuration modules: `import type` lines, default imports of
+/// `.toml` and `.json` files, constants holding plain values, and one default export. Nothing is
+/// executed; anything computed is refused with its line.
+namespace script
+
+pub struct Unsupported { pub line: u64 }
+
+/// A default import whose file the caller reads.
+pub struct Import {
+    pub name: str
+    pub path: str
+}
+
+priv struct Reader {
+    s: str
+    at: u64
+}
+
+priv fn unsupported(r: Reader) -> Unsupported {
+    let line: u64 = 1
+    for i in 0..std.num.min<u64>(r.at, r.s.len()) {
+        if r.s.byte(i) == '\n' { line += 1 }
+    }
+    Unsupported { line }
+}
+
+priv fn peek(r: Reader) -> u8 { if r.at < r.s.len() { r.s.byte(r.at) } else { 0 } }
+
+priv fn skip_trivia(mut r: Reader) {
+    while r.at < r.s.len() {
+        let c = r.s.byte(r.at)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { r.at += 1 }
+        else if r.s.matches_at(r.at, "//") {
+            while r.at < r.s.len() && r.s.byte(r.at) != '\n' { r.at += 1 }
+        } else if r.s.matches_at(r.at, "/*") {
+            r.at = (r.s.find_from("*/", r.at + 2) ?? (r.s.len() - 2)) + 2
+        } else if r.s.matches_at(r.at, "\u{feff}") { r.at += 3 }
+        else { return }
+    }
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '$' }
+
+/// The identifier or keyword at the cursor, or empty.
+priv fn word(mut r: Reader) -> str {
+    skip_trivia(mut r)
+    let start = r.at
+    while r.at < r.s.len() && is_word(r.s.byte(r.at)) { r.at += 1 }
+    doc.cut(r.s, start, r.at)
+}
+
+priv fn eat(mut r: Reader, token: str) -> bool {
+    skip_trivia(mut r)
+    if !r.s.matches_at(r.at, token) { return false }
+    r.at += token.len()
+    true
+}
+
+priv fn expect(mut r: Reader, token: str) fails { Unsupported } {
+    if !eat(mut r, token) { fail unsupported(r) }
+}
+
+priv fn hex_digits(mut r: Reader, count: u64) -> u32 fails { Unsupported } {
+    let code: u32 = 0
+    for _ in 0..count {
+        let .Some(d) = std.enc.hex_nibble(peek(r)) else { fail unsupported(r) }
+        code = code * 16 + d.to_u32()
+        r.at += 1
+    }
+    code
+}
+
+priv fn string(mut r: Reader) -> str fails { Unsupported } {
+    skip_trivia(mut r)
+    let quote = peek(r)
+    if quote != '"' && quote != '\'' && quote != '`' { fail unsupported(r) }
+    r.at += 1
+    let out = ""
+    let from = r.at
+    loop {
+        if r.at >= r.s.len() { fail unsupported(r) }
+        let c = r.s.byte(r.at)
+        if c == quote { break }
+        if (c == '\n' && quote != '`') || (quote == '`' && r.s.matches_at(r.at, "$${")) { fail unsupported(r) }
+        if c != '\\' { r.at += 1; continue }
+        out.push(r.s[from..r.at])
+        r.at += 1
+        let e = peek(r)
+        r.at += 1
+        if e == 'n' { out.push("\n") }
+        else if e == 't' { out.push("\t") }
+        else if e == 'r' { out.push("\r") }
+        else if e == 'b' { out.push("\x08") }
+        else if e == 'f' { out.push("\x0c") }
+        else if e == 'v' { out.push("\x0b") }
+        else if e == 'x' { out.push_scalar(hex_digits(mut r, 2)?) }
+        else if e == 'u' {
+            let code = hex_digits(mut r, 4)?
+            if code >= 55296 && code < 56320 && r.s.matches_at(r.at, "\\u") {
+                r.at += 2
+                let low = hex_digits(mut r, 4)?
+                if low < 56320 || low >= 57344 { fail unsupported(r) }
+                code = 65536 + ((code - 55296) << 10) + (low - 56320)
+            }
+            if code >= 55296 && code < 57344 { fail unsupported(r) }
+            out.push_scalar(code)
+        } else if e == '\\' || e == '\'' || e == '"' || e == '`' || e == '/' || e == '$' { out.push_byte(e) }
+        else if e != '\n' { fail unsupported(r) }
+        from = r.at
+    }
+    out.push(r.s[from..r.at])
+    r.at += 1
+    out
+}
+
+priv fn number(mut r: Reader) -> doc.Value fails { Unsupported } {
+    let start = r.at
+    if peek(r) == '-' { r.at += 1 }
+    while is_word(peek(r)) || peek(r) == '.' || ((peek(r) == '+' || peek(r) == '-') && (r.s.byte(r.at - 1) == 'e' || r.s.byte(r.at - 1) == 'E')) { r.at += 1 }
+    let text = doc.cut(r.s, start, r.at).replace("_", "")
+    if (try std.num.parse_i64(text)).ok() is .Some(n) { return .Int(n) }
+    let .Some(f) = (try std.num.parse_f64(text)).ok() else { fail unsupported(r) }
+    .Float(f)
+}
+
+priv fn object(mut r: Reader, known: Vec<doc.Member>) -> doc.Value fails { Unsupported } {
+    let out: doc.Value = .Object([])
+    expect(mut r, "{")?
+    while !eat(mut r, "}") {
+        skip_trivia(mut r)
+        let c = peek(r)
+        let key = if c == '"' || c == '\'' { string(mut r)? } else { word(mut r) }
+        if key.len() == 0 { fail unsupported(r) }
+        if eat(mut r, ":") {
+            let value = expression(mut r, known)?
+            out = doc.put(move out, [.Key(key)], value)
+        } else {
+            // `{ name }` takes the constant of that name.
+            let .Some(at) = known.find_index({ k => k.key == key }) else { fail unsupported(r) }
+            out = doc.put(move out, [.Key(key)], known[at].value)
+        }
+        if !eat(mut r, ",") {
+            expect(mut r, "}")?
+            break
+        }
+    }
+    out
+}
+
+/// `satisfies T`, `as T` and `as const`, which don't change the value.
+priv fn skip_assertions(mut r: Reader) fails { Unsupported } {
+    loop {
+        let before = r.at
+        let keyword = word(mut r)
+        if keyword != "satisfies" && keyword != "as" {
+            r.at = before
+            return
+        }
+        loop {
+            if word(mut r).len() == 0 { fail unsupported(r) }
+            if !eat(mut r, ".") { break }
+        }
+    }
+}
+
+priv fn expression(mut r: Reader, known: Vec<doc.Member>) -> doc.Value fails { Unsupported } {
+    skip_trivia(mut r)
+    let c = peek(r)
+    let value: doc.Value = .Null
+    if c == '{' { value = object(mut r, known)? }
+    else if c == '[' {
+        r.at += 1
+        let items: Vec<doc.Value> = []
+        while !eat(mut r, "]") {
+            items.push(expression(mut r, known)?)
+            if !eat(mut r, ",") {
+                expect(mut r, "]")?
+                break
+            }
+        }
+        value = .List(items)
+    } else if c == '(' {
+        r.at += 1
+        value = expression(mut r, known)?
+        expect(mut r, ")")?
+    } else if c == '"' || c == '\'' || c == '`' { value = .Str(string(mut r)?) }
+    else if c == '-' || std.text.is_ascii_digit(c) { value = number(mut r)? }
+    else {
+        let name = word(mut r)
+        if name == "true" { value = .Bool(true) }
+        else if name == "false" { value = .Bool(false) }
+        else if name != "null" {
+            let .Some(at) = known.find_index({ k => k.key == name }) else { fail unsupported(r) }
+            value = known[at].value.clone()
+        }
+    }
+    skip_assertions(mut r)?
+    value
+}
+
+/// `with { type: "toml" }` after an import.
+priv fn skip_attributes(mut r: Reader) fails { Unsupported } {
+    let before = r.at
+    let keyword = word(mut r)
+    if keyword == "with" || keyword == "assert" { let _ = object(mut r, [])? } else { r.at = before }
+}
+
+/// Reads one import; `None` for type-only imports.
+priv fn import(mut r: Reader) -> Option<Import> fails { Unsupported } {
+    let name = word(mut r)
+    let type_only = false
+    if name == "type" {
+        let before = r.at
+        let next = word(mut r)
+        type_only = next != "from" || word(mut r) == "from"
+        r.at = before
+    }
+    if type_only {
+        while r.at < r.s.len() && peek(r) != '"' && peek(r) != '\'' && peek(r) != ';' { r.at += 1 }
+        let _ = string(mut r)?
+        skip_attributes(mut r)?
+        return .None
+    }
+    if name.len() == 0 || word(mut r) != "from" { fail unsupported(r) }
+    let path = string(mut r)?
+    skip_attributes(mut r)?
+    let relative = path.starts_with("./") || path.starts_with("../") || path.starts_with("/")
+    if !relative || !(path.ends_with(".toml") || path.ends_with(".json")) { fail unsupported(r) }
+    .Some(Import { name, path })
+}
+
+/// The data files a module imports.
+pub fn imports(source: str) -> Vec<Import> fails { Unsupported } {
+    let r = Reader { s: source.clone(), at: 0 }
+    let out: Vec<Import> = []
+    loop {
+        let before = r.at
+        if word(mut r) != "import" {
+            r.at = before
+            return out
+        }
+        if import(mut r)? is .Some(found) { out.push(found.clone()) }
+        let _ = eat(mut r, ";")
+    }
+}
+
+/// The module's default export, with `known` holding its imported values.
+pub fn evaluate(source: str, move known: Vec<doc.Member>) -> doc.Value fails { Unsupported } {
+    let r = Reader { s: source.clone(), at: 0 }
+    let result: Option<doc.Value> = .None
+    loop {
+        skip_trivia(mut r)
+        if r.at >= r.s.len() { break }
+        let keyword = word(mut r)
+        if keyword == "import" { let _ = import(mut r)? }
+        else if keyword == "const" {
+            let name = word(mut r)
+            if eat(mut r, ":") {
+                while word(mut r).len() > 0 && eat(mut r, ".") {}
+            }
+            expect(mut r, "=")?
+            let value = expression(mut r, known)?
+            known.push(doc.Member { key: name, value })
+        } else if keyword == "export" && word(mut r) == "default" && result is .None {
+            result = .Some(expression(mut r, known)?)
+        } else { fail unsupported(r) }
+        let _ = eat(mut r, ";")
+    }
+    let .Some(value) = result else { fail unsupported(r) }
+    value
+}

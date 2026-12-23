@@ -1,0 +1,198 @@
+/// Editor behavior carried over from the TypeScript suite.
+namespace doc
+
+priv fn refusal_of(r: Result<str, exit.Failure>) -> str {
+    match r {
+        .Ok(_) => "accepted",
+        .Err(e) => e.message(),
+    }
+}
+
+test "JSON edits match a full two-space re-serialization" {
+    assert edit_json("{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"x\",\n      \"args\": [\n        \"a\"\n      ]\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\"\n}\n", [set(["mcpServers", "executor-lab"], .Object([member("url", text("https://e/mcp?connection=w")), member("type", text("http"))])), set(["mcpServers", "unrelated", "command"], text("y")), set(["added", "nested", "deep"], .List([.Int(1), .Int(2)]))])? == "{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n"
+    assert edit_json("{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n", [delete(["absent"])])? == "{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n"
+}
+
+test "JSON members are created inside empty objects" {
+    assert edit_json("{}\n", [set(["mcpServers", "executor-lab", "url"], text("u"))])? == "{\n  \"mcpServers\": {\n    \"executor-lab\": {\n      \"url\": \"u\"\n    }\n  }\n}\n"
+    assert edit_json("{\n  \"mcpServers\": {}\n}\n", [set(["mcpServers", "a"], .Object([member("url", text("u"))]))])? == "{\n  \"mcpServers\": {\n    \"a\": {\n      \"url\": \"u\"\n    }\n  }\n}\n"
+}
+
+test "JSON array members are edited in place" {
+    assert edit_json("{\n    \"models\": [\n        {\"slug\": \"a\", \"context_window\": 800000, \"base_instructions\": \"keep\\nme\"},\n        {\"slug\": \"b\"}\n    ]\n}", [Edit { path: [.Key("models"), .Index(0), .Key("context_window")], value: .Some(.Int(500000)) }, Edit { path: [.Key("models"), .Index(1), .Key("context_window")], value: .Some(.Int(1)) }])? == "{\n    \"models\": [\n        {\"slug\": \"a\", \"context_window\": 500000, \"base_instructions\": \"keep\\nme\"},\n        {\"slug\": \"b\", \"context_window\": 1}\n    ]\n}"
+}
+
+test "compact JSON stays compact and CRLF is preserved" {
+    assert edit_json("{\"a\":1,\"b\":{\"c\":2}}", [set(["b", "d"], .List([.Int(1)])), delete(["a"])])? == "{\"b\":{\"c\":2,\"d\":[1]}}"
+    assert edit_json("{\r\n  \"a\": 1\r\n}\r\n", [set(["b"], .Object([member("c", .Bool(true))]))])? == "{\r\n  \"a\": 1,\r\n  \"b\": {\r\n    \"c\": true\r\n  }\r\n}\r\n"
+}
+
+test "removed JSON members take only their own comma" {
+    assert edit_json("{\n  \"servers\": {\n    \"a\": 1,\n    \"b\": {\n      \"url\": \"x\"\n    },\n    \"c\": 3\n  }\n}\n", [delete(["servers", "a"])])? == "{\n  \"servers\": {\n    \"b\": {\n      \"url\": \"x\"\n    },\n    \"c\": 3\n  }\n}\n"
+    assert edit_json("{\n  \"servers\": {\n    \"a\": 1,\n    \"b\": {\n      \"url\": \"x\"\n    },\n    \"c\": 3\n  }\n}\n", [delete(["servers", "b"])])? == "{\n  \"servers\": {\n    \"a\": 1,\n    \"c\": 3\n  }\n}\n"
+    assert edit_json("{\n  \"servers\": {\n    \"a\": 1,\n    \"b\": {\n      \"url\": \"x\"\n    },\n    \"c\": 3\n  }\n}\n", [delete(["servers", "c"])])? == "{\n  \"servers\": {\n    \"a\": 1,\n    \"b\": {\n      \"url\": \"x\"\n    }\n  }\n}\n"
+    assert edit_json("{\n  \"servers\": {\n    \"a\": 1\n  }\n}\n", [delete(["servers", "a"])])? == "{\n  \"servers\": {}\n}\n"
+}
+
+test "JSON edits fail closed" {
+    assert refusal_of(try edit_json("{\"a\": 1,}", [set(["a"], .Int(2))])).contains("could not be parsed")
+    assert refusal_of(try edit_json("{\"a\": 1, \"a\": 2}", [set(["a"], .Int(3))])).contains("Duplicate JSON key")
+    assert refusal_of(try edit_json("{\"a\": [1]}", [set(["a", "b"], .Int(3))])).contains("not a JSON object")
+    assert refusal_of(try edit_json("[]", [set(["a"], .Int(3))])).contains("not a JSON object")
+}
+
+test "TOML values are replaced in place" {
+    assert edit_toml("# Local comment\nmodel = \"studio/old\" # chosen locally\nmodel_reasoning_effort = 'medium'\n\n[agents]\nmax_depth = 3 # CPA owns this\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n", [set(["model"], text("studio/new")), set(["agents", "max_depth"], .Int(3)), set(["model_reasoning_effort"], text("high"))])? == "# Local comment\nmodel = \"studio/new\" # chosen locally\nmodel_reasoning_effort = \"high\"\n\n[agents]\nmax_depth = 3 # CPA owns this\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n"
+}
+
+test "unchanged TOML values leave the text byte-identical" {
+    assert edit_toml("# Local comment\nmodel = \"studio/old\" # chosen locally\nmodel_reasoning_effort = 'medium'\n\n[agents]\nmax_depth = 3 # CPA owns this\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n", [set(["model"], text("studio/old")), set(["agents", "max_depth"], .Int(3)), delete(["absent", "table"])])? == "# Local comment\nmodel = \"studio/old\" # chosen locally\nmodel_reasoning_effort = 'medium'\n\n[agents]\nmax_depth = 3 # CPA owns this\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n"
+}
+
+test "new TOML keys follow the last assignment of their table" {
+    assert edit_toml("# Local comment\nmodel = \"studio/old\" # chosen locally\nmodel_reasoning_effort = 'medium'\n\n[agents]\nmax_depth = 3 # CPA owns this\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n", [set(["agents", "default_subagent_model"], text("studio/child")), set(["web_search"], text("disabled"))])? == "# Local comment\nmodel = \"studio/old\" # chosen locally\nmodel_reasoning_effort = 'medium'\nweb_search = \"disabled\"\n\n[agents]\nmax_depth = 3 # CPA owns this\ndefault_subagent_model = \"studio/child\"\n\n[model_providers.local]\nexperimental_bearer_token = \"fixture-only\"\nheaders = { \"X-Fixture\" = \"1\", nested = { a = [1, 2] } }\n\n[[profiles.list]]\nname = \"first\"\n\n[projects.\"/local/project\"]\ntrust_level = \"trusted\"\nnotes = \"\"\"\nmulti-line with [brackets] and key = \"value\"\n\"\"\"\n"
+}
+
+test "a missing TOML table goes beside relatives, before subtables or last" {
+    assert edit_toml("model = \"m\"\n\n[mcp_servers.node]\ncommand = \"n\"\n\n[features]\napps = false\n", [set(["mcp_servers", "executor-lab", "url"], text("https://e/mcp"))])? == "model = \"m\"\n\n[mcp_servers.node]\ncommand = \"n\"\n\n[mcp_servers.executor-lab]\nurl = \"https://e/mcp\"\n\n[features]\napps = false\n"
+    assert edit_toml("model = \"m\"\n[agents.sub]\nk = 1\n", [set(["agents", "default"], text("x"))])? == "model = \"m\"\n[agents]\ndefault = \"x\"\n\n[agents.sub]\nk = 1\n"
+    assert edit_toml("model = \"m\"\n", [set(["agents", "a"], text("x")), set(["agents", "b"], text("low"))])? == "model = \"m\"\n\n[agents]\na = \"x\"\nb = \"low\"\n"
+    assert edit_toml("", [set(["features", "apps"], .Bool(false))])? == "[features]\napps = false\n"
+    assert edit_toml("model = \"m\"", [set(["features", "apps"], .Bool(false))])? == "model = \"m\"\n\n[features]\napps = false\n"
+}
+
+test "root TOML keys go after the last root assignment or on top" {
+    assert edit_toml("[features]\na = true\n", [set(["model"], text("m"))])? == "model = \"m\"\n\n[features]\na = true\n"
+    assert edit_toml("# header comment\n[features]\na = true\n", [set(["model"], text("m"))])? == "model = \"m\"\n# header comment\n[features]\na = true\n"
+    assert edit_toml("", [set(["model"], text("m"))])? == "model = \"m\"\n"
+}
+
+test "TOML edits preserve CRLF" {
+    assert edit_toml("model = \"old\"\r\n\r\n[agents]\r\nmax_depth = 2\r\n", [set(["model"], text("new")), set(["agents", "default"], text("x")), set(["features", "apps"], .Bool(false))])? == "model = \"new\"\r\n\r\n[agents]\r\nmax_depth = 2\r\ndefault = \"x\"\r\n\r\n[features]\r\napps = false\r\n"
+}
+
+test "dotted TOML keys join existing dotted definitions" {
+    assert edit_toml("agents.max_depth = 3\nmodel = \"old\"\n", [set(["agents", "default"], text("x"))])? == "agents.max_depth = 3\nagents.default = \"x\"\nmodel = \"old\"\n"
+    assert edit_toml("[mcp_servers]\nnode.command = \"n\"\n", [set(["mcp_servers", "node", "url"], text("u"))])? == "[mcp_servers]\nnode.command = \"n\"\nnode.url = \"u\"\n"
+}
+
+test "TOML keys are quoted when needed and strings escaped" {
+    assert edit_toml("", [set(["model"], text("a \"quoted\" \\ value\n")), set(["projects", "/x y"], .List([.Int(1), text("two")]))])? == "model = \"a \\\"quoted\\\" \\\\ value\\n\"\n\n[projects]\n\"/x y\" = [1, \"two\"]\n"
+}
+
+test "owned TOML tables are removed and neighbouring comments kept" {
+    assert edit_toml("model = \"m\"\n\n[mcp_servers.executor-studio]\nurl = \"p\"\nenabled = true\n\n[mcp_servers.executor-studio.env]\nA = \"1\"\n\n# describes node\n[mcp_servers.node]\ncommand = \"n\"\n", [delete(["mcp_servers", "executor-studio"])])? == "model = \"m\"\n\n# describes node\n[mcp_servers.node]\ncommand = \"n\"\n"
+    assert edit_toml("model = \"m\"\n\n[mcp_servers.a]\nurl = \"x\"\n", [delete(["mcp_servers", "a"])])? == "model = \"m\"\n"
+    assert edit_toml("[mcp_servers]\na = { url = \"x\" }\nb.url = \"y\"\nc = 1\n", [delete(["mcp_servers", "a"]), delete(["mcp_servers", "b"])])? == "[mcp_servers]\nc = 1\n"
+    assert edit_toml("model = \"m\"\nweb_search = \"live\"\n", [delete(["web_search"])])? == "model = \"m\"\n"
+}
+
+test "TOML edits fail closed on layouts they do not own" {
+    assert refusal_of(try edit_toml("agents = { max_depth = 3 }\n", [set(["agents", "default"], text("x"))])).contains("defined inline")
+    assert refusal_of(try edit_toml("agents = { max_depth = 3 }\n", [set(["agents", "max_depth"], .Int(4))])).contains("defined inline")
+    assert refusal_of(try edit_toml("[[agents]]\nmax_depth = 3\n", [set(["agents", "max_depth"], .Int(4))])).contains("array of tables")
+    assert refusal_of(try edit_toml("[mcp_servers]\na = { url = \"x\", env = { k = 1 } }\n", [delete(["mcp_servers", "a", "env"])])).contains("inline table")
+    assert refusal_of(try edit_toml("not toml = = 1\n", [set(["model"], text("x"))])).contains("could not be parsed")
+    assert refusal_of(try edit_toml("model = \"x\"\n", [set(["model", "inner"], text("x"))])).contains("defined inline")
+}
+
+test "managed blocks are created, appended and replaced" {
+    let m = mise_markers("machines-cli-auth")
+    let (b, e) = (m.begin.clone(), m.end.clone())
+    assert write_block("", m, "line one\nline two\n")? == "$b\nline one\nline two\n$e\n"
+    assert write_block("# Title\n\nUser text.", m, "body\n")? == "# Title\n\nUser text.\n$b\nbody\n$e\n"
+    let around = "Before\n$b\nold\n$e\nAfter\n"
+    assert write_block(around, m, "new\nlines")? == "Before\n$b\nnew\nlines\n$e\nAfter\n"
+    assert write_block(around, m, "old\n")? == around
+}
+
+test "managed blocks take over reworded markers and keep CRLF" {
+    let m = mise_markers("machines-cli-auth")
+    let legacy = "${m.prefix} older wording\r\nold\r\n${m.end}\r\n"
+    assert write_block(legacy, m, "new\n")? == "${m.begin}\r\nnew\r\n${m.end}\r\n"
+    assert write_block("A\n", html_markers("x"), "b\n")? == "A\n<!-- BEGIN x -->\nb\n<!-- END x -->\n"
+}
+
+test "managed blocks refuse repeated or incomplete markers" {
+    let m = mise_markers("machines-cli-auth")
+    let (b, e) = (m.begin.clone(), m.end.clone())
+    assert refusal_of(try write_block("$b\nbody\n", m, "x")).contains("incomplete or repeated")
+    assert refusal_of(try write_block("$e\n$b\n", m, "x")).contains("incomplete or repeated")
+    assert refusal_of(try write_block("$b\n$e\n$b\n$e\n", m, "x")).contains("incomplete or repeated")
+}
+
+test "numbers are written the way JavaScript writes them" {
+    let cases: Vec<(f64, str)> = [
+        (0.5, "0.5"), (100.0, "100"), (1.5e21, "1.5e+21"), (1.0e20, "100000000000000000000"),
+        (0.000001, "0.000001"), (0.0000001, "1e-7"), (-2.25, "-2.25"), (123456.789, "123456.789"), (0.1, "0.1"),
+    ]
+    for (x, want) in cases { assert number_text(x) == want }
+}
+
+priv const NAMES: [str; 5] = ["alpha", "beta", "x y", "a.b", "node"]
+
+/// A document whose every line the edit does not own is a comment or an unrelated assignment.
+priv fn draw_toml(mut t: std.Tape) -> str {
+    let out = ""
+    let eol = if t.bool() { "\n" } else { "\r\n" }
+    if t.bool() { out.push("# head $eol") }
+    if t.bool() { out.push("root = 1 # keep$eol") }
+    let used: Vec<u64> = []
+    for _ in 0..t.pick(4) {
+        let name = t.pick(5)
+        if used.contains(name) { continue }
+        used.push(name)
+        out.push("$eol[${toml_segment(NAMES[name])}]$eol")
+        for k in 0..t.pick(4) {
+            if t.bool() { out.push("  # note $k$eol") }
+            out.push("k$k = '${t.pick(3)}' # c$k$eol")
+        }
+        if t.bool() { out.push("$eol") }
+    }
+    out
+}
+
+test "TOML edits keep every unowned line, reach the intended document and are idempotent" {
+    verify.property(seed: 18, trials: 400) { mut t =>
+        let source = draw_toml(mut t)
+        let table = NAMES[t.pick(5)].clone()
+        let key = "k${t.pick(5)}"
+        let edit = if t.pick(3) == 0 { delete([table, key.clone()]) } else { set([table, key.clone()], text("new")) }
+        let edits: Vec<Edit> = [edit]
+        let after = edit_toml(source, edits) ?? "refused"
+        let kept = true
+        for line in source.lines() {
+            if line.trim().len() > 0 && !line.starts_with(key) { kept = kept && after.contains(line) }
+        }
+        let found = (parse_toml(after) ?? .Null).at(edits[0].path)
+        let reached = match edits[0].value {
+            .Some(want) => found is .Some(v) && v.same(want),
+            .None => found is .None,
+        }
+        kept && reached && (edit_toml(after, edits) ?? "refused") == after
+    }
+}
+
+test "JSON edits equal re-serialization of the edited document" {
+    verify.property(seed: 81, trials: 400) { mut t =>
+        let doc: Value = .Object([])
+        for _ in 0..t.pick(6) {
+            let path: Vec<Seg> = keys([NAMES[t.pick(5)], NAMES[t.pick(5)]])
+            doc = put(move doc, path, if t.bool() { .Int(t.pick(9).to_i64()) } else { texts(["a", "b"]) })
+        }
+        let source = "${doc.json()}\n"
+        let path: Vec<Seg> = keys([NAMES[t.pick(5)], NAMES[t.pick(5)]])
+        let edit = if t.bool() { Edit { path: path.clone(), value: .None } } else { Edit { path: path.clone(), value: .Some(text("v")) } }
+        let want = if edit.value is .Some(v) { put(doc.clone(), path, v) } else { without(doc.clone(), path) }
+        (edit_json(source, [edit]) ?? "refused") == "${want.json()}\n"
+    }
+}
+
+test "names are ASCII and integers survive other JSON tools" {
+    assert is_slug("a-b1", "-") && !is_slug("a_b", "-") && !is_slug("cödex", "-") && !is_slug("a😀", "-")
+    assert is_label("A.b", ".") && !is_label("aé", ".") && !is_label("", ".")
+    assert integer(.Int(9007199254740991), "")? == 9007199254740991 && integer(.Float(3.0), "")? == 3
+    assert (try integer(.Int(9007199254740992), "")) is .Err(_)
+    assert (try integer(.Float(1e300), "")) is .Err(_)
+    assert (try integer(.Float(0.5), "")) is .Err(_)
+}

@@ -1,0 +1,374 @@
+/// The document model shared by JSON, TOML and module options, with JavaScript's number text so
+/// rewritten values keep the bytes earlier releases produced.
+namespace doc
+
+pub struct Member {
+    pub key: str
+    pub value: Value
+}
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    List(Vec<Value>)
+    Object(Vec<Member>)
+}
+
+@derive(Eq)
+pub enum Seg {
+    Key(str)
+    Index(u64)
+}
+
+/// One owned change: a value to set, or `None` to delete the member.
+pub struct Edit {
+    pub path: Vec<Seg>
+    pub value: Option<Value>
+}
+
+pub fn keys(names: [str]) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for name in names { out.push(.Key(name.clone())) }
+    out
+}
+
+pub fn set(names: [str], move value: Value) -> Edit { Edit { path: keys(names), value: .Some(value) } }
+pub fn delete(names: [str]) -> Edit { Edit { path: keys(names), value: .None } }
+
+pub fn member(key: str, move value: Value) -> Member { Member { key: key.clone(), value } }
+pub fn text(s: str) -> Value { .Str(s.clone()) }
+pub fn opt_text(s: Option<str>) -> Value { if s is .Some(t) { .Str(t.clone()) } else { .Null } }
+pub fn count(n: u64) -> Value { .Int(n.to_i64()) }
+
+pub fn texts(items: [str]) -> Value {
+    let out: Vec<Value> = []
+    for item in items { out.push(text(item)) }
+    .List(out)
+}
+
+pub fn path_text(path: [Seg]) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        if i > 0 { out.push(".") }
+        match path[i] {
+            .Key(k) => out.push(k),
+            .Index(n) => out.push("$n"),
+        }
+    }
+    out
+}
+
+pub fn Value.get(v: Value, key: str) -> Option<view Value> {
+    let .Object(members) = v else { return .None }
+    for i in 0..members.len() {
+        if members[i].key == key { return .Some(members[i].value) }
+    }
+    .None
+}
+
+pub fn Value.has(v: Value, key: str) -> bool { v.get(key) is .Some(_) }
+
+pub fn Value.at(v: Value, path: [Seg]) -> Option<view Value> {
+    if path.len() == 0 { return .Some(v) }
+    match path[0] {
+        .Key(k) => {
+            let .Some(next) = v.get(k) else { return .None }
+            next.at(path[1..])
+        },
+        .Index(i) => {
+            let .List(items) = v else { return .None }
+            if i >= items.len() { return .None }
+            items[i].at(path[1..])
+        },
+    }
+}
+
+pub fn Value.str_at(v: Value, key: str) -> Option<str> {
+    if v.get(key) is .Some(found) && found is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+/// JavaScript truthiness, which native settings files are read with.
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Float(f) => f != 0.0 && !f.is_nan(),
+        .Str(s) => s.len() > 0,
+        .List(_) | .Object(_) => true,
+    }
+}
+
+pub fn Value.same(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Str(x) => b is .Str(y) && x == y,
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            .Float(y) => x.to_f64() == y,
+            _ => false,
+        },
+        .Float(x) => match b {
+            .Int(y) => x == y.to_f64(),
+            .Float(y) => x == y || (x.is_nan() && y.is_nan()),
+            _ => false,
+        },
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !xs[i].same(ys[i]) { return false }
+            }
+            true
+        },
+        .Object(xs) => {
+            let .Object(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for x in xs {
+                let .Some(y) = b.get(x.key) else { return false }
+                if !x.value.same(y) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// The document after setting `path`, creating missing containers.
+pub fn put(move node: Value, path: [Seg], value: Value) -> Value {
+    if path.len() == 0 { return value.clone() }
+    match path[0] {
+        .Key(k) => {
+            let members: Vec<Member> = match move node {
+                .Object(existing) => existing,
+                _ => [],
+            }
+            if members.find_index({ m => m.key == k }) is .Some(i) {
+                let old = std.mem.replace(mut members[i].value, .Null)
+                members[i].value = put(move old, path[1..], value)
+            } else {
+                members.push(member(k, put(.Null, path[1..], value)))
+            }
+            .Object(members)
+        },
+        .Index(i) => match move node {
+            .List(items) => {
+                if i < items.len() {
+                    let old = std.mem.replace(mut items[i], .Null)
+                    items[i] = put(move old, path[1..], value)
+                }
+                .List(items)
+            },
+            other => other,
+        },
+    }
+}
+
+/// The document without the member at `path`; absent paths change nothing.
+pub fn without(move node: Value, path: [Seg]) -> Value {
+    if path.len() == 0 { return node }
+    match path[0] {
+        .Key(k) => match move node {
+            .Object(members) => {
+                if members.find_index({ m => m.key == k }) is .Some(i) {
+                    if path.len() == 1 {
+                        let _ = try members.remove(i)
+                    } else {
+                        let old = std.mem.replace(mut members[i].value, .Null)
+                        members[i].value = without(move old, path[1..])
+                    }
+                }
+                .Object(members)
+            },
+            other => other,
+        },
+        .Index(i) => match move node {
+            .List(items) => {
+                if i < items.len() {
+                    let old = std.mem.replace(mut items[i], .Null)
+                    items[i] = without(move old, path[1..])
+                }
+                .List(items)
+            },
+            other => other,
+        },
+    }
+}
+
+/// Drop empty tables, which removing a table's last entry may or may not leave behind.
+pub fn pruned(v: Value) -> Value {
+    match v {
+        .List(items) => {
+            let out: Vec<Value> = []
+            for item in items { out.push(pruned(item)) }
+            .List(out)
+        },
+        .Object(members) => {
+            let out: Vec<Member> = []
+            for m in members {
+                let value = pruned(m.value)
+                if value is .Object(inner) && inner.len() == 0 { continue }
+                out.push(Member { key: m.key.clone(), value })
+            }
+            .Object(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// An owned copy of a byte range.
+pub fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+pub fn line_ending(s: str) -> str { if s.contains("\r\n") { "\r\n" } else { "\n" } }
+
+/// `Number.prototype.toString`: shortest digits, exponents outside 1e-7..1e21.
+pub fn number_text(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let negative = raw.starts_with("-")
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let bytes: [u8] = raw
+    let i: u64 = if negative { 1 } else { 0 }
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 'e' || c == 'E' {
+            let from: u64 = if bytes[i + 1] == '+' { i + 2 } else { i + 1 }
+            exponent = std.num.parse_i64(raw[from..]) ?? 0
+            break
+        }
+        if c == '.' { seen_point = true }
+        else {
+            digits.push_byte(c & 127)
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    let end = digits.len()
+    while end > lead + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let d: str = digits[lead..end]
+    let n = point + exponent - lead.to_i64()
+    let k = d.len().to_i64()
+    let out = if negative { "-" } else { "" }
+    if k <= n && n <= 21 {
+        out.push(d)
+        out.push(std.text.repeat("0", (n - k).to_u64()))
+    } else if 0 < n && n <= 21 {
+        out.push(d[..n.to_u64()])
+        out.push(".")
+        out.push(d[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - n).to_u64()))
+        out.push(d)
+    } else {
+        out.push(d[..1])
+        if k > 1 {
+            out.push(".")
+            out.push(d[1..])
+        }
+        out.push(if n > 0 { "e+" } else { "e-" })
+        let e = if n > 0 { n - 1 } else { 1 - n }
+        out.push("$e")
+    }
+    out
+}
+
+/// `JSON.stringify` of a string.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            8u8 => out.push("\\b"),
+            9u8 => out.push("\\t"),
+            10u8 => out.push("\\n"),
+            12u8 => out.push("\\f"),
+            13u8 => out.push("\\r"),
+            _ => {
+                out.push("\\u00")
+                out.push_byte(std.enc.hex_digit_lower((c >> 4).to_u64()) & 127)
+                out.push_byte(std.enc.hex_digit_lower((c & 15).to_u64()) & 127)
+            },
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}
+
+/// How nested values are laid out: `JSON.stringify` with an indent unit, compact, or Python's
+/// `json.dumps` separators.
+pub struct Layout {
+    pub unit: str = ""
+    pub eol: str = "\n"
+    pub comma: str = ","
+    pub colon: str = ":"
+}
+
+pub fn pretty() -> Layout { Layout { unit: "  ", colon: ": " } }
+
+priv fn break_line(mut out: str, layout: Layout, indent: str, depth: u64) {
+    if layout.unit.len() == 0 { return }
+    out.push(layout.eol)
+    out.push(indent)
+    for _ in 0..depth { out.push(layout.unit) }
+}
+
+priv fn write_value(mut out: str, v: Value, layout: Layout, indent: str, depth: u64) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push("$n"),
+        .Float(f) => out.push(if f.is_nan() || f.is_infinite() { "null" } else { number_text(f) }),
+        .Str(s) => out.push(quoted(s)),
+        .List(items) => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(layout.comma) }
+                break_line(mut out, layout, indent, depth + 1)
+                write_value(mut out, items[i], layout, indent, depth + 1)
+            }
+            break_line(mut out, layout, indent, depth)
+            out.push("]")
+        },
+        .Object(members) => {
+            if members.len() == 0 { out.push("{}"); return }
+            out.push("{")
+            for i in 0..members.len() {
+                if i > 0 { out.push(layout.comma) }
+                break_line(mut out, layout, indent, depth + 1)
+                out.push(quoted(members[i].key))
+                out.push(layout.colon)
+                write_value(mut out, members[i].value, layout, indent, depth + 1)
+            }
+            break_line(mut out, layout, indent, depth)
+            out.push("}")
+        },
+    }
+}
+
+/// `indent` prefixes every line after the first.
+pub fn Value.render(v: Value, layout: Layout, indent: str) -> str {
+    let out = ""
+    write_value(mut out, v, layout, indent, 0)
+    out
+}
+
+pub fn Value.json(v: Value) -> str { v.render(pretty(), "") }
+pub fn Value.compact(v: Value) -> str { v.render(Layout {}, "") }

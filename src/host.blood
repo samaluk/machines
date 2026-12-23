@@ -1,0 +1,457 @@
+/// Files, locks and child processes, with the safety rules every module relies on.
+namespace host
+
+/// What a command may touch on this machine.
+pub bundle host.Os = {
+    std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio,
+    std.sys.Clock.Live, std.sys.Signals.Live, std.os.Libc,
+}
+
+/// What talking to local services and to peers needs.
+pub bundle host.Net = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc,
+    std.tasks.PoolTasks,
+}
+
+pub const MAX_FILE: u64 = 16777216
+const PERMISSIONS: u32 = 4095
+const PRIVATE_FILE: u32 = 384
+const PRIVATE_DIR: u32 = 448
+const SECOND: u64 = 1000000000
+
+pub fn seconds(n: u64) -> u64 { n * SECOND }
+
+pub fn print(line: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe("$line\n") ?? false
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+/// `path` with every link followed, or `None` when nothing is there.
+pub fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    // `resolve` alone accepts missing components.
+    if exists(path) { (try std.sys.Fs.resolve(path)).ok() } else { .None }
+}
+
+/// Whether anything, including a dangling link, is at `path`; `None` when it can't be told.
+pub fn present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Some(false) } else { .None },
+    }
+}
+
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (st.mode.to_u32() & 73) != 0
+}
+
+/// Whether the current user owns what is at `path`, without following a final link.
+pub fn owned_by_user(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { fd.fstat()? } catch { std.os.Errno { .. } => return false }
+    std.os.current_euid() is .Some(uid) && std.sys.stat_uid(st) == uid
+}
+
+/// A regular file's contents and permission bits.
+pub struct FileState {
+    pub bytes: Vec<u8>
+    pub mode: u32
+}
+
+/// Read at most `limit` bytes; `None` past it.
+priv fn read_bounded(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(fd, mut out)? > 0 {
+        if out.len() > limit { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Read a regular file without following a final symlink. Missing files are `None`.
+pub fn read_regular(path: str) -> Option<FileState> needs { std.sys.Fs } fails { exit.Failure } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail .Refusal("Could not inspect $path.")
+        },
+    }
+    if st.kind is .Symlink { fail .Refusal("$path is a symbolic link; Machines does not edit through links.") }
+    let size_message = "$path must be a regular file no larger than 16 MiB."
+    if !(st.kind is .File) || st.len > MAX_FILE { fail .Refusal(size_message) }
+    let bytes = try { read_bounded(path, MAX_FILE)? } catch { _ => fail .Refusal("Could not read $path.") }
+    let .Some(found) = bytes else { fail .Refusal(size_message) }
+    .Some(FileState { bytes: found, mode: st.mode.to_u32() & PERMISSIONS })
+}
+
+/// Text of a regular file, or `None` when it is missing.
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(state) = read_regular(path)? else { return .None }
+    .Some(utf8(path, state.bytes)?)
+}
+
+pub fn utf8(path: str, bytes: [u8]) -> str fails { exit.Failure } {
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Refusal("$path is not valid UTF-8.") }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let out = ""
+    for i in 0..32u64 {
+        out.push_byte(std.enc.hex_digit_lower((digest[i] >> 4).to_u64()) & 127)
+        out.push_byte(std.enc.hex_digit_lower((digest[i] & 15).to_u64()) & 127)
+    }
+    out
+}
+
+pub fn make_dirs(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_dir(path) { return }
+    if (try std.path.parent(path)).ok() is .Some(up) && up != path && up.len() > 0 { make_dirs(up, mode)? }
+    try { std.sys.Fs.create_dir_mode(path, mode)? } catch {
+        // Someone else may have created it meanwhile.
+        e => if !is_dir(path) { fail e },
+    }
+}
+
+// --- Interrupts ---
+
+const INTERRUPTED: u8 = 130
+
+/// Interrupts held back while something must be finished or undone. Long waits inside watch
+/// `signal()` and give up early.
+pub linear struct Hold { priv watcher: std.sys.SignalWatcher }
+
+pub fn Hold.open() -> Hold needs { std.sys.Signals } fails { std.sys.IoError } {
+    Hold { watcher: std.sys.Signals.open([.Int, .Term])? }
+}
+
+/// A descriptor that is readable once an interrupt has arrived.
+pub fn Hold.signal(h: Hold) -> Option<i32> needs { std.sys.Signals } {
+    if std.sys.Signals.poll_fd(h.watcher) is .Some(fd) { .Some(fd.raw_fd()) } else { .None }
+}
+
+/// Stop holding, and exit if an interrupt arrived meanwhile.
+pub fn Hold.release(move h: Hold) needs { std.sys.Signals, std.sys.Process } {
+    let Hold { watcher } = move h
+    let pending = (try std.sys.Signals.try_recv(watcher)).ok() is .Some(signal) && signal is .Some(_)
+    let _ = try std.sys.Signals.close(move watcher)
+    if pending { std.sys.Process.exit(INTERRUPTED) }
+}
+
+/// Whether `fd` has input within `timeout_ns`. Fails `Interrupted` once `signal` is readable.
+/// Descriptors below zero are ignored.
+pub fn has_input(fd: i32, signal: Option<i32>, timeout_ns: u64) -> bool needs { std.os.Libc } fails { Reason } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: signal ?? -1, events: std.os.POLLIN, revents: 0 }
+    let ms = std.num.min<u64>((timeout_ns + 999999) / 1000000, 60000).to_i32()
+    let polled = (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms)).ok() ?? 0
+    if polled <= 0 { return false }
+    if fds.items[1].revents != 0 { fail .Interrupted }
+    fds.items[0].revents != 0
+}
+
+/// Sleep, exiting at once on an interrupt.
+pub fn pause(ns: u64) needs { std.sys.Signals, std.sys.Process } {
+    let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => return }
+    let hit = (try std.sys.Signals.wait(watcher, .Some(ns))).ok() is .Some(signal) && signal is .Some(_)
+    let _ = try std.sys.Signals.close(move watcher)
+    if hit { std.sys.Process.exit(INTERRUPTED) }
+}
+
+// --- Atomic replacement ---
+
+/// Stage a private sibling, flush it, then rename it over `path` and flush the directory. A crash
+/// at any point leaves the old or the new contents.
+priv fn stage_and_rename(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (temporary, fd) = std.sys.AtomicFile.create(path, PRIVATE_FILE)?.into_parts()
+    errdefer { let _ = try std.sys.Fs.remove_os(temporary) }
+    let staged = try stage(fd, bytes, mode)
+    std.sys.Fs.close(move fd)?
+    if staged is .Err(e) { fail std.sys.io(e.kind, path) }
+    std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(path))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "/"))?
+}
+
+priv fn stage(fd: std.os.Fd, bytes: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, bytes)?
+    // Simulated disks have no native descriptor and no permissions.
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        try { std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn same_bytes(state: Option<FileState>, bytes: Option<Vec<u8>>) -> bool {
+    match state {
+        .Some(s) => bytes is .Some(b) && std.bytes.eq(s.bytes, b),
+        .None => bytes is .None,
+    }
+}
+
+/// Atomically replace `path`: a private temporary file in the same directory, fsync, the existing
+/// mode (0600 for new files), then rename. Refuses when the file no longer holds `expected`, and
+/// verifies the result. An interrupt is honored only before or after a whole replacement.
+pub fn write_atomic(path: str, bytes: [u8], expected: Option<Vec<u8>>) needs { host.Os } fails { exit.Failure } {
+    let hold = try { Hold.open()? } catch { _ => fail .Refusal("Could not write $path.") }
+    defer hold.release()
+    let current = read_regular(path)?
+    if !same_bytes(current, expected) { fail .Refusal("$path changed since planning; rerun the plan.") }
+    let mode = if current is .Some(s) { s.mode } else { PRIVATE_FILE }
+    try { stage_and_rename(path, bytes, mode)? } catch { _ => fail .Refusal("Could not write $path.") }
+    let written = read_regular(path)?
+    if !(written is .Some(s) && std.bytes.eq(s.bytes, bytes)) {
+        fail .Refusal("$path did not retain the written contents.")
+    }
+}
+
+/// Replace whatever regular file is there now.
+pub fn replace_file(path: str, bytes: [u8]) needs { host.Os } fails { exit.Failure } {
+    let current: Option<Vec<u8>> = if read_regular(path)? is .Some(s) { .Some(s.bytes.clone()) } else { .None }
+    write_atomic(path, bytes, current)?
+}
+
+// --- Locks ---
+
+pub struct LockSpec {
+    pub path: str
+    pub label: str
+}
+
+/// Exclusive BSD `flock`s, released in reverse order or by the kernel if the process dies.
+pub linear struct Locks { priv held: Vec<std.os.Fd> }
+
+pub fn no_locks() -> Locks { Locks { held: Vec.new_linear() } }
+
+/// Interoperates with other programs using `flock` on the same file; gives up after 20 seconds.
+pub fn Locks.take(mut locks: Locks, spec: LockSpec) needs { host.Os } fails { exit.Failure } {
+    let fd = try {
+        make_dirs(std.path.parent(spec.path) ?? "/", PRIVATE_DIR)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(spec.path), .Append, PRIVATE_FILE)?
+    } catch { _ => fail .Refusal("Could not open the ${spec.label} lock.") }
+    let deadline = std.sys.Clock.now() + seconds(20)
+    loop {
+        let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if locked { break }
+        if std.sys.Clock.now() >= deadline {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Refusal("The ${spec.label} is busy; retry after it completes.")
+        }
+        pause(200000000)
+    }
+    locks.held.push_linear(move fd)
+}
+
+pub fn Locks.release(move locks: Locks) needs { std.sys.Fs } {
+    let Locks { held } = move locks
+    Vec.drain_with(move held) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+pub fn apply_lock(home: str) -> LockSpec {
+    LockSpec { path: "$home/.local/state/machines/apply.lock", label: "Machines apply" }
+}
+
+// --- Child processes ---
+
+/// Why a bounded child produced no usable answer.
+@derive(Copy, Eq)
+pub enum Reason {
+    ReadFailed
+    MissingExecutable
+    Timeout
+    TooLarge
+    CommandFailed
+    InvalidResponse
+    NotRunning
+    UnsupportedProtocol
+    UnsafeOrigin
+    RpcRejected
+    Interrupted
+}
+
+pub fn Reason.code(r: Reason) -> str {
+    match r {
+        .ReadFailed => "read-failed",
+        .MissingExecutable => "missing-executable",
+        .Timeout => "timeout",
+        .TooLarge => "output-too-large",
+        .CommandFailed => "command-failed",
+        .InvalidResponse => "invalid-response",
+        .NotRunning => "not-running",
+        .UnsupportedProtocol => "unsupported-protocol",
+        .UnsafeOrigin => "unsafe-origin",
+        .RpcRejected => "rpc-rejected",
+        .Interrupted => "interrupted",
+    }
+}
+
+pub struct Command {
+    pub argv: Vec<str>
+    pub cwd: str = ""
+    /// Variables set (`Some`) or removed (`None`) on top of the inherited environment.
+    pub env: Vec<(str, Option<str>)> = []
+    /// Start from an empty environment.
+    pub clean: bool = false
+    pub input: Option<str> = .None
+    pub limit: u64 = 4194304
+    pub timeout_ns: u64 = 20000000000
+}
+
+pub struct Captured {
+    pub code: u8
+    pub stdout: str
+}
+
+priv fn child_env(spec: Command) -> Option<Vec<str>> needs { std.sys.Env } {
+    if spec.env.len() == 0 && !spec.clean { return .None }
+    let out: Vec<str> = []
+    if !spec.clean {
+        for entry in std.sys.Env.vars_bytes() {
+            let key = std.bytes.to_str(entry.key) ?? ""
+            let value = std.bytes.to_str(entry.value) ?? ""
+            if key.len() == 0 || spec.env.any({ e => e.0 == key }) { continue }
+            out.push("$key=$value")
+        }
+    }
+    for (key, value) in spec.env {
+        if value is .Some(v) { out.push("$key=$v") }
+    }
+    .Some(out)
+}
+
+priv fn std_command(spec: Command) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(spec.argv[0])
+    for i in 1..spec.argv.len() { cmd.args.push(spec.argv[i].clone()) }
+    cmd.cwd = spec.cwd.clone()
+    cmd.env = child_env(spec)
+    cmd
+}
+
+/// Terminate politely, then kill the process group after two seconds.
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    let _ = try child.wait_within(seconds(2))
+    child.abort()
+}
+
+const POLL: u64 = 50000000
+
+/// Run a child to completion with bounded output and time. Stderr is discarded; an interrupt stops
+/// the child's process group before exiting.
+pub fn capture(spec: Command) -> Captured needs { host.Os } fails { Reason } {
+    let hold = try { Hold.open()? } catch { _ => fail .ReadFailed }
+    defer hold.release()
+    capture_held(spec, hold.signal()) { => () }?
+}
+
+/// `capture` for a caller that holds interrupts: one seen through `signal` stops the child and
+/// fails `Interrupted`; without `signal` the child runs to completion. `tick` is called between
+/// reads so the caller can serve the child.
+pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captured needs { host.Os } fails { Reason } {
+    if spec.argv.len() == 0 { fail .MissingExecutable }
+    let options = std.sys.SpawnOptions {
+        stdin: if spec.input is .Some(_) { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let deadline = std.sys.Clock.now() + spec.timeout_ns
+    let child = try { std.sys.spawn_io(std_command(spec), options)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail .MissingExecutable }
+            fail .ReadFailed
+        },
+    }
+    if spec.input is .Some(text) {
+        let sent = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        if !sent && std.sys.Clock.now() >= deadline {
+            stop_child(move child)
+            fail .Timeout
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let stopped: Option<Reason> = loop {
+        tick()
+        let read = try { child.read_stdout_within(mut out, POLL)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) { break .Some(.ReadFailed) }
+                1
+            },
+        }
+        if read == 0 { break .None }
+        if out.len() > spec.limit { break .Some(.TooLarge) }
+        if std.sys.Clock.now() >= deadline { break .Some(.Timeout) }
+        if (try has_input(-1, signal, 0)) is .Err(reason) { break .Some(reason) }
+    }
+    if stopped is .Some(reason) {
+        stop_child(move child)
+        fail reason
+    }
+    let now = std.sys.Clock.now()
+    let exit = (try child.wait_within(if deadline > now { deadline - now } else { 1 })).ok() ?? .None
+    let .Some(status) = exit else {
+        stop_child(move child)
+        fail .Timeout
+    }
+    let _ = try child.close_exit()
+    let .Code(code) = status else { fail .ReadFailed }
+    Captured { code, stdout: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+/// Run a child on this terminal and return its exit status.
+pub fn attach(argv: Vec<str>, stdin: std.sys.StdinMode, timeout_ns: u64) -> u8 needs { host.Os } fails { Reason } {
+    let cmd = std_command(Command { argv: argv.clone() })
+    cmd.timeout_ns = timeout_ns
+    let options = std.sys.SpawnOptions { stdin, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail .MissingExecutable }
+            fail .ReadFailed
+        },
+    }
+    let status = try { child.wait()? } catch { _ => fail .Timeout }
+    let .Code(code) = status else { fail .ReadFailed }
+    code
+}
+
+/// Run a configured native command, passing its exit status through.
+pub fn run_native(label: str, command: Vec<str>, args: [str]) needs { host.Os } fails { exit.Failure } {
+    if command.len() == 0 || command[0].len() == 0 { fail .Refusal("$label: no executable was configured.") }
+    let argv = command.clone()
+    for a in args { argv.push(a.clone()) }
+    let code = try { attach(argv, .Null, seconds(180))? } catch { _ => fail .Refusal("$label: the native command could not complete.") }
+    if code != 0 { fail .Exit(code) }
+}
+
+/// An absolute, normalized form of `path` against the working directory.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "/" }
+    std.path.normalize("$here/$path")
+}
+
+/// A new private directory under the system's temporary directory.
+pub fn temp_dir(prefix: str) -> str needs { host.Os, std.sys.Random } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let bytes = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, base) }
+    let trimmed: str = if base.ends_with("/") && base.len() > 1 { base[..base.len() - 1].clone() } else { base.clone() }
+    let path = "$trimmed/$prefix${std.text.to_hex(bytes)}"
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)?
+    path
+}

@@ -1,0 +1,233 @@
+/// The opt-in descriptor catalog: a probe-verified `model_catalog_json` for one route in one
+/// profile home. The enable intent and the Codex version it was verified for live in a private
+/// marker. CPA refreshes strip `model_catalog_json`, so plans re-project it, but only while that
+/// exact Codex version runs.
+namespace codex
+
+priv struct Setup {
+    descriptor: Descriptor
+    home: harness.Home
+    config: str
+    catalog: str
+    marker: str
+    state: str
+    cpa_root: Option<str>
+}
+
+priv fn catalog_setups(options: Options, context: harness.Context) -> Vec<Setup> fails { exit.Failure } {
+    let out: Vec<Setup> = []
+    for d in options.descriptors {
+        let at = context.homes.find_index({ h => h.id == d.home && h.harness == NAME && !h.vendor })
+        let declared = false
+        if at is .Some(i) && find_scope(options, context.homes[i].scope) is .Some(s) && default_model(s) is .Some(m) { declared = m == d.route }
+        let home: Option<harness.Home> = if at is .Some(i) && declared { .Some(context.homes[i].clone()) } else { .None }
+        let .Some(target) = home else {
+            fail refuse("a descriptor must name a Codex profile home and that scope's declared default route.")
+        }
+        let state = harness.without_trailing_slashes(std.path.normalize(context.expand(d.state)))
+        let catalog = "$state/${target.scope}-codex-catalog.json"
+        if !state.starts_with("/") || out.any({ s => s.home.id == target.id || s.catalog == catalog }) {
+            fail refuse("descriptor homes and catalog paths must be unique, with absolute state directories.")
+        }
+        out.push(Setup {
+            descriptor: d.clone(),
+            config: "${target.path}/config.toml",
+            catalog,
+            marker: "$state/${target.scope}-codex-catalog.enabled",
+            home: target,
+            state,
+            cpa_root: if options.cpa is .Some(root) { .Some(context.expand(root)) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn select_setup(options: Options, context: harness.Context, target: Option<str>) -> Setup fails { exit.Failure } {
+    validate_catalogs(options)?
+    let setups = catalog_setups(options, context)?
+    if setups.len() == 0 { fail refuse("no descriptor catalogs are configured.") }
+    if target is .None && setups.len() == 1 { return setups[0].clone() }
+    let ids: Vec<str> = []
+    for s in setups {
+        if target is .Some(id) && id == s.home.id { return s.clone() }
+        ids.push(s.home.id.clone())
+    }
+    fail refuse("select a descriptor home with --target (${std.text.join(ids, ", ")}).")
+}
+
+/// `codex --version` output, or empty when it cannot run.
+priv fn codex_version(binary: Option<str>) -> str needs { host.Os } {
+    let .Some(program) = binary else { return "" }
+    let command = host.Command { argv: [program.clone(), "--version"], limit: 65536, timeout_ns: host.seconds(10) }
+    let .Some(result) = (try host.capture(command)).ok() else { return "" }
+    if result.code == 0 { result.stdout.trim() } else { "" }
+}
+
+priv fn setup_binary(s: Setup, context: harness.Context, mut files: plan.Files) -> Option<str> needs { std.sys.Fs } fails { exit.Failure } {
+    if s.descriptor.executable is .Some(path) { return .Some(context.expand(path)) }
+    let .Some(root) = s.cpa_root else { return .None }
+    let .Some(gateway) = read_gateway(root, mut files)? else { return .None }
+    gateway.codex.clone()
+}
+
+priv fn is_regular(path: str) -> bool needs { std.sys.Fs } { (try host.read_regular(path)).ok() is .Some(state) && state is .Some(_) }
+
+/// The catalog path to assign, only while the verified Codex version is running.
+priv fn catalog_assignment(s: Setup, context: harness.Context, mut files: plan.Files) -> Option<str> needs { host.Os } fails { exit.Failure } {
+    if !is_regular(s.marker) || !is_regular(s.catalog) { return .None }
+    let expected = "codex-cli ${s.descriptor.version}"
+    if (host.read_text(s.marker)? ?? "").trim() != expected { return .None }
+    if codex_version(setup_binary(s, context, mut files)?) != expected { return .None }
+    .Some(s.catalog.clone())
+}
+
+const CONFLICTS: [str; 7] = [
+    "profile", "model_catalog_json", "model_instructions_file", "model_instructions", "developer_instructions",
+    "model_auto_compact_token_limit", "model_auto_compact_token_limit_scope",
+]
+
+/// The live inputs the probe depends on; any change between probe and publish aborts.
+priv fn catalog_inputs(s: Setup, options: Options, context: harness.Context) -> ProbeInputs needs { host.Os } fails { exit.Failure } {
+    let files = plan.Files.new()
+    let route = s.descriptor.route.clone()
+    let missing = "the descriptor home is not provisioned or has no declarations."
+    let .Some(text) = files.read(s.config)? else { fail refuse(missing) }
+    let .Some(scope) = find_scope(options, s.home.scope) else { fail refuse(missing) }
+    let config = doc.parse_toml(text)?
+    let routed = default_model(scope) is .Some(m) && m == route && (config.str_at("model") ?? "") == route
+    if s.cpa_root is .Some(_) { routed = routed && (config.str_at("model_provider") ?? "") == "cpa-${s.home.scope}" }
+    if !routed { fail refuse("catalog generation requires the declared and active route in the descriptor home.") }
+    for key in CONFLICTS {
+        let owned = key == "model_catalog_json" && (config.str_at(key) ?? "") == s.catalog
+        if (config.has(key) && !owned) || scope.config.has(key) || route_limit(scope, route, "auto_compact_token_limit") is .Some(_) {
+            fail refuse("catalog generation does not support active profile, prompt, catalog or compaction overrides.")
+        }
+    }
+    let window = route_limit(scope, route, "context_window") ?? 0
+    let active = config.get("model_context_window") is .Some(w) && w.same(.Int(window))
+    if window == 0 || !active { fail refuse("the active Codex window must match its declared window.") }
+
+    let path: Option<str> = .None
+    if s.descriptor.capabilities is .Some(p) { path = .Some(context.expand(p)) }
+    else if s.cpa_root is .Some(root) { path = .Some(cpa_catalog(root, s.home.scope)) }
+    let .Some(capabilities) = path else { fail refuse("descriptorCatalog.capabilities is required without CPA.") }
+    let entries: Vec<doc.Value> = []
+    if files.read(capabilities)? is .Some(raw) {
+        for model in list_at(doc.parse_json(raw)?, "models") {
+            if (model.str_at("slug") ?? "") == route { entries.push(model.clone()) }
+        }
+    }
+    if entries.len() != 1 { fail refuse("expected exactly one matching capability entry.") }
+    let maximum: i64 = if entries[0].get("max_context_window") is .Some(m) { doc.integer(m, "") ?? 0 } else { 0 }
+    if maximum < window { fail refuse("the declared context exceeds the advertised model capacity or capacity is unknown.") }
+    let binary = setup_binary(s, context, mut files)? ?? ""
+    if !binary.starts_with("/") || !host.is_executable(binary) { fail refuse("the configured Codex executable is unavailable.") }
+    ProbeInputs { binary, route, context: window, maximum, version: s.descriptor.version.clone(), effort: s.descriptor.effort.clone() }
+}
+
+/// Machines' own apply lock plus CPA's refresh lock, in the same order as `machines apply`.
+priv fn hold_locks(s: Setup, context: harness.Context) -> host.Locks needs { host.Os } fails { exit.Failure } {
+    let held = host.no_locks()
+    errdefer held.release()
+    held.take(host.apply_lock(context.home))?
+    if s.cpa_root is .Some(root) { held.take(cpa_lock(root))? }
+    move held
+}
+
+priv fn require_private(state: str) needs { std.sys.Fs, std.os.Libc } fails { exit.Failure } {
+    try { host.make_dirs(state, 448)? } catch { _ => fail refuse("could not create the private state directory.") }
+    let st = try { std.sys.Fs.lstat(state)? } catch { _ => fail refuse("could not inspect the private state directory.") }
+    if !(st.kind is .Dir) || (st.mode.to_u32() & 63) != 0 || !host.owned_by_user(state) {
+        fail refuse("the private state directory must be private and owned by the current user.")
+    }
+}
+
+priv fn assign(s: Setup, edit: doc.Edit) needs { host.Os } fails { exit.Failure } {
+    let before = host.read_text(s.config)? ?? ""
+    let after = doc.edit_toml(before, [edit.clone()])?
+    if after != before { host.replace_file(s.config, after)? }
+}
+
+priv fn publish(s: Setup, options: Options, context: harness.Context, inputs: ProbeInputs, raw: str, enable: bool) needs { host.Os } fails { exit.Failure } {
+    let held = hold_locks(s, context)?
+    defer held.release()
+    if catalog_inputs(s, options, context)? != inputs { fail refuse("catalog inputs changed during validation; retry.") }
+    let version = "codex-cli ${inputs.version}"
+    if codex_version(.Some(inputs.binary.clone())) != version { fail refuse("Codex changed during validation; retry.") }
+    require_private(s.state)?
+    host.replace_file(s.catalog, raw)?
+    if enable {
+        host.replace_file(s.marker, "$version\n")?
+        assign(s, doc.set(["model_catalog_json"], doc.text(s.catalog)))?
+    }
+}
+
+pub fn catalog_generate(options: Options, context: harness.Context, enable: bool, target: Option<str>) needs { host.Os, host.Net } fails { exit.Failure } {
+    let s = select_setup(options, context, target)?
+    let inputs = locked_inputs(s, options, context)?
+    let result = verified_catalog(inputs)?
+    publish(s, options, context, inputs, result.raw, enable)?
+    host.print("Isolated Codex usable context: ${grouped(result.fallback_usable)} -> ${grouped(result.usable)}; request fields match.")
+    if enable {
+        host.print("Catalog enabled for ${s.home.id}; start a new session to use it.")
+        return
+    }
+    let assignment = "model_catalog_json=${doc.quoted(s.catalog)}"
+    host.print("Catalog generated but not enabled. For one invocation:\ncodex -c '${assignment.replace("'", "'\\''")}'")
+}
+
+priv fn locked_inputs(s: Setup, options: Options, context: harness.Context) -> ProbeInputs needs { host.Os } fails { exit.Failure } {
+    let held = hold_locks(s, context)?
+    defer held.release()
+    catalog_inputs(s, options, context)?
+}
+
+/// Remove the enable marker and only this generator's assignment.
+pub fn catalog_disable(options: Options, context: harness.Context, target: Option<str>) needs { host.Os } fails { exit.Failure } {
+    let s = select_setup(options, context, target)?
+    let changed = disable_locked(s, context)?
+    host.print(if changed { "Catalog disabled for ${s.home.id}." } else { "Catalog was not enabled." })
+}
+
+priv fn disable_locked(s: Setup, context: harness.Context) -> bool needs { host.Os } fails { exit.Failure } {
+    let held = hold_locks(s, context)?
+    defer held.release()
+    let config = doc.parse_toml(host.read_text(s.config)? ?? "")?
+    let owned = (config.str_at("model_catalog_json") ?? "") == s.catalog
+    if !owned && config.has("model_catalog_json") {
+        fail refuse("the profile uses a catalog this module does not own; leaving it unchanged.")
+    }
+    let enabled = is_regular(s.marker)
+    let _ = try std.sys.Fs.remove(s.marker)
+    if owned { assign(s, doc.delete(["model_catalog_json"]))? }
+    owned || enabled
+}
+
+/// Report the enable intent, its version guard and whether the profile carries it; fails with
+/// status 1 when attention is needed.
+pub fn catalog_status(options: Options, context: harness.Context, target: Option<str>) needs { host.Os } fails { exit.Failure } {
+    let s = select_setup(options, context, target)?
+    let .Some(text) = host.read_text(s.config)? else { return }
+    let files = plan.Files.new()
+    let assigned = (doc.parse_toml(text)?.str_at("model_catalog_json") ?? "") == s.catalog
+    let label = "Codex ${s.home.id} descriptor catalog"
+    if !is_regular(s.marker) {
+        if !assigned {
+            host.print("$label: not enabled")
+            return
+        }
+        host.print("$label: assigned without an enable record; run catalog-enable or catalog-disable")
+        fail .Exit(1)
+    }
+    let verified = (host.read_text(s.marker)? ?? "").trim()
+    if catalog_assignment(s, context, mut files)? is .None {
+        let running = codex_version(setup_binary(s, context, mut files)?)
+        host.print("$label: verified for ${if verified.len() > 0 { verified } else { "unknown" }}, running ${if running.len() > 0 { running } else { "unknown" }}; withheld. Review the probe (VERSION ${s.descriptor.version}), then run catalog-enable or catalog-disable")
+        fail .Exit(1)
+    }
+    if !assigned {
+        host.print("$label: enabled but not projected; run machines apply")
+        fail .Exit(1)
+    }
+    host.print("$label: enabled and verified for $verified")
+}

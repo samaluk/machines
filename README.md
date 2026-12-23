@@ -7,10 +7,11 @@ model: harness homes, their configs and integrations, and inventory for agents.
 
 ## Quickstart
 
-Use macOS on Apple silicon or Linux x86-64 with glibc. Install
+Use macOS 15 or newer on Apple silicon, or Linux on an x86-64 CPU with AVX2
+and glibc 2.34 or newer (Debian 12, Ubuntu 22.04). Install
 [mise](https://mise.jdx.dev/getting-started.html) and put it on your PATH.
 The example uses mise 2026.11.12 or newer for `mise bootstrap`. Machines
-itself runs without Bun or Node.
+itself is a single native executable.
 
 This walkthrough requires a public GitHub repository with both the tagged
 starter files and the release binaries available without credentials. Until
@@ -77,34 +78,35 @@ configuration exits with code 2. `--all` can select privileged native resources.
 
 ## Layout
 
-| Package                            | Purpose                                                                                                         |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (`@machines/core`) | Generic engine: commands, schemas, bounded subprocesses, the module contract. Its public API is `src/index.ts`. |
-| `packages/modules/*`               | Opt-in inventory, file projections and native operations. Modules use public workspace package exports.         |
-| `packages/cli` (`@machines/cli`)   | The `machines` command: loads your config, validates it, composes enabled modules.                              |
+Machines is written in [Blood](https://github.com/anomalyco/blood), pinned to
+one compiler version in `mise.toml`. Each part is a namespace, and the compiler
+refuses code that reaches another namespace's private items.
 
-`boundary.test.ts` fails the test suite when a package reaches past another's
-public entry.
+| Path                             | Purpose                                                                 |
+| -------------------------------- | ----------------------------------------------------------------------- |
+| `src/doc`                        | Format-preserving TOML, JSON and text-block edits. Touches no files.    |
+| `src/host.blood`                 | Atomic writes, locks and bounded child processes.                       |
+| `src/plan.blood`, `apply.blood`  | Proposed changes, review and apply.                                     |
+| `src/modules/*`                  | Opt-in projections and native operations, listed in `registry.blood`.   |
+| `src/status`, `src/inventory`    | Machine health and project inspection.                                  |
+| `src/config.blood`, `main.blood` | Configuration and the command line.                                     |
+| `tests/contract`                 | The command-line contract, compared from outside the executable.        |
 
 ## Develop
 
-With mise and Git installed, run:
+Install mise and Git, and on Linux Clang 19 with LLD, then run:
 
 ```sh
 mise install
-mise exec -- pnpm install --frozen-lockfile
+mise exec -- blood pkg fetch
 mise exec -- hk install --mise
 mise exec -- hk check --all
-mise exec -- pnpm exec vp run start --help
 ```
 
-The full check runs Vite+ formatting, lint and type checks, Effect compiler
-diagnostics, and the Bun test suite. To run only the suite, use
-`mise exec -- pnpm exec vp run test:bun`. Bun runs the tests that use
-`bun:test`, Bun APIs, and the Effect Bun platform.
-
-To run the PR code quality audit locally, use
-`mise --env fallow exec -- pnpm exec vp run fallow --base origin/main`.
+The full check runs the compiler, its linter, the Blood tests, the contract
+scenarios and a fuzzer (both need Python 3). While editing, `mise exec -- blood test` runs
+only the tests a change can reach. See
+[docs/distribution.md](docs/distribution.md#verify) for what each layer covers.
 
 ## Install
 
@@ -120,15 +122,14 @@ For the first download, run
 `MISE_USE_VERSIONS_HOST=false mise install github:samaluk/machines@0.7.0`
 to fetch the release directly from GitHub.
 
-`mise exec -- pnpm exec vp run build` builds the executables into `dist/`.
+`mise exec -- scripts/build.sh` builds the executables into `dist/`.
 Pushing a `v<version>` tag publishes them. See [docs/distribution.md](docs/distribution.md).
 
 ## Configure
 
 Keep desired state in config files and use native mise resources where they
-already cover it. Machines uses Effect v4 for host observations, planning and
-side effects. Modules validate their own options and declare the settings they
-own.
+already cover it. Modules validate their own options and declare the settings
+they own.
 
 Set `MACHINES_CONFIG` to an absolute path or a path relative to the working
 directory. Otherwise, Machines searches upward from the working directory for
@@ -159,27 +160,28 @@ When migrating a config that sets `bootstrap.parts`, preserve its current defaul
 Compare the `preview` and `apply` arguments from `machines bootstrap describe`
 before and after migration.
 
-Existing TypeScript configs load as modules. Use a trusted file. Replace
-`defineConfig({ ... })` with a directly exported object that uses
-`satisfies MachinesConfig` and an `import type`, as shown below. The type
-import points to a Machines source checkout for editor completion and type
-checking.
+TOML is the format to use. A `machines.config.ts` that only holds data also
+loads. Machines reads its values and never runs it:
 
 ```ts
-import type { MachinesConfig } from "<path to this repo>/packages/cli/src/index.ts";
+import type { MachinesConfig } from "./types.ts";
+import shared from "./shared.toml";
 
 export default {
-  bootstrap: {
-    directory: ".",
-    scopes: { setup: "dotfiles,tools" },
-    defaultScope: "setup",
-  },
+  bootstrap: { directory: ".", scopes: { setup: "dotfiles,tools" }, defaultScope: "setup" },
+  modules: { "skill-home": shared },
 } satisfies MachinesConfig;
 ```
 
-The type import is erased at runtime, so the config folder needs no
-dependencies. Unknown keys, unknown modules and invalid module options stop the
-CLI with exit code 2 before any command runs. Enable modules under `modules` in
+It may contain `import type` lines, default imports of relative `.toml` and
+`.json` files, constants holding plain values, and one default export made of
+literals, arrays, objects and those names. Anything computed, such as a function
+call or `process.env`, stops the CLI with exit code 2 and names the line. Move
+those settings to TOML.
+
+Unknown keys, unknown modules and invalid module options also exit with code 2
+before any command runs. The message names the setting and the expected shape,
+not the value it found. Enable modules under `modules` in
 your installation config. If you enable Skill Home, set `modules.skill-home.command`
 to the executable and arguments for your Skill Home installation.
 
@@ -321,7 +323,6 @@ Run from this directory:
 ```sh
 machines project-inventory --checkout /path/to/checkout
 machines project-plan --checkout /path/to/checkout --config /path/to/skill-home.json --machine workstation
-mise exec -- pnpm exec vp run test:bun
 ```
 
 `project-inventory` works with Git alone. With adapters it compares declared
@@ -353,22 +354,21 @@ placement. An exact placement path takes precedence.
 
 ## Write a module
 
-A module is `defineModule({ name, options, inventory? })` from
-`@machines/core`. `options` is an Effect Schema the CLI validates against the
-user's config before calling the module. `inventory(options, { home, expand })`
-returns any subset of the `InventorySources` readers, with platform services
-captured for later calls:
+A module is a namespace in `src/modules` with an `Options` type and a `decode`
+function that validates the user's settings. Add it to `src/registry.blood`,
+which asks each module for what it offers:
 
-- `readSkillIntent(home, selection?)` returns Skill Home's version-1 `intent`
-  JSON: resolved machine, enrollment, catalog revision, bindings and placements.
-- `readSkillHome(home)` returns the installed CLI's version-1 `status` JSON.
-- `readT3(home)` returns `environmentId`, `instances` (settings provider
-  instances by ID), `providers` (reported harness availability and cached
-  workspace discovery), and `projects` (registrations with workspace roots).
+- `propose(options, context, mut files)` proposes file changes. Read through
+  `files.read` and propose complete new contents. `files` never writes to disk.
+- `locks(options, context)` names lock files other tools hold while they
+  rewrite the same files.
+- `status(options, context)` returns read-only checks for `machines status`.
+- Operations listed in `offers()` run with `machines run MODULE OPERATION`.
 
-Effect Schema validates the fields the inventory consumes. Typed adapter
-failures become short diagnostic codes. Register a first-party module in
-`packages/cli/src/modules.ts`; its options then appear in `MachinesConfig`.
+Skill Home and T3 Code also supply the inventory commands. `intent` and
+`status` return Skill Home's version-1 JSON. T3 returns `environmentId`,
+`instances`, `providers` and `projects`. Source failures become short
+diagnostic codes, never the source's own text.
 Mutating operations require `machines run MODULE OPERATION --yes`. For example,
 the service modules install user unit files and load them through the host's
 supervisor. Machine-specific declarations stay in the user's config.

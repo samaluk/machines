@@ -1,0 +1,392 @@
+/// Executor: projects one scoped Executor MCP server per allowed context into each harness home's
+/// native MCP configuration, and removes reserved servers the home's account scope may not use.
+/// Other servers and settings are untouched.
+namespace executor
+
+const NAME: str = "executor"
+
+/// Where a harness keeps its MCP servers, relative to its home.
+priv struct Native {
+    file: str
+    toml: bool = false
+    keys: Vec<str>
+    /// Transport `type` written beside the URL; URL-only harnesses infer it.
+    kind: str = ""
+    /// The configuration file must already exist.
+    existing: bool = false
+    /// The harness can reach Executor through an mcp-remote bridge.
+    bridge: bool = false
+}
+
+priv const HARNESSES: [str; 8] = ["codex", "claude", "pi", "opencode", "fx", "cursor", "grok", "antigravity"]
+
+priv fn native(name: str) -> Native {
+    if name == "codex" { return Native { file: "config.toml", toml: true, keys: ["mcp_servers"], existing: true } }
+    if name == "claude" { return Native { file: ".claude.json", keys: ["mcpServers"], kind: "http" } }
+    if name == "pi" { return Native { file: "mcp.json", keys: ["mcpServers"] } }
+    if name == "opencode" { return Native { file: "opencode.json", keys: ["mcp", "servers"], kind: "remote" } }
+    if name == "fx" { return Native { file: ".fx/mcp.json", keys: ["mcpServers"], kind: "http" } }
+    if name == "cursor" { return Native { file: "mcp.json", keys: ["mcpServers"], bridge: true } }
+    if name == "grok" { return Native { file: "config.toml", toml: true, keys: ["mcp_servers"] } }
+    Native { file: "mcp_config.json", keys: ["mcpServers"], bridge: true }
+}
+
+priv struct Connection {
+    context: str
+    id: str
+}
+
+priv struct Access {
+    scope: str
+    contexts: Vec<str>
+}
+
+priv struct Bridge {
+    executable: str
+    homes: Vec<str>
+    connections: Option<Vec<str>>
+}
+
+pub struct Options {
+    priv origin: str
+    /// Approval mode the managed URLs preselect. Executor preselects Automatic when the URL has no
+    /// `elicitation_mode` and rejects `elicitation_mode=automatic`, so Automatic is the bare URL.
+    /// When omitted, existing `browser`, `native` or parameterless URLs keep their exact string.
+    priv elicitation: Option<str>
+    priv connections: Vec<Connection>
+    priv access: Vec<Access>
+    priv homes: Option<Vec<str>>
+    priv optional: Vec<str>
+    priv bridge: Option<Bridge>
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = s.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') { return false }
+        if !dash && !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["origin", "elicitation", "connections", "access", "homes", "optional", "mcpRemote"])?
+    let elicitation = doc.opt_str(v, "", "elicitation")?
+    if elicitation is .Some(mode) { doc.one_of(mode, "elicitation", ["automatic", "browser"])? }
+    let connections: Vec<Connection> = []
+    for m in doc.members(doc.need(v, "", "connections")?, "connections")? {
+        let at = "connections.${m.key}"
+        doc.ensure(doc.is_slug(m.key, "-"), at, "expected a lowercase context name")?
+        let id = doc.string(m.value, at)?
+        doc.ensure(is_uuid(id), at, "expected a lowercase UUID")?
+        connections.push(Connection { context: m.key.clone(), id })
+    }
+    let access: Vec<Access> = []
+    for m in doc.members(doc.need(v, "", "access")?, "access")? {
+        let at = "access.${m.key}"
+        doc.ensure(doc.is_slug(m.key, "-"), at, "expected a lowercase scope name")?
+        let contexts = doc.strings(m.value, at)?
+        for c in contexts { doc.ensure(doc.is_slug(c, "-"), at, "expected lowercase context names")? }
+        access.push(Access { scope: m.key.clone(), contexts })
+    }
+    let bridge: Option<Bridge> = .None
+    if v.get("mcpRemote") is .Some(remote) {
+        doc.shape(remote, "mcpRemote", ["executable", "homes", "connections"])?
+        let executable = doc.need_str(remote, "mcpRemote", "executable")?
+        doc.ensure(executable.len() > 0, "mcpRemote.executable", "expected a path")?
+        bridge = .Some(Bridge {
+            executable,
+            homes: doc.strings(doc.need(remote, "mcpRemote", "homes")?, "mcpRemote.homes")?,
+            connections: doc.opt_strs(remote, "mcpRemote", "connections")?,
+        })
+    }
+    Options {
+        origin: doc.need_str(v, "", "origin")?,
+        elicitation,
+        connections,
+        access,
+        homes: doc.opt_strs(v, "", "homes")?,
+        optional: doc.opt_strs(v, "", "optional")? ?? [],
+        bridge,
+    }
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
+
+priv fn connection(options: Options, context: str) -> Option<str> {
+    for c in options.connections {
+        if c.context == context { return .Some(c.id.clone()) }
+    }
+    .None
+}
+
+priv fn repeats(items: Vec<str>) -> bool {
+    for i in 0..items.len() {
+        for j in 0..i {
+            if items[i] == items[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn validate(options: Options) -> web.Url fails { exit.Failure } {
+    let bad = "origin must be a credential-free HTTPS origin."
+    let .Some(origin) = web.parse(options.origin) else { fail refuse(bad) }
+    if origin.scheme != "https" || origin.userinfo || (origin.query ?? "").len() > 0 || (origin.fragment ?? "").len() > 0
+        || origin.path != "/" || options.origin.ends_with("/")
+    {
+        fail refuse(bad)
+    }
+    let ids: Vec<str> = []
+    for c in options.connections { ids.push(c.id.clone()) }
+    if ids.len() == 0 || repeats(ids) { fail refuse("connections must have distinct ids.") }
+    for a in options.access {
+        if repeats(a.contexts) || a.contexts.any({ c => connection(options, c) is .None }) {
+            fail refuse("access for ${a.scope} names an undeclared or repeated connection.")
+        }
+    }
+    if options.bridge is .Some(b) && b.connections is .Some(list) {
+        if repeats(list) || list.any({ c => connection(options, c) is .None }) {
+            fail refuse("mcp-remote names an undeclared or repeated connection.")
+        }
+    }
+    origin
+}
+
+priv fn server_name(context: str) -> str { "executor-$context" }
+
+priv fn server_url(options: Options, context: str, mode: str) -> str {
+    let url = "${options.origin}/mcp?connection=${connection(options, context) ?? ""}"
+    if mode != "automatic" { url.push("&elicitation_mode=$mode") }
+    url
+}
+
+const DEVICE_METADATA: str = "{\"grant_types\":[\"authorization_code\",\"urn:ietf:params:oauth:grant-type:device_code\",\"refresh_token\"]}"
+
+priv fn bridge_args(url: str) -> Vec<str> {
+    [
+        url.clone(), "--resource", url.clone(), "--device-code", "--transport", "http-only",
+        "--static-oauth-client-metadata", DEVICE_METADATA.clone(),
+    ]
+}
+
+/// A reserved server already in the file. `mode` is its approval-mode parameter.
+priv struct Existing {
+    name: str
+    url: str
+    mode: Option<str>
+    stdio: bool
+}
+
+priv fn set_and(v: doc.Value, key: str) -> bool { v.get(key) is .Some(found) && found.truthy() }
+
+/// A bridge entry must be exactly what this module writes.
+priv fn is_bridge(server: doc.Value, url: str, state: str) -> bool {
+    if server.has("type") { return false }
+    let args = server.get("args") is .Some(found) && found.same(doc.texts(bridge_args(url)))
+    let wanted: doc.Value = .Object([doc.member("MCP_REMOTE_CONFIG_DIR", doc.text(state))])
+    args && server.get("env") is .Some(env) && env.same(wanted)
+}
+
+/// Reserved names must point at their own grant; nothing else may reach the endpoint.
+/// `bridge_state` is the OAuth directory of a harness that can use a bridge.
+priv fn verify_existing(servers: Option<view doc.Value>, options: Options, origin: web.Url, bridge_state: Option<str>, bridged: Vec<str>) -> Vec<Existing> fails { exit.Failure } {
+    let found: Vec<Existing> = []
+    let .Some(table) = servers else { return found }
+    let .Object(entries) = table else { fail refuse("native MCP configuration is not an object.") }
+    for m in entries {
+        let server = m.value.clone()
+        let .Object(_) = server else { fail refuse("a native MCP server is not an object.") }
+        let stdio = bridge_state is .Some(_) && !server.has("url") && (server.str_at("command") ?? "").trim().len() > 0
+        let raw = server.str_at("url")
+        if stdio {
+            raw = .None
+            if server.at([.Key("args"), .Index(0)]) is .Some(first) && first is .Str(s) { raw = .Some(s.clone()) }
+        }
+        let parsed: Option<web.Url> = if raw is .Some(s) { web.parse(s) } else { .None }
+        let reserved = options.connections.find_index({ c => server_name(c.context) == m.key })
+        let .Some(index) = reserved else {
+            if parsed is .Some(u) && u.authority() == origin.authority() && harness.without_trailing_slashes(u.path) == "/mcp" {
+                fail refuse("an unmanaged Executor endpoint could bypass profile isolation; review manually.")
+            }
+            continue
+        }
+        let endpoint = "a reserved Executor name has an unexpected endpoint; review manually."
+        let .Some(url) = raw else { fail refuse(endpoint) }
+        let .Some(u) = parsed else { fail refuse(endpoint) }
+        if u.origin() != origin.origin() || u.path != "/mcp" { fail refuse(endpoint) }
+
+        let mode: Option<str> = .None
+        let grants: u64 = 0
+        let valid = !u.userinfo && (u.fragment ?? "").len() == 0
+        for (key, value) in u.params() {
+            if key == "connection" {
+                grants += 1
+                valid = valid && value == options.connections[index].id
+            } else if key == "elicitation_mode" {
+                if mode is .None { mode = .Some(value.clone()) }
+            } else { valid = false }
+        }
+        if !valid || grants != 1 { fail refuse("a reserved Executor name has an unexpected grant; review manually.") }
+
+        let wants_bridge = bridged.contains(m.key)
+        let auth = set_and(server, "headers") || set_and(server, "http_headers") || set_and(server, "bearer_token_env_var") || set_and(server, "env_http_headers")
+        let mixed = (stdio || wants_bridge) && (server.has("serverUrl") || server.has("oauth"))
+        let command = !stdio && (set_and(server, "command") || (wants_bridge && (server.has("args") || server.has("env"))))
+        if auth || mixed || command { fail refuse("a reserved Executor name has an alternate authentication override.") }
+        if stdio && !is_bridge(server, url, "${bridge_state ?? ""}/${m.key}") {
+            fail refuse("a reserved Executor name has an unexpected mcp-remote configuration.")
+        }
+        found.push(Existing { name: m.key.clone(), url, mode, stdio })
+    }
+    found
+}
+
+/// The URL each allowed context should have. Retained servers keep their exact URL (a client may
+/// key its sign-in by it) unless a declared mode differs or the URL spells Automatic explicitly.
+priv fn wanted_urls(options: Options, contexts: Vec<str>, existing: Vec<Existing>, home: str, mut files: plan.Files) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for context in contexts {
+        let name = server_name(context)
+        let current: Option<str> = .None
+        if existing.find_index({ e => e.name == name }) is .Some(i) {
+            let mode = existing[i].mode.clone() ?? "automatic"
+            let explicit = existing[i].mode is .Some(m) && m == "automatic"
+            let agrees = options.elicitation is .None || (options.elicitation is .Some(d) && d == mode)
+            if !explicit && agrees {
+                out.push((name, existing[i].url.clone()))
+                continue
+            }
+            current = .Some(mode)
+        }
+        if options.elicitation is .Some(declared) && current is .Some(was) && was != declared {
+            files.note(NAME, home, "reauthorize", "$name now preselects $declared (was $was); its grant keeps the mode it was approved with until you revoke it in Executor under Connections → Connected agents and sign in again")
+        }
+        let mode = if options.elicitation is .Some(d) { d.clone() } else { current ?? "automatic" }
+        out.push((name, server_url(options, context, mode)))
+    }
+    out
+}
+
+priv fn below(keys: Vec<str>, more: [str]) -> Vec<str> {
+    let out = keys.clone()
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+priv struct Target {
+    home: harness.Home
+    contexts: Vec<str>
+    unwanted: Vec<str>
+    optional: bool
+    /// The mcp-remote executable, when this home uses the bridge.
+    executable: Option<str>
+}
+
+priv fn propose_toml(t: Target, kind: Native, options: Options, origin: web.Url, source: str, mut files: plan.Files) -> str fails { exit.Failure } {
+    let document = doc.parse_toml(source)?
+    let existing = verify_existing(document.get(kind.keys[0]), options, origin, .None, [])?
+    let wanted = wanted_urls(options, t.contexts, existing, t.home.id, mut files)
+    wanted.sort_by { a, b => doc.collate(a.0, b.0) }
+    let edits: Vec<doc.Edit> = []
+    for name in t.unwanted { edits.push(doc.delete(below(kind.keys, [name.clone()]))) }
+    for (name, url) in wanted { edits.push(doc.set(below(kind.keys, [name.clone(), "url"]), doc.text(url))) }
+    doc.edit_toml(source, edits)?
+}
+
+priv fn propose_json(t: Target, kind: Native, options: Options, origin: web.Url, file: str, source: str, mut files: plan.Files) -> str fails { exit.Failure } {
+    let state: Option<str> = if kind.bridge { .Some("${t.home.path}/executor-oauth") } else { .None }
+    let bridged: Vec<str> = []
+    if t.executable is .Some(_) && options.bridge is .Some(b) {
+        for c in options.connections {
+            if b.connections is .Some(list) && !list.contains(c.context) { continue }
+            bridged.push(server_name(c.context))
+        }
+    }
+    let document = doc.parse_json(source)?
+    let .Object(_) = document else { fail refuse("$file is not a JSON object.") }
+    let existing = verify_existing(document.at(doc.keys(kind.keys)), options, origin, state, bridged)?
+    let edits: Vec<doc.Edit> = []
+    for name in t.unwanted { edits.push(doc.delete(below(kind.keys, [name.clone()]))) }
+    for (name, url) in wanted_urls(options, t.contexts, existing, t.home.id, mut files) {
+        let entry = below(kind.keys, [name.clone()])
+        let stdio = existing.any({ e => e.name == name && e.stdio })
+        if t.executable is .Some(executable) && bridged.contains(name) {
+            if !stdio { files.note(NAME, t.home.id, "reauthorize", "$name uses a separate OAuth grant through mcp-remote") }
+            edits.push(doc.delete(below(entry, ["url"])))
+            edits.push(doc.delete(below(entry, ["type"])))
+            edits.push(doc.set(below(entry, ["command"]), doc.text(executable)))
+            edits.push(doc.set(below(entry, ["args"]), doc.texts(bridge_args(url))))
+            edits.push(doc.set(below(entry, ["env", "MCP_REMOTE_CONFIG_DIR"]), doc.text("${state ?? ""}/$name")))
+            continue
+        }
+        if stdio {
+            for key in ["command", "args", "env"] { edits.push(doc.delete(below(entry, [key.clone()]))) }
+        }
+        edits.push(doc.set(below(entry, ["url"]), doc.text(url)))
+        if kind.kind.len() > 0 { edits.push(doc.set(below(entry, ["type"]), doc.text(kind.kind))) }
+    }
+    doc.edit_json(source, edits)?
+}
+
+priv fn propose_home(t: Target, options: Options, origin: web.Url, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let kind = native(t.home.harness)
+    let id = t.home.id.clone()
+    let file = "${t.home.path}/${kind.file}"
+    if !host.is_dir(std.path.parent(file) ?? "/") {
+        if !t.optional { fail refuse("the $id home is missing; set it up first.") }
+        files.note(NAME, id, "skipped", "home does not exist")
+        return
+    }
+    let before = files.read(file)?
+    if before is .None && kind.existing {
+        if !t.optional { fail refuse("the $id configuration file is missing.") }
+        files.note(NAME, id, "skipped", "configuration file does not exist")
+        return
+    }
+    let source: str = if before is .Some(b) { b.clone() } else { "" }
+    let after = if kind.toml { propose_toml(t, kind, options, origin, source, mut files)? }
+    else {
+        if source.trim().len() == 0 { source = "{}\n" }
+        propose_json(t, kind, options, origin, file, source, mut files)?
+    }
+    // A missing or blank file whose projection adds nothing stays as it is.
+    if after == source && !(before is .Some(b) && b == source) { return }
+    let names: Vec<str> = []
+    for c in t.contexts { names.push(server_name(c)) }
+    files.propose(NAME, file, after, "MCP servers ${std.text.join(names, ", ")}")?
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let origin = validate(options)?
+    let bridge_homes: Vec<str> = if options.bridge is .Some(b) { b.homes.clone() } else { [] }
+    let selectors: Vec<str> = options.homes ?? []
+    selectors.append_cloned(options.optional)
+    selectors.append_cloned(bridge_homes)
+    harness.require_matches(NAME, context.homes, selectors)?
+    let selected = harness.select(context.homes, options.homes, HARNESSES)
+    if selected.len() == 0 { fail refuse("no harness homes are selected.") }
+    let optional = harness.select(context.homes, .Some(options.optional.clone()), [])
+    let bridges = harness.select(context.homes, .Some(bridge_homes), [])
+    for b in bridges {
+        if !selected.any({ s => s.id == b.id }) || !native(b.harness).bridge {
+            fail refuse("mcp-remote homes must be selected homes that support the bridge.")
+        }
+    }
+    for home in selected {
+        let .Some(at) = options.access.find_index({ a => a.scope == home.scope }) else {
+            fail refuse("no access is declared for the ${home.scope} scope (${home.id}).")
+        }
+        let contexts = options.access[at].contexts.clone()
+        let unwanted: Vec<str> = []
+        for c in options.connections {
+            if !contexts.contains(c.context) { unwanted.push(server_name(c.context)) }
+        }
+        let executable: Option<str> = .None
+        if options.bridge is .Some(b) && bridges.any({ x => x.id == home.id }) { executable = .Some(context.expand(b.executable)) }
+        let target = Target { home: home.clone(), contexts, unwanted, optional: optional.any({ o => o.id == home.id }), executable }
+        propose_home(target, options, origin, mut files)?
+    }
+}

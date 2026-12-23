@@ -1,7 +1,8 @@
 # Distribution
 
-Machines ships as one standalone executable per platform, built with
-`bun build --compile` and installed through mise's `github:` backend.
+Machines ships as one native executable per platform, compiled from
+[Blood](https://github.com/anomalyco/blood) and installed through mise's
+`github:` backend. It contains no JavaScript engine and no WebAssembly.
 
 ## Install
 
@@ -13,20 +14,30 @@ Add Machines to a mise config (global or a project's `mise.toml`):
 ```
 
 or run `MISE_USE_VERSIONS_HOST=false mise use -g github:samaluk/machines@0.7.0`
-to install directly from GitHub. No `asset_pattern`,
-`bin`, `bin_path` or `rename_exe` is needed: each archive holds a single
-`machines` at its root, which mise puts on `PATH`. The executable needs no Bun
-or Node. Private release mirrors require a GitHub token with read access.
+to install directly from GitHub. No `asset_pattern`, `bin`, `bin_path` or
+`rename_exe` is needed: each archive holds a single `machines` at its root,
+which mise puts on `PATH`. Private release mirrors require a GitHub token with
+read access.
+
+| Platform       | Needs                                                            |
+| -------------- | ---------------------------------------------------------------- |
+| `darwin-arm64` | macOS 15 or newer                                                |
+| `linux-x64`    | An x86-64-v3 CPU (AVX2) and glibc 2.34, such as Debian 12 or later |
+
+To roll back, pin the previous version and run `mise install`. Versions keep no
+state of their own, and files applied by one stay converged under the other.
 
 ## Build
 
 ```sh
-mise exec -- pnpm exec vp run build           # dist/ for darwin-arm64 and linux-x64
-mise exec -- pnpm exec vp run build linux-x64 # only the named target
+mise install
+mise exec -- blood pkg fetch
+mise exec -- scripts/build.sh            # every target this host can build
+mise exec -- scripts/build.sh linux-x64  # only the named target
 ```
 
-`scripts/build.ts` reads the version from `packages/cli/package.json` (which
-`machines --version` reports) and writes to `dist/`:
+`scripts/build.sh` reads the version from `src/version.blood` and writes to
+`dist/`:
 
 | File                                    | Contents                               |
 | --------------------------------------- | -------------------------------------- |
@@ -34,109 +45,148 @@ mise exec -- pnpm exec vp run build linux-x64 # only the named target
 | `machines-<version>-<os>-<arch>.tar.gz` | A single `machines`; the release asset |
 | `SHA256SUMS`                            | Checksums of the archives              |
 
-Targets are `darwin-arm64` (`bun-darwin-arm64`) and `linux-x64`
-(`bun-linux-x64-baseline`, glibc, no AVX2 requirement). Bun cross-compiles
-both from one machine, downloading the target runtime on first use. The
-executables don't autoload `.env` or `bunfig.toml` from the working directory.
+The compiler is pinned to Blood 0.0.19 in `mise.toml`, with checksums in
+`mise.lock`. Library sources are pinned by content hash in `package.lock`.
+Upgrade both together, because Blood has no backward compatibility before 1.0.
+
+- **macOS** needs the Xcode Command Line Tools.
+- **Linux** needs Clang 19 and LLD. Clang 16 rejects the code Blood 0.0.19
+  generates, and other versions are untested
+  ([anomalyco/blood#1135](https://github.com/anomalyco/blood/issues/1135)).
+- **Older Linux systems.** The build fails if the executable needs a glibc newer
+  than 2.34, and CI also starts it on that version. Otherwise a build on a newer
+  system could pass every test there and still not start on an older one.
+- **Linux from macOS** needs Docker. The script builds inside the container that
+  `scripts/linux.Dockerfile` describes.
+
+## Verify
+
+`mise exec -- hk check --all` runs these in order. CI runs them on macOS arm64
+and Linux x64.
+
+| Layer             | What it covers                                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `blood check`     | Types, ownership, declared effects and failures, and access between namespaces.                                                   |
+| `blood lint src`  | Compiler lints. Any warning fails.                                                                                                |
+| `blood test`      | Unit and property tests, real files, locks and processes, and the two crash checks below.                                         |
+| `tests/contract`  | 49 scenarios (443 commands) in synthetic homes, compared with results recorded from the v0.10.4 release: output, exit codes, files and permissions. |
+| `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |
+
+- **Crash safety.** `src/host_tests.blood` runs the real replacement code on a
+  simulated disk and cuts the power before and after every write, flush and
+  rename. The target must hold the old or the new contents each time.
+- **Apply protocol.** `src/apply_model_tests.blood` explores every interleaving
+  of two applies, an editor that ignores the lock, and a crash at any step. No
+  file is torn, the lock is never shared, and an edit made before the final
+  check is never lost. Removing the lock, the check or the atomic write makes it
+  fail.
+
+The scenarios are written in Python so that they judge the executable without
+sharing its compiler or standard library. To compare two executables directly,
+or to check mise installs, upgrades and rollbacks, run:
+
+```sh
+python3 tests/contract/run.py dist/machines-darwin-arm64 --baseline path/to/other/machines
+python3 tests/mise_upgrade.py machines-0.10.4-darwin-arm64.tar.gz dist/machines-0.11.0-darwin-arm64.tar.gz
+python3 scripts/quickstart.py dist/machines-darwin-arm64
+```
+
+The scenarios use the fixed directory `/tmp/machines-contract`, because recorded
+hashes include paths. A run refuses to start while that directory exists.
+
+`tests/mise_upgrade.py` serves both archives from a local stand-in for the
+GitHub API, with an isolated mise home. All of these stub external programs.
+None of them read your configuration.
 
 ## Release
 
-Bump `version` in `packages/cli/package.json`, commit, and push a tag
-`v<version>`. `.github/workflows/release.yml` checks that the tag matches the
-version, runs `hk check --all`, builds each target on its own
-runner (macOS arm64 and Linux x64), checks the executable without Bun on
-`PATH`, and runs the checked-in quickstart with mise 2026.11.12 and an isolated
-home. Once those checks pass it publishes the archives, checksums, third-party
-notices, and the JavaScript application bundle for relinking with a modified
-Bun runtime. See the [third-party notices](../THIRD_PARTY_NOTICES.md).
-`.github/workflows/ci.yml` runs the same hk checks on pull requests and `main`.
-
-To exercise a release candidate before tagging, run the quickstart smoke check
-with the binary for your host:
+Bump `VERSION` in `src/version.blood`, commit, and push a tag `v<version>`.
+`.github/workflows/release.yml` checks that the tag matches, runs the full check
+and the quickstart on each platform, then publishes the archives, checksums and
+[third-party notices](../THIRD_PARTY_NOTICES.md). Afterwards it installs the
+public release through mise and repeats the quickstart. To check an existing
+release, run the **Published quickstart** workflow with its tag, or:
 
 ```sh
-mise exec -- pnpm exec vp run smoke:quickstart dist/machines-darwin-arm64
-# On Linux x86-64:
-mise exec -- pnpm exec vp run smoke:quickstart dist/machines-linux-x64
-```
-
-After publishing, the release workflow checks the public install on macOS
-arm64 and Linux x64. It downloads the starter files from the published tag
-and installs that exact release through mise with an isolated home and no
-credentials. It verifies that preview leaves the greeting file absent, then
-applies the setup and checks convergence. To check an existing release, run
-the **Published quickstart** workflow with its tag or run the check locally:
-
-```sh
-mise exec -- pnpm exec vp run smoke:quickstart --published samaluk/machines v0.7.0
+python3 scripts/quickstart.py --published samaluk/machines v0.7.0
 ```
 
 ## Asset names and mise
 
 mise's github backend scores each asset for the host OS, architecture and libc,
 prefers archives, and penalizes checksum files. The names
-`machines-<version>-darwin-arm64.tar.gz` and
-`machines-<version>-linux-x64.tar.gz` are matched without options; mise
-reads the digest GitHub reports for each asset.
+`machines-<version>-darwin-arm64.tar.gz` and `machines-<version>-linux-x64.tar.gz`
+are matched without options. mise reads the digest GitHub reports for each
+asset.
 
-Verified with mise 2026.11.12 against a local fake GitHub releases API
-(`api_url` pointed at it, isolated `MISE_DATA_DIR`): `mise install` chose
-`machines-0.1.0-darwin-arm64.tar.gz` on macOS arm64, installed
-`<install>/machines`, and `mise exec -- machines --version` printed
-`machines v0.1.0`; `mise lock --platform linux-x64,macos-arm64` chose the
-`linux-x64` and `darwin-arm64` archives respectively.
+## Benchmarks
 
-## Compiler choice
+```sh
+python3 scripts/bench.py v0.10.4=path/to/old/machines native=dist/machines-darwin-arm64
+```
 
-Requirements: (a) runs without Bun or Node installed; (b) loads the user's
-external TOML configuration and retains compatibility with executable
-TypeScript configs, erasing `import type` lines; (c)
-Effect 4.1.4 and `@effect/platform-bun` work; (d) darwin-arm64 and linux-x64
-from one machine.
+The script interleaves 40 runs of each executable in synthetic homes and prints
+medians. "First run" starts a fresh copy of the file, which on macOS includes
+the system's scan of a new executable. "plan" edits 40 Codex configurations of
+about 600 lines.
 
-### `bun build --compile` (chosen)
+Measured on 2026-12-23 against the v0.10.4 release, which embedded Bun:
 
-Manual tests used Bun 1.4.5 on a macOS arm64 build host on 2026-11-23.
+| macOS 27.2, Apple M1 Pro | v0.10.4 | native |
+| ------------------------ | ------: | -----: |
+| Executable, MB           |    90.1 |    2.0 |
+| Archive, MB              |    41.0 |    1.0 |
+| First run, ms            |     905 |    198 |
+| `--version`, ms          |    57.5 |    4.9 |
+| `plan`, ms               |     172 |     41 |
+| Peak memory, `plan`, MB  |      75 |      7 |
 
-- (a) Both executables ran on their target platforms with `PATH=/usr/bin:/bin`
-  and without Bun or Node.
-- (b) In a temp folder holding only a `machines.config.ts` whose first line is
-  `import type { MachinesConfig } from "./types-that-do-not-exist.ts"`,
-  `machines bootstrap describe` printed the config's directory, expanded
-  executable and named scope on both platforms; `MACHINES_CONFIG` works too.
-  The embedded runtime transpiles the file at `import()`.
-- (c) The whole CLI (375 modules: Effect CLI, platform-bun services, child
-  processes, `Bun.TOML`) bundles unchanged; `--help`, `--version` and
-  `bootstrap describe` behave as from source.
-- (d) Both targets built on the macOS arm64 build host in about 3 seconds each.
+| Linux x64, emulated      | v0.10.4 | native |
+| ------------------------ | ------: | -----: |
+| Executable, MB           |   110.0 |    2.3 |
+| Archive, MB              |    51.9 |    1.1 |
+| `--version`, ms          |     823 |     24 |
+| `plan`, ms               |    1651 |    101 |
+| Peak memory, `plan`, MB  |     120 |     12 |
 
-Costs: executables are about 90 MB (darwin-arm64) and 110 MB (linux-x64),
-about 40 MB and 51 MB as archives. The executable doesn't expose its bundled
-packages to the config, so a config should use only `import type` and relative
-imports.
+The Linux sizes are exact. The Linux times come from Rosetta on the same Mac,
+which slows Bun's just-in-time compiler far more than native code, so don't read
+them as the speedup on real hardware. The release workflow records times on a
+hosted x64 runner.
 
-### vercel-labs/scriptc 0.4.16 (rejected)
+## Changes from the Bun release
 
-scriptc is an experimental ahead-of-time compiler from TypeScript to native
-code. The darwin-arm64 archive from its GitHub release (checksum matched
-`SHA256SUMS`; a plain tarball with no install script) was tested in a scratch
-directory:
+Commands, flags, output, JSON, exit codes, file contents and permissions match
+v0.10.4, except:
 
-- (b) fails by design: a compiled program embeds no JavaScript engine, so
-  `eval`, `vm` and loading source at runtime are unsupported. A three-line
-  probe, `await import(process.argv[2])`, fails to build with `SC1090: dynamic
-  import() with a specifier that cannot be bounded at build time`. Machines'
-  `import(source.value)` in `packages/cli/src/config.ts` fails the same way.
-- (c) `scriptc build packages/cli/src/main.ts` reported 9 errors: unsupported
-  syntax (`Option.none<string>` as an instantiation expression), `Bun.TOML`
-  (`bun-types` can't be compiled), Effect classes with computed members
-  (`SC8011`), and values crossing into a "Node island" (`SC8010`).
-  `scriptc coverage` aborted with an internal error.
-- (a) only partially holds: npm packages outside its native subset run in
-  "Node islands", which need a Node executable at runtime.
-- (d) is supported in principle (zig plus per-target runtime packs), but the
-  failures above made it moot.
+- **Platforms.** v0.10.4 ran on macOS 13, on glibc 2.17 and without AVX2.
+- **TypeScript configs** are read as data and never executed. See the
+  [README](../README.md#configure).
+- **Invalid settings** are reported in Machines' own words. The first line and
+  exit code are unchanged, and values are no longer echoed.
+- **TOML files containing dates** can now be edited. v0.10.4 refused them.
+- **Help** is never colored.
+- **Unreachable peers** list their JSON members in the same order as other hosts.
+- **Ctrl-C while waiting for a busy lock** exits at once. v0.10.4 first waited
+  for the lock's 20-second limit.
+- `MACHINES_SKILL_HOME_INTENT_SOURCE`, a test setting, names an executable
+  rather than a JavaScript file.
 
-Using scriptc would mean replacing the TypeScript config with a data format,
-replacing `@effect/platform-bun`, and rewriting parts of Effect usage, which
-contradicts the design.
+## Compiler risks
+
+Blood is early pre-alpha, and its ownership checker has
+[known gaps](https://github.com/anomalyco/blood/blob/v0.0.19/.github/SECURITY.md).
+During this rewrite, `blood check` accepted one invalid move that `blood build`
+rejected. So the full check always builds, and the contract scenarios also
+passed in an AddressSanitizer build:
+
+```sh
+blood build machines.main --asan -o machines-asan
+python3 tests/contract/run.py machines-asan
+```
+
+Machines uses none of Blood's TLS. It uses Blood's unaudited SHA-256 to detect
+changed files, where v0.10.4's recorded hashes confirm the results, and its
+SHA-1 for the WebSocket handshake. All its network clients are limited to plain
+loopback connections, apart from the TCP checks `machines status` is configured
+to make.

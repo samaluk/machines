@@ -1,0 +1,154 @@
+/// A Git checkout: identity, its worktree group, and how Git sees paths inside it.
+namespace inventory
+
+pub struct Worktree {
+    pub path: str
+    pub available: bool
+}
+
+pub struct Checkout {
+    pub path: str
+    pub common: str
+    pub origin: Option<str>
+    pub origin_issue: Option<host.Reason>
+    pub worktrees: Vec<Worktree>
+    /// Resolved paths of the available worktrees.
+    priv registered: Vec<str>
+}
+
+priv fn git(at: str, args: [str]) -> host.Captured needs { host.Os } fails { host.Reason } {
+    let argv: Vec<str> = ["git", "-C", at.clone()]
+    for a in args { argv.push(a.clone()) }
+    host.capture(host.Command {
+        argv,
+        env: [
+            ("GIT_OPTIONAL_LOCKS", .Some("0")), ("GIT_DIR", .None), ("GIT_WORK_TREE", .None),
+            ("GIT_COMMON_DIR", .None), ("GIT_INDEX_FILE", .None),
+        ],
+    })?
+}
+
+priv fn require_git(at: str, args: [str], action: str) -> host.Captured needs { host.Os } fails { exit.Failure } {
+    try { git(at, args)? } catch { reason => fail .Refusal("Could not $action (${reason.code()}).") }
+}
+
+priv fn without_newline(s: str) -> str { if s.ends_with("\n") { doc.cut(s, 0, s.len() - 1) } else { s.clone() } }
+
+/// `github.com/owner/name` for a GitHub remote, without credentials.
+priv fn github_origin(remote: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(remote)
+    let rest = ""
+    for prefix in ["https://github.com/", "ssh://git@github.com/", "git@github.com:"] {
+        if lower.starts_with(prefix) { rest = doc.cut(lower, prefix.len(), lower.len()) }
+    }
+    let parts = rest.split("/")
+    if parts.len() != 2 || parts[0].len() == 0 { return .None }
+    for i in 0..parts[0].len() {
+        let c = parts[0].byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-') { return .None }
+    }
+    let name = if parts[1].ends_with(".git") { doc.cut(parts[1], 0, parts[1].len() - 4) } else { parts[1].clone() }
+    for i in 0..parts[1].len() {
+        let c = parts[1].byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return .None }
+    }
+    if name.len() == 0 || name == "." || name == ".." { return .None }
+    .Some("github.com/${parts[0]}/$name")
+}
+
+/// The configured origin, only when Git would really contact that same repository.
+priv fn read_origin(at: str) -> (Option<str>, Option<host.Reason>) needs { host.Os } {
+    let configured = try git(at, ["config", "--local", "--null", "--get-all", "remote.origin.url"])
+    let effective = try git(at, ["remote", "get-url", "--all", "origin"])
+    let .Ok(c) = configured else {
+        return (.None, configured.err())
+    }
+    let .Ok(e) = effective else { return (.None, effective.err()) }
+    if c.code == 1 && e.code == 2 { return (.None, .None) }
+    if c.code > 1 || e.code != 0 { return (.None, .Some(.CommandFailed)) }
+    if c.code != 0 || c.stdout.len() == 0 { return (.None, .None) }
+    let identity = github_origin(doc.cut(c.stdout, 0, c.stdout.len() - 1))
+    let actual = github_origin(without_newline(e.stdout))
+    let same = identity is .Some(a) && actual is .Some(b) && a == b
+    (if same { identity.clone() } else { .None }, .None)
+}
+
+pub fn open(path: str) -> Checkout needs { host.Os } fails { exit.Failure } {
+    let not_root = "Select a Git checkout root (the main checkout or a linked worktree)."
+    let .Some(at) = host.real_path(path) else { fail .Refusal(not_root) }
+    let root = require_git(at, ["rev-parse", "--show-toplevel"], "inspect the Git checkout")?
+    if root.code != 0 || root.stdout != "$at\n" { fail .Refusal(not_root) }
+    let common = require_git(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"], "read the common Git directory")?
+    let common_directory = without_newline(common.stdout)
+    if common.code != 0 || !common_directory.starts_with("/") { fail .Refusal("Could not read the common Git directory.") }
+    let listing = require_git(at, ["worktree", "list", "--porcelain", "-z"], "read the Git worktree list")?
+    if listing.code != 0 { fail .Refusal("Could not read the Git worktree list (command-failed).") }
+
+    let worktrees: Vec<Worktree> = []
+    let registered: Vec<str> = []
+    for record in listing.stdout.split("\0\0") {
+        let fields = record.split("\0")
+        if !fields[0].starts_with("worktree ") || fields.contains("bare") { continue }
+        let place = doc.cut(fields[0], 9, fields[0].len())
+        let prunable = fields.any({ f => f == "prunable" || f.starts_with("prunable ") })
+        let actual: Option<str> = if prunable { .None } else { host.real_path(place) }
+        worktrees.push(Worktree { path: place, available: actual is .Some(_) })
+        if actual is .Some(a) { registered.push(a.clone()) }
+    }
+    if !registered.contains(at) { fail .Refusal("Checkout is not a registered Git worktree.") }
+    let (origin, origin_issue) = read_origin(at)
+    Checkout { path: at, common: common_directory, origin, origin_issue, worktrees, registered }
+}
+
+/// The resolved form of a path naming one of this group's worktrees.
+pub fn Checkout.worktree(c: Checkout, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    let .Some(actual) = host.real_path(path) else { return .None }
+    if c.registered.contains(actual) { .Some(actual) } else { .None }
+}
+
+/// `tracked`, `ignored`, `unignored` or `unavailable`.
+priv fn git_visibility(c: Checkout, destination: str, worktree: str) -> str needs { host.Os } fails { host.Reason } {
+    if !c.registered.contains(worktree) || !destination.starts_with("$worktree/") { return "unavailable" }
+    let path = std.path.normalize(doc.cut(destination, worktree.len() + 1, destination.len()))
+    if path == "." || path == ".." || path.starts_with("../") { return "unavailable" }
+    let index = git(worktree, ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", path.clone()])?
+    if index.code != 0 { fail .CommandFailed }
+    if index.stdout.len() > 0 { return "tracked" }
+    let ignored = git(worktree, ["check-ignore", "--no-index", "-q", "--", path])?
+    if ignored.code == 0 { return "ignored" }
+    if ignored.code == 1 { return "unignored" }
+    fail .CommandFailed
+}
+
+pub struct Visibility {
+    pub state: str
+    pub issue: Option<str>
+}
+
+pub fn Checkout.visibility(c: Checkout, destination: str, worktree: str) -> Visibility needs { host.Os } {
+    try { Visibility { state: git_visibility(c, destination, worktree)?, issue: .None } } catch {
+        reason => Visibility { state: "unavailable", issue: .Some(reason.code()) },
+    }
+}
+
+pub fn Checkout.value(c: Checkout) -> doc.Value {
+    let worktrees: Vec<doc.Value> = []
+    for w in c.worktrees { worktrees.push(.Object([doc.member("path", doc.text(w.path)), doc.member("available", .Bool(w.available))])) }
+    let out: Vec<doc.Member> = [
+        doc.member("checkout", doc.text(c.path)),
+        doc.member("commonDirectory", doc.text(c.common)),
+        doc.member("origin", doc.opt_text(c.origin)),
+    ]
+    if c.origin_issue is .Some(reason) { out.push(doc.member("originIssue", doc.text(reason.code()))) }
+    out.push(doc.member("worktrees", .List(worktrees)))
+    .Object(out)
+}
+
+/// Whether anything is at `path`: `present`, `absent` or `unavailable`.
+pub fn presence(path: str) -> str needs { std.sys.Fs } {
+    match host.present(path) {
+        .Some(there) => if there { "present" } else { "absent" },
+        .None => "unavailable",
+    }
+}

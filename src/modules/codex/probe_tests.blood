@@ -1,0 +1,24 @@
+namespace codex
+
+priv fn session(note: str, tools: str) -> doc.Value fails { exit.Failure } {
+    doc.parse_json("{\"instructions\":\"\",\"input\":[{\"role\":\"developer\",\"content\":[{\"text\":\"base\"}$note]}],\"tools\":[$tools]}")?
+}
+
+test "only deferring tool namespaces behind tool_search is accepted" {
+    let note = ",{\"text\":\"<tools>\\nDeferred tool namespaces:\\n- agents: many\\n</tools>\"}"
+    let shell = "{\"name\":\"exec\"}"
+    let search = "{\"type\":\"tool_search\"}"
+    let fallback = session("", "$shell,{\"type\":\"namespace\",\"name\":\"agents\"}")?
+    assert search_equivalent(fallback, session(note, "$shell,$search")?)
+    // Unchanged requests, dropped or kept tools, a second search and other notes are refused.
+    assert !search_equivalent(fallback, fallback)
+    assert !search_equivalent(fallback, session(note, search)?)
+    assert !search_equivalent(fallback, session(note, "$shell,{\"name\":\"agents\"},$search")?)
+    assert !search_equivalent(fallback, session(note, "$shell,$search,$search")?)
+    assert !search_equivalent(fallback, session(",{\"text\":\"other\"}", "$shell,$search")?)
+}
+
+test "only dated rollouts are sessions" {
+    assert is_rollout("rollout-2026-11-24T10-00-00-abc.jsonl")
+    assert !is_rollout("rollout-2026-11-24T10-00-00-.jsonl") && !is_rollout("rollout.jsonl") && !is_rollout("rollout-2026-11-24T10-00-00-abc.json")
+}

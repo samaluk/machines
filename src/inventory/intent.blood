@@ -1,0 +1,151 @@
+/// Skill Home's version-1 `intent` JSON: declared placements and project bindings.
+namespace inventory
+
+pub struct IntendedProject {
+    pub cwd: str
+    pub common: str
+    /// `None` for a binding to one checkout.
+    pub scope: Option<doc.Value>
+    /// The whole record, as reported.
+    pub value: doc.Value
+}
+
+pub struct Placement {
+    pub destination: str
+    pub target: str
+    pub profile: str
+    pub provider: str
+    pub entry: str
+    /// The reported fields without `project`.
+    pub value: Vec<doc.Member>
+    pub project: Option<IntendedProject>
+}
+
+pub struct Binding {
+    pub common: str
+    pub worktrees: Vec<str>
+    pub value: Vec<doc.Member>
+}
+
+pub struct Configured {
+    pub machine: str
+    pub revision: str
+    pub enrollment: str
+    pub placements: Vec<Placement>
+    pub bindings: Vec<Binding>
+}
+
+pub enum Policy {
+    Unavailable(str)
+    NotConfigured
+    Configured(Configured)
+}
+
+priv fn absolute(v: doc.Value, at: str, key: str) -> str fails { doc.Invalid } {
+    let path = doc.need_str(v, at, key)?
+    doc.ensure(path.starts_with("/"), doc.under(at, key), "expected an absolute path")?
+    path
+}
+
+priv fn absolutes(v: doc.Value, at: str, key: str) -> Vec<str> fails { doc.Invalid } {
+    let paths = doc.strings(doc.need(v, at, key)?, doc.under(at, key))?
+    for p in paths { doc.ensure(p.starts_with("/"), doc.under(at, key), "expected absolute paths")? }
+    paths
+}
+
+/// Only these string members, in this order.
+priv fn picked(v: doc.Value, at: str, names: [str]) -> Vec<doc.Member> fails { doc.Invalid } {
+    let out: Vec<doc.Member> = []
+    for name in names { out.push(doc.member(name, doc.text(doc.need_str(v, at, name)?))) }
+    out
+}
+
+priv fn policy_scope(v: doc.Value) -> doc.Value fails { doc.Invalid } {
+    doc.one_of(doc.need_str(v, "scope", "kind")?, "scope.kind", ["repository", "organization"])?
+    .Object(picked(v, "scope", ["id", "kind", "match", "origin"])?)
+}
+
+priv fn decode_project(v: doc.Value) -> IntendedProject fails { doc.Invalid } {
+    let cwd = absolute(v, "project", "cwd")?
+    let common = absolute(v, "project", "common")?
+    let _ = absolute(v, "project", "exclude")?
+    let value = picked(v, "project", ["cwd", "relative", "common", "exclude", "pattern"])?
+    let scope: Option<doc.Value> = .None
+    if v.get("scope") is .Some(s) {
+        let found = policy_scope(s)?
+        value.push(doc.member("scope", found.clone()))
+        scope = .Some(found)
+    }
+    IntendedProject { cwd, common, scope, value: .Object(value) }
+}
+
+priv fn decode_placement(v: doc.Value) -> Placement fails { doc.Invalid } {
+    let project = doc.need(v, "", "project")?
+    Placement {
+        destination: absolute(v, "", "destination")?,
+        target: doc.need_str(v, "", "target")?,
+        profile: doc.need_str(v, "", "profile")?,
+        provider: doc.need_str(v, "", "provider")?,
+        entry: doc.need_str(v, "", "entry")?,
+        value: picked(v, "", ["destination", "entry", "folder", "profile", "provider", "target"])?,
+        project: if project is .Null { .None } else { .Some(decode_project(project)?) },
+    }
+}
+
+priv fn decode_binding(v: doc.Value) -> Binding fails { doc.Invalid } {
+    let scope = doc.need(v, "", "scope")?
+    let kept: doc.Value = if (scope.str_at("kind") ?? "") == "checkout" { .Object(picked(scope, "scope", ["kind", "id"])?) } else { policy_scope(scope)? }
+    let worktrees = absolutes(v, "", "worktrees")?
+    let _ = absolute(v, "", "path")?
+    let value = picked(v, "", ["id", "path", "common"])?
+    value.push(doc.member("scope", kept))
+    value.push(doc.member("worktrees", doc.texts(worktrees)))
+    Binding { common: absolute(v, "", "common")?, worktrees, value }
+}
+
+priv fn decode_intent(v: doc.Value) -> Option<Configured> fails { doc.Invalid } {
+    doc.ensure(doc.integer(doc.need(v, "", "version")?, "version")? == 1, "version", "expected 1")?
+    let state = doc.need_str(v, "", "state")?
+    doc.one_of(state, "state", ["not-configured", "configured"])?
+    if state == "not-configured" { return .None }
+    let enrollment = doc.need_str(v, "", "enrollment")?
+    doc.one_of(enrollment, "enrollment", ["enrolled", "changed", "not-enrolled"])?
+    let placements: Vec<Placement> = []
+    for p in doc.items(doc.need(v, "", "placements")?, "placements")? { placements.push(decode_placement(p)?) }
+    let bindings: Vec<Binding> = []
+    for b in doc.items(doc.need(v, "", "bindings")?, "bindings")? { bindings.push(decode_binding(b)?) }
+    .Some(Configured { machine: doc.need_str(v, "", "machine")?, revision: doc.need_str(v, "", "catalogRevision")?, enrollment, placements, bindings })
+}
+
+/// What a source answered: its JSON, or why there is none.
+pub struct Observation {
+    pub value: doc.Value
+    pub issue: Option<str>
+}
+
+pub fn Observation.reason(o: Observation) -> str {
+    if o.issue is .Some(issue) { return issue.clone() }
+    if o.value is .Null { "no-response" } else { "invalid-response" }
+}
+
+/// The declared policy limited to this checkout's worktree group.
+pub fn select_policy(c: Checkout, o: Observation) -> Policy {
+    let decoded = try { decode_intent(o.value)? } catch { doc.Invalid { .. } => return .Unavailable(o.reason()) }
+    let .Some(intent) = decoded else { return .NotConfigured }
+    let bindings: Vec<Binding> = []
+    let bound: Vec<str> = []
+    for b in intent.bindings {
+        if b.common != c.common || !b.worktrees.contains(c.path) { continue }
+        bindings.push(b.clone())
+        for w in b.worktrees { bound.push(w.clone()) }
+    }
+    let placements: Vec<Placement> = []
+    for p in intent.placements {
+        let here = true
+        if p.project is .Some(project) {
+            here = project.common == c.common && bound.contains(project.cwd) && c.worktrees.any({ w => w.available && w.path == project.cwd })
+        }
+        if here { placements.push(p.clone()) }
+    }
+    .Configured(Configured { machine: intent.machine.clone(), revision: intent.revision.clone(), enrollment: intent.enrollment.clone(), placements, bindings })
+}

@@ -1,0 +1,135 @@
+/// Finding, reading and validating the user's Machines configuration.
+namespace config
+
+pub struct Bootstrap {
+    pub directory: Option<str> = .None
+    pub executable: Option<str> = .None
+    pub scopes: Vec<(str, str)> = []
+    pub default_scope: Option<str> = .None
+}
+
+pub struct Loaded {
+    pub bootstrap: Bootstrap
+    pub status: Option<status.Options>
+    pub installation: registry.Installation
+}
+
+const TOML_NAME: str = "machines.config.toml"
+const SCRIPT_NAME: str = "machines.config.ts"
+
+/// `MACHINES_CONFIG`, else the nearest config, preferring TOML within the same directory.
+priv fn find() -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { exit.Failure } {
+    if std.sys.Env.var("MACHINES_CONFIG") is .Some(path) { return .Some(host.absolute(path)) }
+    let directory = host.absolute(".")
+    loop {
+        for name in [TOML_NAME, SCRIPT_NAME] {
+            let candidate = std.path.join(directory, name)
+            let .Some(found) = host.present(candidate) else { fail .Config("Could not inspect configuration $candidate.") }
+            if found { return .Some(candidate) }
+        }
+        if directory == "/" { return .None }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+priv fn read_data(path: str) -> doc.Value needs { std.sys.Fs } fails { exit.Failure } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Config("Could not read configuration $path.") }
+    // The parser's own message could quote raw configuration values.
+    if path.ends_with(".json") {
+        try { doc.parse_json(text)? } catch { _ => fail .Config("Could not parse JSON configuration $path.") }
+    } else {
+        try { doc.parse_toml(text)? } catch { _ => fail .Config("Could not parse TOML configuration $path.") }
+    }
+}
+
+priv fn read_script(path: str) -> doc.Value needs { std.sys.Fs } fails { exit.Failure } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Config("Could not load $path: it can't be read.") }
+    let known: Vec<doc.Member> = []
+    try {
+        for i in script.imports(text)? {
+            let target = if i.path.starts_with("/") { i.path.clone() } else { std.path.normalize(std.path.join(std.path.parent(path) ?? "/", i.path)) }
+            known.push(doc.Member { key: i.name.clone(), value: read_data(target)? })
+        }
+        script.evaluate(text, move known)?
+    } catch {
+        script.Unsupported { line } => fail .Config("Could not load $path: line $line needs JavaScript, which Machines doesn't run. Export plain values with `export default { ... }`, or move the settings to $TOML_NAME."),
+        exit.Failure.Config(message) => fail .Config(message),
+        exit.Failure.Refusal(message) => fail .Config(message),
+        exit.Failure.Exit(_) => fail .Config("Could not load $path."),
+    }
+}
+
+priv fn decode_bootstrap(v: doc.Value, context: harness.Context) -> Bootstrap fails { doc.Invalid } {
+    let .Some(table) = v.get("bootstrap") else { return Bootstrap {} }
+    let at = "bootstrap"
+    doc.shape(table, at, ["directory", "executable", "scopes", "defaultScope"])?
+    let scopes: Vec<(str, str)> = []
+    if table.get("scopes") is .Some(found) {
+        for m in doc.members(found, "bootstrap.scopes")? {
+            scopes.push((m.key.clone(), doc.string(m.value, "bootstrap.scopes.${m.key}")?))
+        }
+    }
+    let directory = doc.opt_str(table, at, "directory")?
+    let executable = doc.opt_str(table, at, "executable")?
+    Bootstrap {
+        directory: if directory is .Some(d) { .Some(context.expand(d)) } else { .None },
+        executable: if executable is .Some(e) { .Some(context.expand(e)) } else { .None },
+        scopes,
+        default_scope: doc.opt_str(table, at, "defaultScope")?,
+    }
+}
+
+priv struct Sections {
+    bootstrap: Bootstrap
+    status: Option<status.Options>
+    homes: Vec<harness.Home>
+    modules: Vec<doc.Member>
+}
+
+priv fn decode_sections(v: doc.Value, context: harness.Context) -> Sections fails { doc.Invalid } {
+    doc.shape(v, "", ["bootstrap", "status", "homes", "modules"])?
+    Sections {
+        bootstrap: decode_bootstrap(v, context)?,
+        status: if v.get("status") is .Some(s) { .Some(status.decode(s)?) } else { .None },
+        homes: harness.decode_homes(v.get("homes"), context)?,
+        modules: if v.get("modules") is .Some(m) { doc.members(m, "modules")? } else { [] },
+    }
+}
+
+/// Load and validate everything before any command runs.
+pub fn load() -> Loaded needs { std.sys.Fs, std.sys.Env } fails { exit.Failure } {
+    let .Some(home) = std.sys.Env.var("HOME") else { fail .Config("HOME is not set.") }
+    let context = harness.Context { home, homes: [] }
+    let .Some(source) = find()? else {
+        return Loaded { bootstrap: Bootstrap {}, status: .None, installation: registry.Installation { context, modules: [] } }
+    }
+    let document = if source.ends_with(".toml") || source.ends_with(".json") { read_data(source)? } else { read_script(source)? }
+    let sections = try { decode_sections(document, context)? } catch {
+        doc.Invalid { message } => fail .Config("$source is invalid:\n$message"),
+    }
+    let places: Vec<str> = []
+    for h in sections.homes {
+        let place = std.path.normalize(h.path)
+        if !h.path.starts_with("/") || place == "/" || places.contains(place) {
+            fail .Config("Harness home \"${h.id}\" must have a unique absolute directory other than the filesystem root.")
+        }
+        places.push(place)
+    }
+    let modules: Vec<registry.Module> = []
+    for m in sections.modules {
+        if !registry.is_known(m.key) {
+            let names: Vec<str> = []
+            for n in registry.NAMES { names.push(n.clone()) }
+            fail .Config("Unknown module \"${m.key}\". Available: ${std.text.join(names, ", ")}.")
+        }
+        let options: doc.Value = if m.value is .Null { .Object([]) } else { m.value.clone() }
+        modules.push(try { registry.decode(m.key, options)? } catch {
+            doc.Invalid { message } => fail .Config("Module \"${m.key}\" options are invalid:\n$message"),
+        })
+    }
+    Loaded {
+        bootstrap: sections.bootstrap.clone(),
+        status: sections.status.clone(),
+        installation: registry.Installation { context: harness.Context { home: context.home.clone(), homes: sections.homes.clone() }, modules },
+    }
+}

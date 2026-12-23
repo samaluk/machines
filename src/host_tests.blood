@@ -1,0 +1,147 @@
+namespace host
+
+// --- Crash safety of the production write path ---
+
+const TARGET: str = "/home/settings.json"
+
+priv layer AtomicTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.os.Libc } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.write_durable(TARGET, "old contents", .Stable)?
+    }
+    fn run() fails { std.sys.IoError } { stage_and_rename(TARGET, "new, longer contents", PRIVATE_FILE)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let found = std.text.from_utf8_lossy(std.sys.Fs.read(TARGET)?)
+        found == "old contents" || found == "new, longer contents"
+    }
+}
+
+priv layer InPlaceTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.write_durable(TARGET, "old contents", .Stable)?
+    }
+    fn run() fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(TARGET, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "new, longer contents")?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let found = std.text.from_utf8_lossy(std.sys.Fs.read(TARGET)?)
+        found == "old contents" || found == "new, longer contents"
+    }
+}
+
+test "power loss at any point of a replacement leaves the old or the new file" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.os.Libc, AtomicTarget } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 4
+}
+
+test "the crash sweep catches a writer that isn't atomic" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, InPlaceTarget } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline() && !sweep.passed()
+}
+
+// --- Replacement on a real filesystem ---
+
+priv fn refusal(r: Result<(), exit.Failure>) -> str {
+    if r is .Err(e) { e.message() } else { "accepted" }
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    st.mode.to_u32() & PERMISSIONS
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+test "replacement keeps permissions, creates private files and leaves nothing behind" {
+    provide { host.Os } {
+        let dir = std.r#test.TempDir.with_prefix("machines")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 416)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "old")?
+        write_atomic(path, "new", .Some(b"old"))?
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert mode_of(path) == 416
+        let fresh = dir.join("b.txt")?
+        write_atomic(fresh, "x", .None)?
+        assert mode_of(fresh) == PRIVATE_FILE
+        assert names(dir.path()) == ["a.txt", "b.txt"]
+    }
+}
+
+test "replacement refuses files that changed, appeared, vanished or are links" {
+    provide { host.Os } {
+        let dir = std.r#test.TempDir.with_prefix("machines")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        std.sys.write_text(path, "theirs")?
+        assert refusal(try write_atomic(path, "mine", .Some(b"old"))).contains("changed since planning")
+        assert refusal(try write_atomic(path, "mine", .None)).contains("changed since planning")
+        assert refusal(try write_atomic(dir.join("gone")?, "mine", .Some(b"old"))).contains("changed since planning")
+        let link = dir.join("link")?
+        std.sys.Fs.symlink("a.txt", link)?
+        assert refusal(try write_atomic(link, "mine", .Some(b"theirs"))).contains("symbolic link")
+        assert std.sys.Fs.read_text(path)? == "theirs"
+        assert names(dir.path()) == ["a.txt", "link"]
+    }
+}
+
+// --- Child processes ---
+
+priv fn sh(script: str) -> Command { Command { argv: ["/bin/sh", "-c", script.clone()] } }
+
+priv fn reason(r: Result<Captured, Reason>) -> str {
+    match r {
+        .Ok(c) => "exit ${c.code}: ${c.stdout}",
+        .Err(e) => e.code(),
+    }
+}
+
+test "children are bounded in output and time and report why they failed" {
+    provide { host.Os } {
+        assert reason(try capture(sh("printf hi; echo err >&2; exit 3"))) == "exit 3: hi"
+        assert reason(try capture(Command { argv: ["/nonexistent/tool"] })) == "missing-executable"
+        let loud = sh("yes | head -c 200000")
+        loud.limit = 1000
+        assert reason(try capture(loud)) == "output-too-large"
+        assert reason(try capture(sh("kill -9 $$$$"))) == "read-failed"
+        let echoed = Command { argv: ["/bin/cat"], input: .Some("typed") }
+        assert reason(try capture(echoed)) == "exit 0: typed"
+    }
+}
+
+test "a timeout stops the whole process group" {
+    provide { host.Os } {
+        let dir = std.r#test.TempDir.with_prefix("machines")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let late = dir.join("late")?
+        let slow = sh("(sleep 2; touch $late) & wait")
+        slow.timeout_ns = 200000000
+        assert reason(try capture(slow)) == "timeout"
+        pause(seconds(3))
+        assert !exists(late)
+    }
+}
+
+test "children get exactly the declared environment" {
+    provide { host.Os } {
+        let clean = sh("printf \"$$A-$${HOME:-none}\"")
+        clean.clean = true
+        clean.env = [("A", .Some("1"))]
+        assert reason(try capture(clean)) == "exit 0: 1-none"
+        let dropped = sh("printf \"$${HOME:-none}\"")
+        dropped.env = [("HOME", .None)]
+        assert reason(try capture(dropped)) == "exit 0: none"
+    }
+}
