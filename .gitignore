@@ -1,6 +1,8 @@
-node_modules/
 dist/
 .env
 .env.*
 *.local.toml
 .DS_Store
+.blood/
+__pycache__/
+node_modules/
