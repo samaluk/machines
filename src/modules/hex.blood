@@ -1,0 +1,184 @@
+/// Hex dictation on macOS: its launch agent, and the Global-mode model through Hex's own settings
+/// CLI.
+namespace hex
+
+const NAME: str = "hex"
+const KEY: str = "dictation_processing.default_mode"
+
+pub struct Options {
+    priv executable: str
+    priv label: str
+    priv legacy_label: Option<str>
+    priv service: opencode.Endpoint
+    priv model: str
+}
+
+priv fn is_route(s: str) -> bool {
+    let parts = s.split("/")
+    for part in parts {
+        if part.len() == 0 { return false }
+        for i in 0..part.len() {
+            if std.text.is_ascii_space(part.byte(i)) { return false }
+        }
+    }
+    parts.len() >= 2
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["executable", "label", "legacyLabel", "service", "model"])?
+    let label = doc.need_str(v, "", "label")?
+    doc.ensure(service.is_service_label(label), "label", "expected a service label")?
+    let legacy_label = doc.opt_str(v, "", "legacyLabel")?
+    if legacy_label is .Some(l) { doc.ensure(service.is_service_label(l), "legacyLabel", "expected a service label")? }
+    let endpoint = doc.need(v, "", "service")?
+    doc.shape(endpoint, "service", ["stateHome", "port"])?
+    let model = doc.need_str(v, "", "model")?
+    doc.ensure(is_route(model), "model", "expected provider/model")?
+    Options {
+        executable: doc.need_str(v, "", "executable")?,
+        label,
+        legacy_label,
+        service: opencode.decode_endpoint(endpoint, "service")?,
+        model,
+    }
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("Hex: $message") }
+
+priv struct Resolved {
+    executable: str
+    unit: service.Unit
+    endpoint: opencode.Endpoint
+}
+
+priv fn resolve(options: Options, context: harness.Context) -> Resolved fails { exit.Failure } {
+    if !(std.os.target() is .MacOs) { fail refuse("the Hex launch agent requires macOS.") }
+    let executable = context.expand(options.executable)
+    let state_home = context.expand(options.service.state_home)
+    let same = options.legacy_label is .Some(l) && l == options.label
+    if !service.is_safe_path(executable) || !service.is_safe_path(state_home) || same {
+        fail refuse("declare absolute paths and distinct launch agent labels.")
+    }
+    let unit = service.unit(context.home, .Launchd, service.Spec {
+        label: options.label.clone(), program: executable.clone(), state_home: state_home.clone(),
+    })
+    Resolved { executable, unit, endpoint: opencode.Endpoint { state_home, port: options.service.port } }
+}
+
+priv fn settings(executable: str, args: [str], input: Option<str>) -> str needs { host.Os } fails { exit.Failure } {
+    let argv: Vec<str> = [executable.clone(), "settings"]
+    for a in args { argv.push(a.clone()) }
+    argv.push("--json")
+    let result = try { host.capture(host.Command { argv, input: input.clone(), limit: 1048576 })? } catch {
+        _ => fail refuse("the settings CLI did not complete."),
+    }
+    if result.code != 0 { fail refuse("the settings CLI rejected the command.") }
+    result.stdout
+}
+
+priv fn decode_mode(text: str) -> Option<doc.Value> fails { doc.Invalid } {
+    let v = try { doc.parse_json(text)? } catch { _ => fail doc.invalid("", "expected JSON") }
+    doc.one_of(doc.need_str(v, "", "status")?, "status", ["settings"])?
+    let row: Option<doc.Value> = .None
+    for entry in doc.items(doc.need(v, "", "settings")?, "settings")? {
+        let key = doc.need_str(entry, "", "key")?
+        let _ = doc.need(entry, "", "writable")?
+        let writable = doc.opt_bool(entry, "", "writable")? ?? false
+        let _ = doc.members(doc.need(entry, "", "value")?, "value")?
+        if key == KEY && writable && row is .None { row = .Some(doc.need(entry, "", "value")?.to_owned()) }
+    }
+    row
+}
+
+/// The Global-mode settings, whose post-processing model is text or null.
+priv struct Mode { value: doc.Value }
+
+priv fn Mode.model(m: Mode) -> Option<str> {
+    if m.value.get("post_processing") is .Some(p) { p.str_at("model") } else { .None }
+}
+
+priv fn read_mode(executable: str) -> Mode needs { host.Os } fails { exit.Failure } {
+    let raw = settings(executable, ["get", KEY], .None)?
+    let row = try { decode_mode(raw)? } catch { _ => fail refuse("the settings CLI returned an unexpected reply.") }
+    let .Some(value) = row else { fail refuse("the Global-mode settings are unavailable or read-only.") }
+    let processing: Option<doc.Value> = .None
+    if value.get("post_processing") is .Some(p) && p is .Object(_) { processing = .Some(p.to_owned()) }
+    let .Some(found) = processing else { fail refuse("the Global-mode post-processing settings are unavailable.") }
+    let typed = found.get("model") is .Some(m) && (m is .Null || m is .Str(_))
+    if !typed { fail refuse("the Global-mode model has an unexpected value type.") }
+    Mode { value }
+}
+
+priv fn require_offered(endpoint: opencode.Endpoint, model: str) needs { std.sys.Fs, host.Net } fails { exit.Failure } {
+    if !opencode.authenticate(endpoint)?.offers(model)? {
+        fail refuse("the declared model is absent from the configured OpenCode catalog.")
+    }
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    service.propose(NAME, resolve(options, context)?.unit, mut files)?
+}
+
+pub fn install(options: Options, context: harness.Context) needs { host.Os } fails { exit.Failure } {
+    service.install(context.home, resolve(options, context)?.unit)?
+}
+
+pub fn load(options: Options, context: harness.Context) needs { host.Os } fails { exit.Failure } {
+    let r = resolve(options, context)?
+    let held = host.no_locks()
+    defer held.release()
+    held.take(host.apply_lock(context.home))?
+    r.unit.require_installed()?
+    if options.legacy_label is .Some(label) && service.agent_loaded(label)? {
+        fail refuse("the legacy launch agent is still loaded. Retire it before loading the new unit.")
+    }
+    r.unit.load()?
+    host.print("Hex launch agent loaded.")
+}
+
+pub fn model_plan(options: Options, context: harness.Context) needs { host.Os } fails { exit.Failure } {
+    let r = resolve(options, context)?
+    let aligned = read_mode(r.executable)?.model() is .Some(m) && m == options.model
+    host.print(if aligned { "Hex Global-mode model is aligned." } else { "Hex Global-mode model would change to ${options.model}." })
+}
+
+pub fn model_apply(options: Options, context: harness.Context) needs { host.Os, host.Net } fails { exit.Failure } {
+    let r = resolve(options, context)?
+    let held = host.no_locks()
+    defer held.release()
+    held.take(host.apply_lock(context.home))?
+    let current = read_mode(r.executable)?
+    if !(current.model() is .Some(m) && m == options.model) {
+        require_offered(r.endpoint, options.model)?
+        let reviewed = read_mode(r.executable)?
+        if !current.value.same(reviewed.value) {
+            fail refuse("the Global-mode settings changed during review. Retry when Settings is idle.")
+        }
+        let expected = doc.put(reviewed.value.clone(), doc.keys(["post_processing", "model"]), doc.text(options.model))
+        let payload: doc.Value = .Object([doc.member(KEY, expected.clone())])
+        let _ = settings(r.executable, ["apply", "-"], .Some(payload.compact()))?
+        if !read_mode(r.executable)?.value.same(expected) {
+            fail refuse("the settings CLI did not retain the requested model and existing Global-mode fields.")
+        }
+    }
+    host.print("Hex Global-mode model is aligned.")
+}
+
+priv fn aligned(options: Options, context: harness.Context) -> bool needs { host.Os, host.Net } fails { exit.Failure } {
+    let r = resolve(options, context)?
+    require_offered(r.endpoint, options.model)?
+    read_mode(r.executable)?.model() is .Some(m) && m == options.model
+}
+
+pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+    let name = "Hex · Global model"
+    let action = "machines run hex model-plan"
+    [try {
+        if aligned(options, context)? { health.good(name, "Global-mode model is present in the configured OpenCode catalog.") }
+        else {
+            health.check(name, .Attention, "Declared model is in the catalog. Global-mode settings have drifted.", action, "Review the change, then apply it with the Hex settings operation.")
+        }
+    } catch {
+        e => health.check(name, .Attention, e.message(), action, "Verify the scoped OpenCode service and inspect Hex's Global-mode settings."),
+    }]
+}

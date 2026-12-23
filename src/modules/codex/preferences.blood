@@ -1,0 +1,142 @@
+/// Preferences for profile and vendor-default homes, and CLIProxyAPI's settings and catalogs.
+namespace codex
+
+/// A profile home's settings: the declaration plus the default model's native context window.
+priv fn profile_preferences(s: Scope, gateway_catalog: bool, catalog: Option<str>) -> Vec<doc.Member> {
+    let wanted: Vec<doc.Member> = []
+    if s.config is .Object(members) { wanted.append_cloned(members) }
+    if !gateway_catalog { push_context(mut wanted, s) }
+    if catalog is .Some(path) { wanted.push(doc.member("model_catalog_json", doc.text(path))) }
+    wanted
+}
+
+priv fn push_context(mut wanted: Vec<doc.Member>, s: Scope) {
+    if default_model(s) is .Some(route) && route_limit(s, route, "context_window") is .Some(n) {
+        wanted.push(doc.member("model_context_window", .Int(n)))
+    }
+}
+
+/// The vendor-default home mirrors the selected scope's model, effort, compaction and subagent
+/// defaults, but keeps its own search setting.
+priv fn default_preferences(s: Scope) -> Vec<doc.Member> {
+    let wanted: Vec<doc.Member> = []
+    let agents: Vec<doc.Member> = []
+    if s.config is .Object(members) {
+        for m in members {
+            if m.key == "web_search" { continue }
+            if m.key != "agents" { wanted.push(m.clone()) }
+            else if m.value is .Object(inner) && inner.len() > 0 { agents.push(m.clone()) }
+        }
+    }
+    wanted.append_move(move agents)
+    push_context(mut wanted, s)
+    wanted
+}
+
+/// Root assignments first, then the `agents` table.
+priv fn preference_edits(wanted: Vec<doc.Member>) -> Vec<doc.Edit> {
+    let root: Vec<doc.Edit> = []
+    let nested: Vec<doc.Edit> = []
+    for m in wanted {
+        if m.value is .Object(inner) {
+            for i in inner { nested.push(doc.set([m.key.clone(), i.key.clone()], i.value.clone())) }
+        } else { root.push(doc.set([m.key.clone()], m.value.clone())) }
+    }
+    root.append_move(move nested)
+    root
+}
+
+/// Dotted names of wanted values that differ from the parsed config, in declaration order.
+priv fn differences(current: doc.Value, wanted: Vec<doc.Member>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in wanted {
+        if m.value is .Object(inner) {
+            for i in inner {
+                let same = current.at(doc.keys([m.key.clone(), i.key.clone()])) is .Some(v) && v.same(i.value)
+                if !same { out.push("${m.key}.${i.key}") }
+            }
+            continue
+        }
+        let same = current.get(m.key) is .Some(v) && v.same(m.value)
+        if !same { out.push(m.key.clone()) }
+    }
+    out
+}
+
+priv struct Patched {
+    text: str
+    slugs: Vec<str>
+}
+
+/// Slugs of a `{ models: [{ slug }] }` document.
+priv fn catalog_slugs(catalog: doc.Value) -> Vec<str> fails { doc.Invalid } {
+    let slugs: Vec<str> = []
+    for m in doc.items(doc.need(catalog, "", "models")?, "models")? { slugs.push(doc.need_str(m, "", "slug")?) }
+    slugs
+}
+
+/// Patch per-route metadata in a capability catalog, refusing windows above capacity.
+priv fn patch_catalog(text: str, models: Vec<ModelPolicy>) -> Patched fails { exit.Failure } {
+    let bad = "a capability catalog is not a { models: [...] } document."
+    let catalog = try { doc.parse_json(text)? } catch { _ => fail refuse(bad) }
+    let slugs = try { catalog_slugs(catalog)? } catch { _ => fail refuse(bad) }
+    let edits: Vec<doc.Edit> = []
+    for policy in models {
+        // A temporarily unavailable or retired route is not recreated.
+        let .Some(at) = slugs.find_index({ s => s == policy.route }) else { continue }
+        for later in at + 1..slugs.len() {
+            if slugs[later] == policy.route { fail refuse("the capability catalog lists ${policy.route} more than once.") }
+        }
+        let entry: Vec<doc.Seg> = [.Key("models"), .Index(at)]
+        let maximum: Option<i64> = .None
+        if catalog.at(entry) is .Some(model) { maximum = capacity(model) }
+        for (field, n) in policy.fields {
+            if field == "context_window" && !(maximum is .Some(m) && n <= m) {
+                fail refuse("the declared context for ${policy.route} exceeds the advertised model capacity.")
+            }
+            let path = entry.clone()
+            path.push(.Key(field.clone()))
+            edits.push(doc.Edit { path, value: .Some(.Int(n)) })
+        }
+    }
+    Patched { text: doc.edit_json(text, edits)?, slugs }
+}
+
+/// `max_context_window`, else `context_window`, when it is an integer.
+priv fn capacity(model: doc.Value) -> Option<i64> {
+    for key in ["max_context_window", "context_window"] {
+        if model.get(key) is .Some(v) && v.truthy() { return (try doc.integer(v, "")).ok() }
+    }
+    .None
+}
+
+/// CLIProxyAPI's client settings. Values are never printed.
+priv struct Gateway {
+    manages_default_homes: bool
+    default_scope: Option<str>
+    codex: Option<str>
+}
+
+priv fn decode_gateway(v: doc.Value) -> Gateway fails { doc.Invalid } {
+    let _ = doc.members(v, "")?
+    let codex: Option<str> = .None
+    if v.get("binaries") is .Some(b) {
+        let _ = doc.members(b, "binaries")?
+        codex = b.str_at("codex")
+    }
+    let on = v.get("proxy_only") is .Some(p) && p.truthy()
+    let homes = v.get("manage_default_homes") is .Some(m) && m.truthy()
+    Gateway { manages_default_homes: on && homes, default_scope: doc.opt_str(v, "", "default_proxy_scope")?, codex }
+}
+
+/// `None` when this host has no CPA profiles.
+priv fn read_gateway(root: str, mut files: plan.Files) -> Option<Gateway> needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(text) = files.read("$root/gateway.json")? else { return .None }
+    let bad = "CPA gateway.json has invalid settings."
+    let v = try { doc.parse_json(text)? } catch { _ => fail refuse(bad) }
+    .Some(try { decode_gateway(v)? } catch { _ => fail refuse(bad) })
+}
+
+priv fn cpa_config(root: str, scope: str) -> str { "$root/$scope/codex/config.toml" }
+priv fn cpa_catalog(root: str, scope: str) -> str { "$root/$scope/catalogs/codex-catalog.json" }
+priv fn cpa_lock(root: str) -> host.LockSpec { host.LockSpec { path: "$root/sync-state/lock", label: "CPA refresh" } }

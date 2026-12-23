@@ -1,0 +1,127 @@
+/// A bounded model of `machines apply`: two appliers, one editor that ignores the lock, and
+/// crashes at any step, over one file. The invariants are stated without reference to the steps
+/// that uphold them, and each planted bug must break one.
+namespace apply_model
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Contents { Old, Edited, Applied, Torn }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Phase { Idle, Holding, Planned, Checked, Done, Refused, Dead }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct Applier {
+    phase: Phase
+    /// Contents its plan was computed from.
+    seen: Contents
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct State {
+    file: Contents
+    a: Applier
+    b: Applier
+    /// Someone edited the file after an applier's final check, where no writer can notice.
+    unseen: bool
+    edited: bool
+    /// An edit disappeared.
+    lost: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Step { StepA, StepB, CrashA, CrashB, Edit }
+
+@derive(Eq, Copy)
+priv enum Bug { None, NoLock, NoRecheck, InPlace }
+
+@derive(Copy)
+priv struct Protocol { bug: Bug }
+
+priv fn holds(x: Applier) -> bool { x.phase is .Holding | .Planned | .Checked }
+priv fn finished(x: Applier) -> bool { x.phase is .Done | .Refused | .Dead }
+
+/// One applier's next step, returning its new self and the file.
+priv fn advance(p: Protocol, s: State, x: Applier, other: Applier) -> Option<(Applier, State)> {
+    let next = x
+    let after = s
+    match x.phase {
+        .Idle => {
+            if holds(other) && !(p.bug is .NoLock) { return .None }
+            next.phase = .Holding
+        },
+        .Holding => {
+            next.seen = s.file
+            next.phase = if s.file is .Applied { .Done } else { .Planned }
+        },
+        .Planned => next.phase = if s.file == x.seen || p.bug is .NoRecheck { .Checked } else { .Refused },
+        .Checked => {
+            if s.file is .Edited && !(x.seen is .Edited) { after.lost = true }
+            after.file = .Applied
+            next.phase = .Done
+        },
+        .Done | .Refused | .Dead => return .None,
+    }
+    .Some((next, after))
+}
+
+impl verify.Model<State, Step> for Protocol {
+    fn init(_p: Self, mut out: Vec<State>) {
+        let idle = Applier { phase: .Idle, seen: .Old }
+        out.push(State { file: .Old, a: idle, b: idle, unseen: false, edited: false, lost: false })
+    }
+    fn actions(_p: Self, _s: State, mut out: Vec<Step>) {
+        for step in [Step.StepA, Step.StepB, Step.CrashA, Step.CrashB, Step.Edit] { out.push(step) }
+    }
+    fn step(p: Self, s: State, step: Step) -> Option<State> {
+        match step {
+            .StepA => {
+                let .Some((x, after)) = advance(p, s, s.a, s.b) else { return .None }
+                after.a = x
+                .Some(after)
+            },
+            .StepB => {
+                let .Some((x, after)) = advance(p, s, s.b, s.a) else { return .None }
+                after.b = x
+                .Some(after)
+            },
+            .CrashA | .CrashB => {
+                let x = if step is .CrashA { s.a } else { s.b }
+                if x.phase is .Idle || finished(x) { return .None }
+                let after = s
+                if x.phase is .Checked && p.bug is .InPlace { after.file = .Torn }
+                x.phase = .Dead
+                if step is .CrashA { after.a = x } else { after.b = x }
+                .Some(after)
+            },
+            .Edit => {
+                if s.edited { return .None }
+                let after = s
+                after.edited = true
+                after.file = .Edited
+                after.unseen = s.a.phase is .Checked || s.b.phase is .Checked
+                .Some(after)
+            },
+        }
+    }
+    fn check(_p: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.file is .Torn { broken.push(verify.FailureId.invariant("file", verify.FailureKind.Custom("torn"))) }
+        if s.lost && !s.unseen { broken.push(verify.FailureId.invariant("edit", verify.FailureKind.Custom("lost"))) }
+        if holds(s.a) && holds(s.b) { broken.push(verify.FailureId.invariant("lock", verify.FailureKind.Custom("shared"))) }
+    }
+}
+
+priv fn explore(bug: Bug) -> verify.Proof<Step> {
+    verify.spec<Protocol, State, Step>(Protocol { bug }).try_explore(.{ name: "apply", deadlock: false }).verdict
+}
+
+test "no interleaving or crash tears a file, shares the lock or silently loses an edit" {
+    explore(.None).assert_proved()
+}
+
+test "the model notices each protection being removed" {
+    verify.assert_all_break([
+        verify.breaks("no_lock", explore(.NoLock), op: .Some("lock")),
+        verify.breaks("no_recheck", explore(.NoRecheck), op: .Some("edit")),
+        verify.breaks("in_place", explore(.InPlace), op: .Some("file")),
+    ])
+}

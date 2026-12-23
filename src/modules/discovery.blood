@@ -1,0 +1,243 @@
+/// CLIProxyAPI model discovery: the pinned OpenCode plugin entry and Pi package settings, and
+/// retirement of static catalogs they replace.
+namespace discovery
+
+const NAME: str = "cliproxyapi-discovery"
+
+priv struct Target {
+    home: str
+    package: str
+    provider: str
+    /// The legacy catalog writer must already be disabled for this provider.
+    retire: bool
+    command: Vec<str>
+}
+
+pub struct Options {
+    priv opencode: Vec<Target>
+    priv pi: Vec<Target>
+    priv refresh_lock: Option<str>
+}
+
+/// `name@1.2.3` or `@scope/name@1.2.3`.
+priv fn is_pin(s: str) -> bool {
+    let .Some(at) = (try s.rfind("@")).ok() else { return false }
+    let numbers = doc.cut(s, at + 1, s.len()).split(".")
+    if numbers.len() != 3 { return false }
+    for n in numbers {
+        if n.len() == 0 { return false }
+        for i in 0..n.len() {
+            if !std.text.is_ascii_digit(n.byte(i)) { return false }
+        }
+    }
+    let name = doc.cut(s, 0, at)
+    let parts = name.split("/")
+    if name.starts_with("@") {
+        return parts.len() == 2 && is_name(parts[0][1..]) && is_name(parts[1])
+    }
+    is_name(name)
+}
+
+priv fn is_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-') { return false }
+    }
+    s.len() > 0
+}
+
+priv fn decode_targets(v: doc.Value, key: str, pi: bool) -> Vec<Target> fails { doc.Invalid } {
+    let out: Vec<Target> = []
+    let items = doc.opt_items(v, "", key)?
+    for i in 0..items.len() {
+        let at = "$key[$i]"
+        if pi { doc.shape(items[i], at, ["home", "package", "providerId", "retireStaticModels", "command"])? }
+        else { doc.shape(items[i], at, ["home", "package", "providerId", "retireStaticModels"])? }
+        let package = doc.need_str(items[i], at, "package")?
+        doc.ensure(is_pin(package), "$at.package", "expected an exact package pin such as name@1.2.3")?
+        let provider = doc.need_str(items[i], at, "providerId")?
+        doc.ensure(is_name(provider) && !provider.starts_with("-"), "$at.providerId", "expected a lowercase id")?
+        let command: Vec<str> = if pi { doc.strings(doc.need(items[i], at, "command")?, "$at.command")? } else { [] }
+        doc.ensure(!pi || command.len() > 0, "$at.command", "expected at least one word")?
+        out.push(Target {
+            home: doc.need_str(items[i], at, "home")?,
+            package,
+            provider,
+            retire: doc.opt_bool(items[i], at, "retireStaticModels")? ?? false,
+            command,
+        })
+    }
+    out
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["opencode", "pi", "refreshLock"])?
+    Options {
+        opencode: decode_targets(v, "opencode", false)?,
+        pi: decode_targets(v, "pi", true)?,
+        refresh_lock: doc.opt_str(v, "", "refreshLock")?,
+    }
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
+
+priv fn package_name(entry: str) -> str {
+    let .Some(at) = (try entry.rfind("@")).ok() else { return entry.clone() }
+    if at + 1 == entry.len() || entry[at + 1..].contains("/") { return entry.clone() }
+    doc.cut(entry, 0, at)
+}
+
+/// Indices of entries naming the same package, given as text or as `{ <field>: text }`.
+priv fn same_package(entries: Vec<doc.Value>, wanted: str, field: str, prefix: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        let spec: Option<str> = if entries[i] is .Str(s) { .Some(s.clone()) } else { entries[i].str_at(field) }
+        if spec is .Some(s) && s.starts_with(prefix) && package_name(s) == package_name(wanted) { out.push(i) }
+    }
+    out
+}
+
+/// A list member that may be missing; `None` when it isn't a list or its owner isn't an object.
+priv fn list_of(v: doc.Value, key: str) -> Option<Vec<doc.Value>> {
+    let .Object(_) = v else { return .None }
+    let .Some(found) = v.get(key) else { return .Some([]) }
+    if found is .List(items) { .Some(items.clone()) } else { .None }
+}
+
+priv fn propose_opencode(t: Target, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let home = harness.scoped(context.homes, t.home, "opencode")?
+    let path = "${home.path}/opencode.json"
+    let .Some(raw) = files.read(path)? else {
+        files.note(NAME, t.home, "deferred", "opencode.json is not provisioned")
+        return
+    }
+    let document = doc.parse_json(raw)?
+    let .Some(plugins) = list_of(document, "plugins") else { fail refuse("${t.home} has an invalid plugins array.") }
+    let matches = same_package(plugins, t.package, "package", "")
+    let legacy: Vec<doc.Value> = list_of(document, "plugin") ?? []
+    if matches.len() > 1 || same_package(legacy, t.package, "package", "").len() > 0 {
+        fail refuse("${t.home} has duplicate or legacy entries for the managed package.")
+    }
+    let desired: doc.Value = .Object([
+        doc.member("package", doc.text(t.package)),
+        doc.member("options", .Object([doc.member("providerId", doc.text(t.provider))])),
+    ])
+    let edits: Vec<doc.Edit> = []
+    if matches.len() == 1 {
+        edits.push(doc.Edit { path: [.Key("plugins"), .Index(matches[0])], value: .Some(desired) })
+    } else {
+        plugins.push(desired)
+        edits.push(doc.set(["plugins"], .List(plugins)))
+    }
+    if t.retire { edits.push(doc.delete(["provider", t.provider.clone()])) }
+    let reason = if t.retire { "pinned plugins entry and legacy provider block" } else { "plugins entry for the pinned discovery package" }
+    files.propose(NAME, path, doc.edit_json(raw, edits)?, reason)?
+}
+
+@derive(Copy)
+priv struct PiPackage {
+    provisioned: bool
+    installed: bool
+}
+
+priv fn pi_package(t: Target, home: harness.Home, mut files: plan.Files) -> PiPackage needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(raw) = files.read("${home.path}/settings.json")? else { return PiPackage { provisioned: false, installed: false } }
+    let .Some(entries) = list_of(doc.parse_json(raw)?, "packages") else { fail refuse("${t.home} has an invalid packages array.") }
+    let wanted = "npm:${t.package}"
+    let matches = same_package(entries, wanted, "source", "npm:")
+    if matches.len() > 1 || (matches.len() == 1 && !entries[matches[0]].same(doc.text(wanted))) {
+        fail refuse("${t.home} has a conflicting Pi package pin. Inspect it with the scoped Pi package manager.")
+    }
+    PiPackage { provisioned: true, installed: matches.len() == 1 }
+}
+
+priv fn propose_pi(t: Target, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let home = harness.scoped(context.homes, t.home, "pi")?
+    if !pi_package(t, home, mut files)?.installed {
+        files.note(NAME, t.home, "deferred", "run pi-install first")
+        return
+    }
+    let path = "${home.path}/cliproxyapi-discovery.json"
+    let raw = files.read(path)? ?? "{}\n"
+    let document = doc.parse_json(raw)?
+    if !(document is .Object(_)) || document.has("apiKey") || document.has("baseUrl") {
+        fail refuse("${t.home} must get the gateway URL and key from its launcher environment.")
+    }
+    let after = doc.edit_json(raw, [
+        doc.set(["providerId"], doc.text(t.provider)),
+        doc.set(["api"], doc.text("openai-responses")),
+    ])?
+    files.propose(NAME, path, after, "Pi discovery providerId and api")?
+    if t.retire { retire_pi_models(t, "${home.path}/models.json", mut files)? }
+}
+
+const LEGACY: [str; 5] = ["models", "name", "api", "apiKey", "baseUrl"]
+
+/// Remove static models and transport keys, keeping user overrides.
+priv fn retire_pi_models(t: Target, path: str, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(raw) = files.read(path)? else { return }
+    let document = doc.parse_json(raw)?
+    let shape = document is .Object(_)
+    if document.get("providers") is .Some(p) { shape = shape && p is .Object(_) }
+    if !shape { fail refuse("${t.home} has an invalid models.json providers object.") }
+    let .Some(provider) = document.at(doc.keys(["providers", t.provider.clone()])) else { return }
+    let bad = "${t.home} has an invalid static Pi provider or overrides."
+    let .Object(members) = provider else { fail refuse(bad) }
+    let only_empty_overrides = true
+    for m in members {
+        if m.key == "modelOverrides" {
+            let .Object(overrides) = m.value else { fail refuse(bad) }
+            if overrides.len() > 0 { only_empty_overrides = false }
+            continue
+        }
+        let legacy = false
+        for key in LEGACY { legacy = legacy || key == m.key }
+        if !legacy { only_empty_overrides = false }
+    }
+    let edits: Vec<doc.Edit> = []
+    if only_empty_overrides { edits.push(doc.delete(["providers", t.provider.clone()])) }
+    else {
+        for key in LEGACY { edits.push(doc.delete(["providers", t.provider.clone(), key.clone()])) }
+    }
+    files.propose(NAME, path, doc.edit_json(raw, edits)?, "legacy Pi static models and transport keys")?
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    for t in options.opencode { propose_opencode(t, context, mut files)? }
+    for t in options.pi { propose_pi(t, context, mut files)? }
+}
+
+pub fn locks(options: Options, context: harness.Context) -> Vec<host.LockSpec> {
+    let .Some(path) = options.refresh_lock else { return [] }
+    [host.LockSpec { path: context.expand(path), label: "Catalog refresh" }]
+}
+
+pub fn pi_install(options: Options, context: harness.Context, id: str) needs { host.Os } fails { exit.Failure } {
+    let .Some(at) = options.pi.find_index({ t => t.home == id }) else { fail refuse("select a declared scoped Pi home with --target.") }
+    let t = options.pi[at].clone()
+    let home = harness.scoped(context.homes, t.home, "pi")?
+    let argv: Vec<str> = []
+    for part in t.command { argv.push(context.expand(part)) }
+    if !argv[0].starts_with("/") { fail refuse("the Pi launcher must be an absolute executable path.") }
+    argv.push("install")
+    argv.push("npm:${t.package}")
+
+    let held = host.no_locks()
+    defer held.release()
+    held.take(host.apply_lock(context.home))?
+    for lock in locks(options, context) { held.take(lock)? }
+    let before = plan.Files.new()
+    if !pi_package(t, home, mut before)?.provisioned { fail refuse("$id is not provisioned.") }
+    let command = host.Command {
+        argv,
+        cwd: context.home.clone(),
+        env: [("PI_CODING_AGENT_DIR", .Some(home.path.clone())), ("CI", .Some("1"))],
+        timeout_ns: host.seconds(90),
+    }
+    let result = try { host.capture(command)? } catch { _ => fail refuse("the scoped Pi package manager could not complete.") }
+    let after = plan.Files.new()
+    if result.code != 0 || !pi_package(t, home, mut after)?.installed {
+        fail refuse("$id did not report the requested Pi package pin after installation.")
+    }
+    host.print("$id: Pi discovery package installed.")
+}

@@ -1,0 +1,292 @@
+/// Scoped OpenCode user services: unit files, lifecycle, and authenticated identity checks against
+/// the native service registration.
+namespace opencode
+
+const NAME: str = "opencode-service"
+
+pub struct Endpoint {
+    pub state_home: str
+    pub port: u64
+}
+
+priv struct Target {
+    home: str
+    label: str
+    launcher: str
+    endpoint: Endpoint
+    search_path: Vec<str>
+}
+
+pub struct Options { priv services: Vec<Target> }
+
+pub fn decode_endpoint(v: doc.Value, at: str) -> Endpoint fails { doc.Invalid } {
+    let port = doc.integer(doc.need(v, at, "port")?, doc.under(at, "port"))?
+    doc.ensure(port >= 1024 && port <= 65535, doc.under(at, "port"), "expected a port from 1024 to 65535")?
+    Endpoint { state_home: doc.need_str(v, at, "stateHome")?, port: port.to_u64() }
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["services"])?
+    let items = doc.items(doc.need(v, "", "services")?, "services")?
+    doc.ensure(items.len() > 0, "services", "expected at least one service")?
+    let services: Vec<Target> = []
+    for i in 0..items.len() {
+        let at = "services[$i]"
+        doc.shape(items[i], at, ["stateHome", "port", "home", "label", "launcher", "searchPath"])?
+        let label = doc.need_str(items[i], at, "label")?
+        doc.ensure(service.is_service_label(label), "$at.label", "expected a service label")?
+        services.push(Target {
+            home: doc.need_str(items[i], at, "home")?,
+            label,
+            launcher: doc.need_str(items[i], at, "launcher")?,
+            endpoint: decode_endpoint(items[i], at)?,
+            search_path: doc.opt_strs(items[i], at, "searchPath")? ?? [],
+        })
+    }
+    Options { services }
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
+
+priv fn require_distinct(options: Options) fails { exit.Failure } {
+    let s = options.services
+    for i in 0..s.len() {
+        for j in 0..i {
+            let clash = if s[i].home == s[j].home { "home" }
+                else if s[i].endpoint.port == s[j].endpoint.port { "port" }
+                else if s[i].label == s[j].label { "label" }
+                else if s[i].endpoint.state_home == s[j].endpoint.state_home { "stateHome" }
+                else if s[i].launcher == s[j].launcher { "launcher" }
+                else { "" }
+            if clash.len() > 0 { fail refuse("services must have distinct $clash values.") }
+        }
+    }
+}
+
+priv struct Resolved {
+    unit: service.Unit
+    endpoint: Endpoint
+    settings: str
+}
+
+priv fn resolve(t: Target, context: harness.Context) -> Resolved fails { exit.Failure } {
+    let home = harness.scoped(context.homes, t.home, "opencode")?
+    let launcher = context.expand(t.launcher)
+    let state_home = context.expand(t.endpoint.state_home)
+    if !service.is_safe_path(launcher) || !service.is_safe_path(state_home) || !t.search_path.all({ p => service.is_safe_path(p) }) {
+        fail refuse("${t.home} needs absolute launcher, state and search paths.")
+    }
+    let unit = service.unit(context.home, service.supervisor(), service.Spec {
+        label: t.label.clone(),
+        program: launcher,
+        args: ["serve", "--service", "--hostname", "127.0.0.1", "--port", "${t.endpoint.port}"],
+        search_path: t.search_path.clone(),
+        keep_alive: true,
+    })
+    Resolved { unit, endpoint: Endpoint { state_home, port: t.endpoint.port }, settings: "${home.path}/service.json" }
+}
+
+priv fn conflicts(text: str, port: u64) -> bool fails { doc.Invalid } {
+    let v = try { doc.parse_json(text)? } catch { _ => fail doc.invalid("", "expected JSON") }
+    let _ = doc.members(v, "")?
+    let hostname = doc.opt_str(v, "", "hostname")?
+    let own_port = doc.opt_int(v, "", "port")?
+    let disabled = doc.opt_bool(v, "", "disabled")? ?? false
+    let remote = v.get("remote") is .Some(r) && !(r is .Bool(b) && !b)
+    let leaks = false
+    if v.get("env") is .Some(env) {
+        for m in doc.members(env, "env")? {
+            let _ = doc.string(m.value, "env")?
+            for prefix in ["XDG_", "OPENCODE_", "CPA_", "CLIPROXYAPI_"] { leaks = leaks || m.key.starts_with(prefix) }
+        }
+    }
+    (hostname is .Some(h) && h != "127.0.0.1") || (own_port is .Some(p) && p != port.to_i64()) || disabled || remote || leaks
+}
+
+priv fn validate_native(path: str, t: Target, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(raw) = files.read(path)? else { return }
+    let bad = try { conflicts(raw, t.endpoint.port)? } catch { _ => fail refuse("${t.home} has invalid native service settings.") }
+    if bad {
+        fail refuse("${t.home} has conflicting native service settings. Review the host, port, remote access and environment settings locally.")
+    }
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    require_distinct(options)?
+    for t in options.services {
+        let r = resolve(t, context)?
+        validate_native(r.settings, t, mut files)?
+        service.propose(NAME, r.unit, mut files)?
+    }
+}
+
+// --- Registration and authenticated requests ---
+
+priv struct Registration {
+    password: str
+    pid: i64
+    version: str
+}
+
+priv fn origin(port: u64) -> str { "http://127.0.0.1:$port" }
+
+/// Whether `path` is a regular file only its owner, the current user, can access.
+priv fn is_private_file(path: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) || (st.mode.to_u32() & 63) != 0 { return false }
+    host.owned_by_user(path)
+}
+
+priv fn decode_registration(text: str, url: str) -> Option<Registration> fails { doc.Invalid } {
+    let v = try { doc.parse_json(text)? } catch { _ => fail doc.invalid("", "expected JSON") }
+    let r = Registration {
+        password: doc.need_str(v, "", "password")?,
+        pid: doc.integer(doc.need(v, "", "pid")?, "pid")?,
+        version: doc.need_str(v, "", "version")?,
+    }
+    let actual = doc.need_str(v, "", "url")?
+    doc.ensure(r.password.len() > 0 && r.pid > 0 && r.version.len() > 0, "", "expected nonempty fields")?
+    if actual == url { .Some(r) } else { .None }
+}
+
+priv fn registration(e: Endpoint) -> Registration needs { std.sys.Fs, std.os.Libc } fails { exit.Failure } {
+    let path = "${e.state_home}/opencode/service.json"
+    let private = try { is_private_file(path)? } catch { _ => fail .Refusal("Native service registration is missing or unreadable.") }
+    if !private { fail .Refusal("Native service registration must be a private file owned by this user.") }
+    let .Some(text) = host.read_text(path)? else { fail .Refusal("Native service registration is missing.") }
+    let found = try { decode_registration(text, origin(e.port))? } catch { _ => fail .Refusal("Native service registration has an unexpected format.") }
+    let .Some(r) = found else { fail .Refusal("Native service registration does not match the declared loopback address.") }
+    r
+}
+
+priv fn request(port: u64, password: str, path: str) -> doc.Value needs { host.Net } fails { exit.Failure } {
+    let message = "The registered service did not return a valid authenticated response."
+    let text = try {
+        loopback.fetch(loopback.Request {
+            host: "127.0.0.1",
+            port,
+            path: path.clone(),
+            authorization: "Basic ${std.enc.base64_str("opencode:$password", .Standard)}",
+            timeout_ns: host.seconds(4),
+            limit: 8388608,
+        })?
+    } catch { _ => fail .Refusal(message) }
+    try { doc.parse_json(text)? } catch { _ => fail .Refusal(message) }
+}
+
+pub struct Service {
+    priv port: u64
+    priv password: str
+    pub pid: i64
+    pub version: str
+}
+
+/// The running service, once its identity matches the native registration.
+pub fn authenticate(e: Endpoint) -> Service needs { std.sys.Fs, host.Net } fails { exit.Failure } {
+    let r = registration(e)?
+    let info = request(e.port, r.password, "/api/info")?
+    let (pid, version) = try {
+        (doc.integer(doc.need(info, "", "pid")?, "pid")?, doc.need_str(info, "", "version")?)
+    } catch { _ => fail .Refusal("The service identity response has an unexpected format.") }
+    if pid != r.pid || version != r.version { fail .Refusal("The service identity does not match the native registration.") }
+    Service { port: e.port, password: r.password.clone(), pid, version }
+}
+
+priv fn catalog_lists(payload: doc.Value, model: str) -> bool fails { doc.Invalid } {
+    let found = false
+    for entry in doc.items(doc.need(payload, "", "data")?, "data")? {
+        let name = "${doc.need_str(entry, "", "providerID")?}/${doc.need_str(entry, "", "id")?}"
+        found = found || name == model
+    }
+    found
+}
+
+/// Whether the service's model catalog lists `provider/model`.
+pub fn Service.offers(s: Service, model: str) -> bool needs { host.Net } fails { exit.Failure } {
+    let payload = request(s.port, s.password, "/api/model")?
+    try { catalog_lists(payload, model)? } catch { _ => fail .Refusal("The registered service returned an unexpected catalog.") }
+}
+
+priv fn Service.idle(s: Service) -> bool needs { host.Net } fails { exit.Failure } {
+    let payload = request(s.port, s.password, "/api/session/active")?
+    if payload.get("data") is .Some(data) {
+        if data is .List(items) { return items.len() == 0 }
+        if data is .Object(members) { return members.len() == 0 }
+    }
+    fail .Refusal("Active sessions could not be verified; the service was left running.")
+}
+
+// --- Operations and status ---
+
+@derive(Copy, Eq)
+pub enum Action {
+    Install
+    Load
+    RestartIdle
+}
+
+pub fn operate(options: Options, context: harness.Context, action: Action, id: str) needs { host.Os, host.Net } fails { exit.Failure } {
+    require_distinct(options)?
+    let .Some(at) = options.services.find_index({ t => t.home == id }) else { fail refuse("select a declared scoped OpenCode home with --target.") }
+    let t = options.services[at].clone()
+    let r = resolve(t, context)?
+    if action is .Install {
+        let files = plan.Files.new()
+        validate_native(r.settings, t, mut files)?
+        return service.install(context.home, r.unit)?
+    }
+    let held = host.no_locks()
+    defer held.release()
+    held.take(host.apply_lock(context.home))?
+    let files = plan.Files.new()
+    validate_native(r.settings, t, mut files)?
+    r.unit.require_installed()?
+    let active = r.unit.active()?
+    let previous: Option<i64> = .None
+    if action is .RestartIdle {
+        if !active { fail refuse("load the installed user service before restarting it.") }
+        let running = authenticate(r.endpoint)?
+        if !running.idle()? { fail refuse("the registered service has active sessions.") }
+        previous = .Some(running.pid)
+        r.unit.restart()?
+    } else {
+        if !active && !(loopback.probe("127.0.0.1", r.endpoint.port, host.seconds(1)) is .Refused) {
+            fail refuse("the port already has a listener. Stop the previous owner before loading the unit.")
+        }
+        r.unit.load()?
+    }
+    let info = await_service(r.endpoint, previous)?
+    host.print("${t.home}: registered OpenCode ${info.version} at ${origin(r.endpoint.port)}.")
+}
+
+/// Wait up to nine seconds for the registration to belong to a new process.
+priv fn await_service(e: Endpoint, previous: Option<i64>) -> Service needs { host.Os, host.Net } fails { exit.Failure } {
+    let attempt: u64 = 0
+    loop {
+        let result = try authenticate(e)
+        match result {
+            .Ok(found) => {
+                if !(previous is .Some(pid) && pid == found.pid) { return found.clone() }
+                if attempt == 12 { fail refuse("the previous service process still owns the registration.") }
+            },
+            .Err(problem) => if attempt == 12 { fail problem.clone() },
+        }
+        attempt += 1
+        host.pause(750000000)
+    }
+}
+
+pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+    let out: Vec<health.Check> = []
+    for t in options.services {
+        let name = "OpenCode · ${t.home}"
+        out.push(try {
+            let r = resolve(t, context)?
+            let info = authenticate(r.endpoint)?
+            health.good(name, "Registered OpenCode ${info.version} at ${origin(r.endpoint.port)}")
+        } catch {
+            e => health.check(name, .Attention, e.message(), "machines run $NAME load --target ${t.home} --yes", "Inspect the user unit and the native service registry on this host."),
+        })
+    }
+    out
+}

@@ -1,0 +1,198 @@
+/// The first-party modules: their options, and the plan, status, lock and operation each offers.
+namespace registry
+
+pub enum Module {
+    T3(t3.Options)
+    SkillHome(skills.Options)
+    Cpa(cpa.Options)
+    Codex(codex.Options)
+    Claude(claude.Options)
+    Executor(executor.Options)
+    Guidance(guidance.Options)
+    Discovery(discovery.Options)
+    Opencode(opencode.Options)
+    Hex(hex.Options)
+}
+
+pub const NAMES: [str; 10] = [
+    "t3", "skill-home", "cpa", "codex", "claude", "executor", "cli-guidance", "cliproxyapi-discovery", "opencode-service", "hex",
+]
+
+pub fn is_known(name: str) -> bool {
+    for n in NAMES {
+        if n == name { return true }
+    }
+    false
+}
+
+pub fn decode(name: str, v: doc.Value) -> Module fails { doc.Invalid } {
+    if name == "t3" { .T3(t3.decode(v)?) }
+    else if name == "skill-home" { .SkillHome(skills.decode(v)?) }
+    else if name == "cpa" { .Cpa(cpa.decode(v)?) }
+    else if name == "codex" { .Codex(codex.decode(v)?) }
+    else if name == "claude" { .Claude(claude.decode(v)?) }
+    else if name == "executor" { .Executor(executor.decode(v)?) }
+    else if name == "cli-guidance" { .Guidance(guidance.decode(v)?) }
+    else if name == "cliproxyapi-discovery" { .Discovery(discovery.decode(v)?) }
+    else if name == "opencode-service" { .Opencode(opencode.decode(v)?) }
+    else if name == "hex" { .Hex(hex.decode(v)?) }
+    else { fail doc.invalid("modules", "unknown module ${doc.quoted(name)}") }
+}
+
+pub fn Module.name(m: Module) -> str {
+    let at: u64 = match m {
+        .T3(_) => 0,
+        .SkillHome(_) => 1,
+        .Cpa(_) => 2,
+        .Codex(_) => 3,
+        .Claude(_) => 4,
+        .Executor(_) => 5,
+        .Guidance(_) => 6,
+        .Discovery(_) => 7,
+        .Opencode(_) => 8,
+        .Hex(_) => 9,
+    }
+    NAMES[at].clone()
+}
+
+/// What the user's configuration enables, in declaration order.
+pub struct Installation {
+    pub context: harness.Context
+    pub modules: Vec<Module>
+}
+
+/// Propose this module's file changes; modules without files propose nothing.
+pub fn Module.propose(m: Module, context: harness.Context, mut files: plan.Files) needs { host.Os } fails { exit.Failure } {
+    match m {
+        .Codex(o) => codex.propose(o, context, mut files)?,
+        .Claude(o) => claude.propose(o, context, mut files)?,
+        .Executor(o) => executor.propose(o, context, mut files)?,
+        .Guidance(o) => guidance.propose(o, context, mut files)?,
+        .Discovery(o) => discovery.propose(o, context, mut files)?,
+        .Opencode(o) => opencode.propose(o, context, mut files)?,
+        .Hex(o) => hex.propose(o, context, mut files)?,
+        .T3(_) | .SkillHome(_) | .Cpa(_) => (),
+    }
+}
+
+/// Lock files other tools hold while they rewrite the same files.
+pub fn Module.locks(m: Module, context: harness.Context) -> Vec<host.LockSpec> needs { std.sys.Fs } {
+    match m {
+        .Codex(o) => codex.locks(o, context),
+        .Claude(o) => claude.locks(o, context),
+        .Discovery(o) => discovery.locks(o, context),
+        _ => [],
+    }
+}
+
+/// Read-only checks reported by `machines status` on this host.
+pub fn Module.status(m: Module, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+    match m {
+        .Codex(o) => codex.status(o, context),
+        .Opencode(o) => opencode.status(o, context),
+        .Hex(o) => hex.status(o, context),
+        _ => [],
+    }
+}
+
+/// A named action run with `machines run MODULE OPERATION`.
+@derive(Copy)
+pub enum Operation {
+    T3Plan
+    T3Status
+    T3Apply
+    SkillsBootstrap
+    CpaPlan
+    CpaRefresh
+    CatalogStatus
+    CatalogGenerate
+    CatalogEnable
+    CatalogDisable
+    PiInstall
+    ServiceInstall
+    ServiceLoad
+    ServiceRestart
+    HexInstall
+    HexLoad
+    HexPlan
+    HexApply
+}
+
+pub struct Offer {
+    pub name: str
+    pub help: str
+    /// Requires `--yes`.
+    pub mutates: bool
+    /// Accepts `--target`.
+    pub targeted: bool
+    pub operation: Operation
+}
+
+priv fn offer(name: str, operation: Operation, mutates: bool, targeted: bool, help: str) -> Offer {
+    Offer { name: name.clone(), help: help.clone(), mutates, targeted, operation }
+}
+
+pub fn Module.offers(m: Module) -> Vec<Offer> {
+    match m {
+        .T3(_) => [
+            offer("settings-plan", .T3Plan, false, false, "plan declared settings through the configured T3 settings helper"),
+            offer("settings-status", .T3Status, false, false, "status declared settings through the configured T3 settings helper"),
+            offer("settings-apply", .T3Apply, true, false, "apply declared settings through the configured T3 settings helper"),
+        ],
+        .SkillHome(_) => [offer("bootstrap", .SkillsBootstrap, true, false, "Restore enrolled skills using Skill Home's native bootstrap")],
+        .Cpa(_) => [
+            offer("plan", .CpaPlan, true, false, "Preview the CPA client refresh; the native client may write its status record"),
+            offer("refresh", .CpaRefresh, true, false, "Run the configured CPA client catalog refresh without editing its runtime code"),
+        ],
+        .Codex(_) => [
+            offer("catalog-status", .CatalogStatus, false, true, "Report the descriptor catalog's enable record, version guard and projection"),
+            offer("catalog-generate", .CatalogGenerate, true, true, "Generate and verify the descriptor catalog in private state without enabling it"),
+            offer("catalog-enable", .CatalogEnable, true, true, "Generate, verify and enable the descriptor catalog for the verified Codex version"),
+            offer("catalog-disable", .CatalogDisable, true, true, "Remove the enable record and only this module's model_catalog_json assignment"),
+        ],
+        .Discovery(_) => [offer("pi-install", .PiInstall, true, true, "Install the pinned package using the scoped Pi launcher")],
+        .Opencode(_) => [
+            offer("install", .ServiceInstall, true, true, "Install the reviewed user unit file"),
+            offer("load", .ServiceLoad, true, true, "Enable and start the installed scoped OpenCode user service"),
+            offer("restart-idle", .ServiceRestart, true, true, "Restart an installed service after checking that it has no active sessions"),
+        ],
+        .Hex(_) => [
+            offer("install", .HexInstall, true, false, "Install the reviewed Hex launch agent file"),
+            offer("load", .HexLoad, true, false, "Load the installed Hex launch agent"),
+            offer("model-plan", .HexPlan, false, false, "Inspect the Global-mode model and report drift"),
+            offer("model-apply", .HexApply, true, false, "Set the Global-mode model through Hex's settings CLI"),
+        ],
+        .Claude(_) | .Executor(_) | .Guidance(_) => [],
+    }
+}
+
+/// Run one of `offers()`.
+pub fn Module.run(m: Module, operation: Operation, context: harness.Context, target: Option<str>) needs { host.Os, host.Net } fails { exit.Failure } {
+    let id = target.clone() ?? ""
+    match m {
+        .T3(o) => t3.run_settings(o, context, if operation is .T3Apply { "apply" } else if operation is .T3Status { "status" } else { "plan" })?,
+        .SkillHome(o) => skills.bootstrap(o, context)?,
+        .Cpa(o) => cpa.refresh(o, context, operation is .CpaRefresh)?,
+        .Codex(o) => match operation {
+            .CatalogStatus => codex.catalog_status(o, context, target)?,
+            .CatalogDisable => codex.catalog_disable(o, context, target)?,
+            _ => codex.catalog_generate(o, context, operation is .CatalogEnable, target)?,
+        },
+        .Discovery(o) => discovery.pi_install(o, context, id)?,
+        .Opencode(o) => {
+            let action: opencode.Action = match operation {
+                .ServiceInstall => .Install,
+                .ServiceRestart => .RestartIdle,
+                _ => .Load,
+            }
+            opencode.operate(o, context, action, id)?
+        },
+        .Hex(o) => match operation {
+            .HexInstall => hex.install(o, context)?,
+            .HexLoad => hex.load(o, context)?,
+            .HexApply => hex.model_apply(o, context)?,
+            _ => hex.model_plan(o, context)?,
+        },
+        .Claude(_) | .Executor(_) | .Guidance(_) => (),
+    }
+}

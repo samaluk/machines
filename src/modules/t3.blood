@@ -1,0 +1,209 @@
+/// T3 Code: reads the local server's harness configuration and project snapshots through a
+/// short-lived read-only session, and runs the configured settings helper.
+namespace t3
+
+pub struct Options {
+    priv home: Option<str>
+    priv cli: Option<str>
+    priv settings: Option<Vec<str>>
+    priv apply_args: Vec<str>
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["home", "cli", "settings"])?
+    let settings: Option<Vec<str>> = .None
+    let apply_args: Vec<str> = []
+    if v.get("settings") is .Some(s) {
+        doc.shape(s, "settings", ["command", "applyArgs"])?
+        let command = doc.strings(doc.need(s, "settings", "command")?, "settings.command")?
+        doc.ensure(command.len() > 0, "settings.command", "expected at least one word")?
+        settings = .Some(command)
+        apply_args = doc.opt_strs(s, "settings", "applyArgs")? ?? []
+    }
+    Options { home: doc.opt_str(v, "", "home")?, cli: doc.opt_str(v, "", "cli")?, settings, apply_args }
+}
+
+/// Run the settings helper with `plan`, `status` or `apply`.
+pub fn run_settings(options: Options, context: harness.Context, mode: str) needs { host.Os } fails { exit.Failure } {
+    let .Some(command) = options.settings else { fail .Refusal("Declare `t3.settings.command` before managing T3 settings.") }
+    let argv: Vec<str> = []
+    for part in command { argv.push(context.expand(part)) }
+    let args: Vec<str> = [mode.clone()]
+    if mode == "apply" { args.append_cloned(options.apply_args) }
+    host.run_native("T3 settings", argv, args)?
+}
+
+const METADATA_LIMIT: u64 = 1048576
+const RPC_LIMIT: u64 = 16777216
+
+priv fn json(text: str) -> doc.Value fails { host.Reason } {
+    try { doc.parse_json(text)? } catch { _ => fail .InvalidResponse }
+}
+
+/// A nonempty string member.
+priv fn needed(v: doc.Value, key: str) -> str fails { host.Reason } {
+    let .Some(found) = v.str_at(key) else { fail .InvalidResponse }
+    if found.len() == 0 { fail .InvalidResponse }
+    found
+}
+
+/// The server's recorded origin, which must be plain HTTP on this machine.
+priv fn server_origin(base: str) -> web.Url needs { std.sys.Fs } fails { host.Reason } {
+    let path = "$base/userdata/server-runtime.json"
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail .NotRunning }
+            fail .ReadFailed
+        },
+    }
+    if !(st.kind is .File) { fail .InvalidResponse }
+    if st.len > METADATA_LIMIT { fail .TooLarge }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail .ReadFailed }
+    let runtime = json(std.text.from_utf8_lossy(bytes))?
+    let .Some(origin) = web.parse(needed(runtime, "origin")?) else { fail .UnsafeOrigin }
+    let local = origin.host == "127.0.0.1" || origin.host == "localhost" || origin.host == "[::1]"
+    if origin.scheme != "http" || !local || origin.userinfo { fail .UnsafeOrigin }
+    origin
+}
+
+priv fn fetch(origin: web.Url, method: str, path: str, authorization: str) -> doc.Value needs { host.Net } fails { host.Reason } {
+    json(loopback.fetch(loopback.Request {
+        method: method.clone(),
+        host: origin.host.clone(),
+        port: origin.effective_port(),
+        path: path.clone(),
+        authorization: authorization.clone(),
+        timeout_ns: host.seconds(5),
+        limit: METADATA_LIMIT,
+    })?)?
+}
+
+priv fn native(argv: Vec<str>, seconds: u64) -> str needs { host.Os } fails { host.Reason } {
+    let result = host.capture(host.Command { argv: argv.clone(), limit: METADATA_LIMIT, timeout_ns: host.seconds(seconds) })?
+    if result.code != 0 { fail .CommandFailed }
+    result.stdout
+}
+
+/// Version-independent inventory input: `environmentId`, `instances`, `providers`, `projects`.
+pub fn read(options: Options, context: harness.Context) -> doc.Value needs { host.Os, host.Net } fails { host.Reason } {
+    let base: Option<str> = if options.home is .Some(h) { .Some(context.expand(h)) } else { std.sys.Env.var("MACHINES_T3_HOME") }
+    let root = "${context.home}/.t3"
+    if base is .Some(b) && b.len() > 0 { root = host.absolute(b) }
+    let origin = server_origin(root)?
+    let descriptor = fetch(origin, "GET", "/.well-known/t3/environment", "")?
+    let environment = needed(descriptor, "environmentId")?
+    let protocol = descriptor.get("orchestrationProtocolVersion") is .Some(p) && p.same(.Int(2))
+    if !protocol { fail .UnsupportedProtocol }
+
+    let cli: Option<str> = if options.cli is .Some(c) { .Some(context.expand(c)) } else { std.sys.Env.var("MACHINES_T3_CLI") }
+    let candidates: Vec<str> = ["${context.home}/.t3/bin/t3", "${context.home}/.local/bin/t3"]
+    let executable = ""
+    if cli is .Some(c) && c.len() > 0 && host.exists(c) { executable = c.clone() }
+    for c in candidates {
+        if executable.len() == 0 && host.exists(c) { executable = c.clone() }
+    }
+    if executable.len() == 0 { fail .MissingExecutable }
+
+    let session = json(native([
+        executable.clone(), "auth", "session", "issue", "--base-dir", root.clone(), "--ttl", "2m", "--label",
+        "machines project inventory", "--scope", "orchestration:read", "--json",
+    ], 45)?)?
+    let id = needed(session, "sessionId")?
+    let snapshots = try read_snapshots(origin, session)
+    let revoked = try native([executable, "auth", "session", "revoke", "--base-dir", root, id], 5)
+    if revoked is .Err(_) { std.sys.Stdio.eprintln("Could not revoke the temporary T3 session; it expires after two minutes.") }
+    match snapshots {
+        .Ok(found) => {
+            let out: Vec<doc.Member> = [doc.member("environmentId", doc.text(environment))]
+            out.append_cloned(found)
+            .Object(out)
+        },
+        .Err(reason) => fail reason,
+    }
+}
+
+const METHODS: [str; 3] = ["server.getConfig", "orchestration.subscribeShell", "orchestration.getArchivedShellSnapshot"]
+const SUBSCRIBE: u64 = 1
+
+priv fn read_snapshots(origin: web.Url, session: doc.Value) -> Vec<doc.Member> needs { host.Net } fails { host.Reason } {
+    let token = needed(session, "token")?
+    let ticket = needed(fetch(origin, "POST", "/api/auth/websocket-ticket", "Bearer $token")?, "ticket")?
+    let path = "/ws?wsTicket=${web.encode(ticket)}&orchestrationProtocol=2"
+    let socket = loopback.Socket.open(origin.host, origin.effective_port(), path, host.seconds(15), RPC_LIMIT)?
+    defer socket.close()
+    let results: Vec<Option<doc.Value>> = [.None, .None, .None]
+    for i in 0..3u64 {
+        let request: doc.Value = .Object([
+            doc.member("_tag", doc.text("Request")),
+            doc.member("id", doc.text("${i + 1}")),
+            doc.member("tag", doc.text(METHODS[i])),
+            doc.member("payload", .Object([])),
+            doc.member("headers", .List([])),
+        ])
+        socket.send(request.compact())?
+    }
+    while results.any({ r => r is .None }) {
+        let message = json(socket.receive()?)?
+        let frames: Vec<doc.Value> = if message is .List(items) { items.clone() } else { [message.clone()] }
+        for frame in frames {
+            let .Some(tag) = frame.str_at("_tag") else { fail .InvalidResponse }
+            if tag == "Ping" { socket.send("{\"_tag\":\"Pong\"}")?; continue }
+            let .Some(at) = request_index(frame) else { continue }
+            if results[at] is .Some(_) { continue }
+            if tag == "Exit" {
+                results[at] = .Some(exit_value(frame, at)?)
+            } else if tag == "Chunk" && at == SUBSCRIBE {
+                let .Some(snapshot) = chunk_snapshot(frame)? else { continue }
+                results[at] = .Some(snapshot)
+                socket.send("{\"_tag\":\"Interrupt\",\"requestId\":\"${at + 1}\"}")?
+            }
+        }
+    }
+    assemble(results)?
+}
+
+priv fn request_index(frame: doc.Value) -> Option<u64> {
+    let .Some(id) = frame.get("requestId") else { return .None }
+    for i in 0..3u64 {
+        if id.same(doc.text("${i + 1}")) || id.same(doc.count(i + 1)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exit_value(frame: doc.Value, at: u64) -> doc.Value fails { host.Reason } {
+    let .Some(exit) = frame.get("exit") else { fail .InvalidResponse }
+    let .Some(tag) = exit.str_at("_tag") else { fail .InvalidResponse }
+    if tag != "Success" { fail .RpcRejected }
+    if at == SUBSCRIBE { fail .InvalidResponse }
+    if exit.get("value") is .Some(v) { v.to_owned() } else { .Null }
+}
+
+priv fn chunk_snapshot(frame: doc.Value) -> Option<doc.Value> fails { host.Reason } {
+    let .Some(values) = frame.get("values") else { fail .InvalidResponse }
+    let .List(items) = values else { fail .InvalidResponse }
+    let found: Option<doc.Value> = .None
+    for item in items {
+        let .Some(kind) = item.str_at("kind") else { fail .InvalidResponse }
+        if kind == "snapshot" && found is .None {
+            found = .Some(if item.get("snapshot") is .Some(s) { s.to_owned() } else { .Null })
+        }
+    }
+    found
+}
+
+priv fn projects(v: Option<doc.Value>) -> Vec<doc.Value> fails { host.Reason } {
+    if v is .Some(found) && found.get("projects") is .Some(list) && list is .List(items) { return items.clone() }
+    fail .InvalidResponse
+}
+
+priv fn assemble(results: Vec<Option<doc.Value>>) -> Vec<doc.Member> fails { host.Reason } {
+    let .Some(config) = results[0].clone() else { fail .InvalidResponse }
+    let settings = config.get("settings") is .Some(s) && s is .Object(_)
+    if !settings { fail .InvalidResponse }
+    let .Some(providers) = config.get("providers") else { fail .InvalidResponse }
+    let instances: doc.Value = .Object([])
+    if config.at(doc.keys(["settings", "providerInstances"])) is .Some(i) && !(i is .Null) { instances = i.to_owned() }
+    let all = projects(results[2])?
+    all.append_cloned(projects(results[SUBSCRIBE])?)
+    [doc.member("instances", instances), doc.member("providers", providers.to_owned()), doc.member("projects", .List(all))]
+}

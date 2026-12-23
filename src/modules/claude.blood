@@ -1,0 +1,101 @@
+/// Claude Code: model, effort and automatic compaction in scoped profile homes.
+namespace claude
+
+const NAME: str = "claude"
+
+priv struct Defaults {
+    scope: str
+    model: str
+    effort: str
+    auto_compact: bool
+}
+
+pub struct Options {
+    priv homes: Vec<str>
+    priv scopes: Vec<Defaults>
+    /// CLIProxyAPI profiles root whose refresh lock an apply holds.
+    priv cpa: Option<str>
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["homes", "scopes", "cpa"])?
+    let homes = doc.strings(doc.need(v, "", "homes")?, "homes")?
+    doc.ensure(homes.len() > 0, "homes", "expected at least one home")?
+    let scopes: Vec<Defaults> = []
+    for m in doc.members(doc.need(v, "", "scopes")?, "scopes")? {
+        let at = "scopes.${m.key}"
+        doc.ensure(doc.is_slug(m.key, "-"), at, "expected a lowercase scope name")?
+        doc.shape(m.value, at, ["model", "effort", "auto_compact"])?
+        let effort = doc.need_str(m.value, at, "effort")?
+        doc.one_of(effort, "$at.effort", ["low", "medium", "high", "xhigh", "max"])?
+        let _ = doc.need(m.value, at, "auto_compact")?
+        scopes.push(Defaults {
+            scope: m.key.clone(),
+            model: doc.need_str(m.value, at, "model")?,
+            effort,
+            auto_compact: doc.opt_bool(m.value, at, "auto_compact")? ?? false,
+        })
+    }
+    Options { homes, scopes, cpa: decode_cpa(v)? }
+}
+
+/// The shared `cpa = { root = "..." }` option.
+pub fn decode_cpa(v: doc.Value) -> Option<str> fails { doc.Invalid } {
+    let .Some(cpa) = v.get("cpa") else { return .None }
+    doc.shape(cpa, "cpa", ["root"])?
+    .Some(doc.need_str(cpa, "cpa", "root")?)
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
+
+priv fn owns_route(d: Defaults) -> bool {
+    let parts = d.model.split("/")
+    if parts.len() < 2 || parts[0] != d.scope { return false }
+    for i in 1..parts.len() {
+        if parts[i].len() == 0 || parts[i] == "." || parts[i] == ".." || parts[i].contains("\\") { return false }
+        for b in 0..parts[i].len() {
+            if std.text.is_ascii_space(parts[i].byte(b)) { return false }
+        }
+    }
+    true
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    for d in options.scopes {
+        if !owns_route(d) { fail refuse("the ${d.scope} model must be a route in the ${d.scope}/ account scope.") }
+    }
+    let seen: Vec<str> = []
+    for id in options.homes {
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        if id.contains("*") { fail refuse("select Claude profiles by exact home ID.") }
+        let home = harness.scoped(context.homes, id, NAME)?
+        let .Some(at) = options.scopes.find_index({ d => d.scope == home.scope }) else {
+            fail refuse("no defaults are declared for $id (scope ${home.scope}).")
+        }
+        let file = "${home.path}/settings.json"
+        let .Some(before) = files.read(file)? else {
+            files.note(NAME, id, "deferred", "settings.json is not provisioned")
+            continue
+        }
+        let edits: Vec<doc.Edit> = [
+            doc.set(["model"], doc.text(options.scopes[at].model)),
+            doc.set(["effortLevel"], doc.text(options.scopes[at].effort)),
+            doc.set(["autoCompactEnabled"], .Bool(options.scopes[at].auto_compact)),
+        ]
+        let after = try { doc.edit_json(before, edits)? } catch { e => fail refuse("$file: ${e.message()}") }
+        let keys = "model, effortLevel, autoCompactEnabled"
+        if after == before { files.note(NAME, id, "aligned", keys) }
+        else { files.propose(NAME, file, after, keys)? }
+    }
+}
+
+/// CLIProxyAPI's refresh lock, only where this host has its profiles.
+pub fn cpa_lock(cpa: Option<str>, context: harness.Context) -> Vec<host.LockSpec> needs { std.sys.Fs } {
+    let .Some(root) = cpa else { return [] }
+    let at = harness.without_trailing_slashes(context.expand(root))
+    if !host.exists("$at/gateway.json") { return [] }
+    [host.LockSpec { path: "$at/sync-state/lock", label: "CPA refresh" }]
+}
+
+pub fn locks(options: Options, context: harness.Context) -> Vec<host.LockSpec> needs { std.sys.Fs } { cpa_lock(options.cpa, context) }

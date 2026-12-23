@@ -1,0 +1,257 @@
+/// Verify a Codex model descriptor against a credential-free local endpoint.
+///
+/// Two fresh, isolated Codex sessions (no user config, credentials or history) send one request
+/// each to a local Responses endpoint: first on fallback metadata, then with the candidate
+/// catalog. The candidate must keep instructions and input identical except for deferring tool
+/// namespaces behind `tool_search`, and must report the declared usable window.
+namespace codex
+
+@derive(Eq)
+priv struct ProbeInputs {
+    binary: str
+    route: str
+    context: i64
+    maximum: i64
+    version: str
+    effort: str
+}
+
+priv struct Verified {
+    raw: str
+    fallback_usable: i64
+    usable: i64
+}
+
+const PROBE_FAILED: str = "the isolated Codex command failed; no catalog was published."
+const REQUEST_LIMIT: u64 = 1048576
+
+/// Answers one well-formed Responses request, keeping its comparable fields.
+priv fn answer(move e: loopback.Exchange, route: str, mut snapshots: Vec<doc.Value>) needs { host.Net } {
+    let parsed: doc.Value = if e.method == "POST" && e.path == "/v1/responses" { doc.parse_json(e.body) ?? .Null } else { .Null }
+    let expected = parsed.str_at("model") is .Some(m) && m == route && !parsed.has("previous_response_id")
+    if !expected {
+        e.reply(400, "", "")
+        return
+    }
+    let snapshot: Vec<doc.Member> = []
+    for field in ["instructions", "input", "tools"] {
+        let .Some(v) = parsed.get(field) else { continue }
+        let value = v.to_owned()
+        if field == "input" && v is .List(items) {
+            let kept: Vec<doc.Value> = []
+            for item in items { kept.push(doc.without(item.clone(), [.Key("id")])) }
+            value = .List(kept)
+        }
+        snapshot.push(doc.member(field, value))
+    }
+    snapshots.push(.Object(snapshot))
+    e.reply(200, "text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":123,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":125}}}\n\n")
+}
+
+/// Codex with an environment holding nothing of the user's but `PATH` and `USER`.
+priv fn isolated(binary: str, args: [str], home: str, cwd: str) -> host.Command needs { std.sys.Env } {
+    let argv: Vec<str> = [binary.clone()]
+    for a in args { argv.push(a.clone()) }
+    let env: Vec<(str, Option<str>)> = [
+        ("HOME", .Some(home.clone())),
+        ("CODEX_HOME", .Some("$home/codex")),
+        ("XDG_CONFIG_HOME", .Some("$home/config")),
+        ("XDG_DATA_HOME", .Some("$home/data")),
+        ("XDG_CACHE_HOME", .Some("$home/cache")),
+        ("XDG_STATE_HOME", .Some("$home/state")),
+    ]
+    for key in ["PATH", "USER"] {
+        if std.sys.Env.var(key) is .Some(v) { env.push((key.clone(), .Some(v.clone()))) }
+    }
+    host.Command { argv, cwd: cwd.clone(), env, clean: true, limit: 33554432, timeout_ns: host.seconds(30) }
+}
+
+priv fn run_isolated(binary: str, args: [str], home: str, cwd: str) -> str needs { host.Os } fails { exit.Failure } {
+    let result = try { host.capture(isolated(binary, args, home, cwd))? } catch { _ => fail refuse(PROBE_FAILED) }
+    if result.code != 0 { fail refuse(PROBE_FAILED) }
+    result.stdout
+}
+
+/// Run one session against `server` and return the request it sent.
+priv fn verify_session(inputs: ProbeInputs, root: str, server: loopback.Server, expected: i64, extra: [str]) -> doc.Value needs { host.Os, host.Net } fails { exit.Failure } {
+    let home = "$root/home"
+    try { host.make_dirs("$home/codex", 493)? } catch { _ => fail refuse("could not prepare the probe home.") }
+    let args: Vec<str> = [
+        "exec", "--json", "--skip-git-repo-check", "-m", inputs.route.clone(),
+        "-c", "model_context_window=${inputs.context}",
+        "-c", "model_reasoning_effort=${doc.quoted(inputs.effort)}",
+        "-c", "web_search=\"disabled\"",
+        "-c", "model_provider=\"probe\"",
+        "-c", "model_providers.probe.name=\"probe\"",
+        "-c", "model_providers.probe.base_url=\"http://127.0.0.1:${server.port}/v1\"",
+    ]
+    for word in extra { args.push(word.clone()) }
+    args.push("Reply exactly OK. Do not use tools.")
+    let snapshots: Vec<doc.Value> = []
+    let command = isolated(inputs.binary, args, home, "$root/workspace")
+    let result = try {
+        host.capture_while(command) { =>
+            while server.next(REQUEST_LIMIT) is .Some(e) { answer(move e, inputs.route, mut snapshots) }
+        }?
+    } catch { _ => fail refuse(PROBE_FAILED) }
+    if result.code != 0 { fail refuse(PROBE_FAILED) }
+    if snapshots.len() != 1 { fail refuse("expected one request from the isolated Codex session.") }
+
+    let sessions = "$home/codex/sessions"
+    let names: Vec<str> = []
+    files_below(sessions, "", mut names, 0)
+    let observed = false
+    for name in names {
+        if !name.ends_with(".jsonl") { continue }
+        let text = try { std.sys.Fs.read_text("$sessions/$name")? } catch { _ => fail refuse("could not read the probe session.") }
+        for line in text.split("\n") {
+            if !line.contains("\"token_count\"") { continue }
+            let matches = token_window(line) is .Some(w) && w.same(.Int(expected))
+            if !matches { fail refuse("unexpected usable context window in the isolated Codex session.") }
+            observed = true
+        }
+    }
+    if !observed { fail refuse("unexpected usable context window in the isolated Codex session.") }
+    snapshots[0].clone()
+}
+
+priv fn same_text(a: Option<view doc.Value>, b: Option<view doc.Value>) -> bool {
+    match a {
+        .Some(x) => b is .Some(y) && x.compact() == y.compact(),
+        .None => b is .None,
+    }
+}
+
+priv fn list_at(v: doc.Value, key: str) -> Vec<doc.Value> {
+    if v.get(key) is .Some(found) && found is .List(items) { items.clone() } else { [] }
+}
+
+const DEFERRED_NOTE: str = "<tools>\nDeferred tool namespaces:\n"
+
+/// The one developer note appended to `next` when it otherwise equals `old`.
+priv fn deferred_note(old: doc.Value, next: doc.Value) -> Option<str> {
+    let content: [doc.Seg; 1] = [.Key("content")]
+    if doc.without(old.clone(), content).compact() != doc.without(next.clone(), content).compact() { return .None }
+    let before = list_at(old, "content")
+    let after = list_at(next, "content")
+    if after.len() != before.len() + 1 { return .None }
+    for i in 0..before.len() {
+        if before[i].compact() != after[i].compact() { return .None }
+    }
+    let .Some(text) = after[before.len()].str_at("text") else { return .None }
+    if text.starts_with(DEFERRED_NOTE) { .Some(text) } else { .None }
+}
+
+/// Allow only what `supports_search_tool` is meant to change: namespaced tools are listed by name
+/// in one developer note and loaded through `tool_search`.
+pub fn search_equivalent(fallback: doc.Value, candidate: doc.Value) -> bool {
+    if !same_text(fallback.get("instructions"), candidate.get("instructions")) { return false }
+    let before = list_at(fallback, "input")
+    let after = list_at(candidate, "input")
+    if before.len() != after.len() { return false }
+    let notes: Vec<str> = []
+    for i in 0..before.len() {
+        if before[i].compact() == after[i].compact() { continue }
+        let .Some(note) = deferred_note(before[i], after[i]) else { return false }
+        notes.push(note)
+    }
+    if notes.len() != 1 { return false }
+    let deferred: Vec<str> = []
+    for line in notes[0].split("\n") {
+        if !line.starts_with("- ") { continue }
+        let end = (try line.find(":")).ok() ?? line.len()
+        deferred.push(doc.cut(line, 2, std.num.max<u64>(end, 2)))
+    }
+    let kept: Vec<doc.Value> = []
+    for tool in list_at(fallback, "tools") {
+        if !(tool.str_at("name") is .Some(name) && deferred.contains(name)) { kept.push(tool.clone()) }
+    }
+    let searches: u64 = 0
+    let others: Vec<doc.Value> = []
+    for tool in list_at(candidate, "tools") {
+        let search = (tool.str_at("type") ?? "") == "tool_search" || (tool.str_at("name") ?? "") == "tool_search"
+        if search { searches += 1 } else { others.push(tool.clone()) }
+    }
+    let left: doc.Value = .List(kept)
+    let right: doc.Value = .List(others)
+    deferred.len() > 0 && searches == 1 && left.compact() == right.compact()
+}
+
+/// The fallback's base instructions, from its single leading developer part.
+priv fn base_instructions(fallback: doc.Value) -> Option<str> {
+    let input = list_at(fallback, "input")
+    if input.len() == 0 || (input[0].str_at("role") ?? "") != "developer" { return .None }
+    let parts = list_at(input[0], "content")
+    if parts.len() != 1 { return .None }
+    let .Some(text) = parts[0].str_at("text") else { return .None }
+    if text.len() > 0 { .Some(text) } else { .None }
+}
+
+priv fn descriptor_entry(inputs: ProbeInputs, instructions: str) -> doc.Value {
+    let truncation: doc.Value = .Object([doc.member("mode", doc.text("bytes")), doc.member("limit", .Int(10000))])
+    .Object([
+        doc.member("slug", doc.text(inputs.route)),
+        doc.member("display_name", doc.text(inputs.route)),
+        doc.member("base_instructions", doc.text(instructions)),
+        doc.member("shell_type", doc.text("unified_exec")),
+        doc.member("supported_reasoning_levels", .List([])),
+        doc.member("visibility", doc.text("none")),
+        doc.member("supports_search_tool", .Bool(true)),
+        doc.member("supported_in_api", .Bool(true)),
+        doc.member("priority", .Int(99)),
+        doc.member("default_reasoning_summary", doc.text("auto")),
+        doc.member("supports_reasoning_summary_parameter", .Bool(true)),
+        doc.member("support_verbosity", .Bool(false)),
+        doc.member("web_search_tool_type", doc.text("text")),
+        doc.member("experimental_supported_tools", .List([])),
+        doc.member("truncation_policy", truncation),
+        doc.member("context_window", .Int(inputs.context)),
+        doc.member("max_context_window", .Int(inputs.maximum)),
+        doc.member("effective_context_window_percent", .Int(USABLE_PERCENT)),
+    ])
+}
+
+/// Generate the catalog (bundled descriptors plus the verified route) or fail without publishing.
+priv fn verified_catalog(inputs: ProbeInputs) -> Verified needs { host.Os, host.Net } fails { exit.Failure } {
+    let root = try { host.temp_dir("machines-codex-probe-")? } catch { _ => fail refuse("could not create the probe directory.") }
+    let result = try verify_in(inputs, root)
+    let _ = try std.sys.Fs.remove_tree(root)
+    match result {
+        .Ok(v) => v.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn verify_in(inputs: ProbeInputs, root: str) -> Verified needs { host.Os, host.Net } fails { exit.Failure } {
+    let workspace = "$root/workspace"
+    try { host.make_dirs(workspace, 448)? } catch { _ => fail refuse("could not create the probe directory.") }
+    let version = run_isolated(inputs.binary, ["--version"], root, workspace)?.trim()
+    if version != "codex-cli ${inputs.version}" {
+        fail refuse("descriptor generation requires verified Codex CLI ${inputs.version}; review the probe after upgrades.")
+    }
+    let bundled = doc.parse_json(run_isolated(inputs.binary, ["debug", "models", "--bundled"], root, workspace)?)?
+    let models = list_at(bundled, "models")
+    if models.any({ m => (m.str_at("slug") ?? "") == inputs.route }) {
+        fail refuse("the route already has a bundled descriptor; do not override it.")
+    }
+    let server = try { loopback.Server.open()? } catch { _ => fail refuse("could not open the probe endpoint.") }
+    defer server.close()
+    let fallback_usable = usable(std.num.min<i64>(FALLBACK_WINDOW, inputs.context))
+    let fallback = verify_session(inputs, root, server, fallback_usable, [])?
+    try { std.sys.Fs.remove_tree("$root/home")? } catch { _ => fail refuse("could not reset the probe home.") }
+    let .Some(instructions) = base_instructions(fallback) else {
+        fail refuse("Codex fallback base instructions were not in the expected location.")
+    }
+    models.push(descriptor_entry(inputs, instructions))
+    // Python's `json.dumps` separators, as earlier generators wrote.
+    let document: doc.Value = .Object([doc.member("models", .List(models))])
+    let raw = "${document.render(doc.Layout { comma: ", ", colon: ": " }, "")}\n"
+    let catalog = "$root/catalog.json"
+    try { std.sys.write_text(catalog, raw)? } catch { _ => fail refuse("could not write the candidate catalog.") }
+    let wanted = usable(inputs.context)
+    let candidate = verify_session(inputs, root, server, wanted, ["-c", "model_catalog_json=${doc.quoted(catalog)}"])?
+    if !search_equivalent(fallback, candidate) {
+        fail refuse("the candidate changed synthetic request instructions, input or tools beyond deferring tool namespaces behind tool_search.")
+    }
+    Verified { raw, fallback_usable, usable: wanted }
+}

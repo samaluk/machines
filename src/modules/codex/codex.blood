@@ -1,0 +1,148 @@
+/// Codex: per-scope preferences, vendor-default home mirroring, feature flags per home, CPA
+/// capability-catalog patches, gateway catalogs and the opt-in descriptor catalog.
+namespace codex
+
+/// Write the wanted preferences into a home's config. `catalog` is the descriptor catalog this
+/// home may carry; it is withdrawn when no longer wanted.
+priv fn propose_config(home: harness.Home, wanted: Vec<doc.Member>, label: str, catalog: Option<str>, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let file = "${home.path}/config.toml"
+    let .Some(text) = files.read(file)? else {
+        files.note(NAME, home.id, "deferred", "config.toml is not provisioned")
+        return
+    }
+    let current = doc.parse_toml(text)?
+    let changed = differences(current, wanted)
+    let edits = preference_edits(wanted)
+    let wants_catalog = wanted.any({ m => m.key == "model_catalog_json" })
+    let owned = catalog is .Some(path) && (current.str_at("model_catalog_json") ?? "") == path
+    if owned && !wants_catalog {
+        edits.push(doc.delete(["model_catalog_json"]))
+        changed.push("model_catalog_json (not verified for the active version)")
+    }
+    if wants_catalog && current.has("model_catalog_json") && !owned {
+        fail refuse("${home.id} uses a descriptor catalog this module does not own.")
+    }
+    if changed.len() == 0 {
+        files.note(NAME, home.id, "aligned", label)
+        return
+    }
+    files.propose(NAME, file, doc.edit_toml(text, edits)?, "$label: ${std.text.join(changed, ", ")}")?
+}
+
+priv struct HomeFlags {
+    home: harness.Home
+    flags: Vec<(str, bool)>
+}
+
+priv fn resolve_features(options: Options, homes: Vec<harness.Home>) -> Vec<HomeFlags> fails { exit.Failure } {
+    let out: Vec<HomeFlags> = []
+    for set in options.features {
+        for home in harness.select(homes, set.homes, [NAME]) {
+            let at = out.find_index({ o => o.home.id == home.id }) ?? out.len()
+            if at == out.len() { out.push(HomeFlags { home: home.clone(), flags: [] }) }
+            for (flag, on) in set.flags {
+                if out[at].flags.find_index({ f => f.0 == flag }) is .Some(i) {
+                    if out[at].flags[i].1 != on { fail refuse("${home.id}: conflicting declarations for features.$flag.") }
+                } else { out[at].flags.push((flag.clone(), on)) }
+            }
+        }
+    }
+    out
+}
+
+/// Slugs each provisioned CPA scope advertises, after proposing its declared model limits.
+priv struct Advertised {
+    scope: str
+    slugs: Vec<str>
+}
+
+priv fn propose_catalogs(options: Options, root: str, mut files: plan.Files) -> Vec<Advertised> needs { std.sys.Fs } fails { exit.Failure } {
+    let out: Vec<Advertised> = []
+    for s in options.scopes {
+        let path = cpa_catalog(root, s.name)
+        let .Some(catalog) = files.read(path)? else { continue }
+        if files.read(cpa_config(root, s.name))? is .None { continue }
+        let patched = patch_catalog(catalog, s.models)?
+        if patched.text != catalog { files.propose(NAME, path, patched.text, "${s.name} model policy")? }
+        out.push(Advertised { scope: s.name.clone(), slugs: patched.slugs.clone() })
+    }
+    out
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { host.Os } fails { exit.Failure } {
+    validate_routes(options)?
+    harness.require_matches(NAME, context.homes, options.homes ?? [])?
+    for set in options.features { harness.require_matches(NAME, context.homes, set.homes ?? [])? }
+    let features = resolve_features(options, context.homes)?
+    let gateways = gateway_homes(options, context)?
+    let gateway: Option<Gateway> = .None
+    let advertised: Vec<Advertised> = []
+    let managed = true
+    if options.cpa is .Some(path) {
+        let root = harness.without_trailing_slashes(context.expand(path))
+        gateway = read_gateway(root, mut files)?
+        managed = gateway is .Some(_)
+        if managed { advertised = propose_catalogs(options, root, mut files)? }
+        else { files.note(NAME, "cpa", "deferred", "no CPA profiles on this host") }
+    }
+    let setups = catalog_setups(options, context)?
+    if managed {
+        for home in harness.select(context.homes, options.homes, [NAME]) {
+            if home.vendor { propose_default(options, home, gateway, mut files)?; continue }
+            let .Some(s) = find_scope(options, home.scope) else {
+                files.note(NAME, home.id, "skipped", "no declarations for scope ${home.scope}")
+                continue
+            }
+            let assignment: Option<str> = .None
+            let catalog: Option<str> = .None
+            if setups.find_index({ x => x.home.id == home.id }) is .Some(i) {
+                assignment = catalog_assignment(setups[i], context, mut files)?
+                catalog = .Some(setups[i].catalog.clone())
+            }
+            if advertised.find_index({ a => a.scope == s.name }) is .Some(i) {
+                for model in [default_model(s), subagent_model(s)] {
+                    if model is .Some(m) && !advertised[i].slugs.contains(m) {
+                        fail refuse("${s.name}: a declared model is absent from its CPA catalog.")
+                    }
+                }
+            }
+            let gated = gateways.any({ g => g.id == home.id })
+            propose_config(home, profile_preferences(s, gated, assignment), "preferences", catalog, mut files)?
+        }
+    }
+    for home in gateways { propose_gateway(home, mut files)? }
+    for f in features {
+        let file = "${f.home.path}/config.toml"
+        let .Some(text) = files.read(file)? else {
+            files.note(NAME, f.home.id, "deferred", "config.toml is not provisioned")
+            continue
+        }
+        let edits: Vec<doc.Edit> = []
+        let names: Vec<str> = []
+        for (flag, on) in f.flags {
+            edits.push(doc.set(["features", flag.clone()], .Bool(on)))
+            names.push(flag.clone())
+        }
+        files.propose(NAME, file, doc.edit_toml(text, edits)?, "features: ${std.text.join(names, ", ")}")?
+    }
+}
+
+/// Honor CPA ownership and its declared scope before using the home's configured scope.
+priv fn propose_default(options: Options, home: harness.Home, gateway: Option<Gateway>, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    let name = home.scope.clone()
+    if gateway is .Some(g) {
+        if !g.manages_default_homes {
+            files.note(NAME, home.id, "skipped", "CPA does not manage default homes")
+            return
+        }
+        if g.default_scope is .Some(s) { name = s.clone() }
+    }
+    let .Some(s) = find_scope(options, name) else {
+        if gateway is .Some(_) { fail refuse("the CPA default account scope has no declarations.") }
+        files.note(NAME, home.id, "skipped", "no declarations for scope $name")
+        return
+    }
+    propose_config(home, default_preferences(s), "default preferences ($name)", .None, mut files)?
+}
+
+pub fn locks(options: Options, context: harness.Context) -> Vec<host.LockSpec> needs { std.sys.Fs } { claude.cpa_lock(options.cpa, context) }

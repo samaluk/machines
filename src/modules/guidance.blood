@@ -1,0 +1,65 @@
+/// CLI guidance: keeps a managed instruction block in the global AGENTS.md or CLAUDE.md of each
+/// existing harness home.
+namespace guidance
+
+const NAME: str = "cli-guidance"
+
+priv struct Block {
+    id: str
+    source: str
+    homes: Option<Vec<str>>
+    html: bool
+}
+
+pub struct Options { priv blocks: Vec<Block> }
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["blocks"])?
+    let items = doc.items(doc.need(v, "", "blocks")?, "blocks")?
+    doc.ensure(items.len() > 0, "blocks", "expected at least one block")?
+    let blocks: Vec<Block> = []
+    for i in 0..items.len() {
+        let at = "blocks[$i]"
+        doc.shape(items[i], at, ["id", "source", "homes", "markers"])?
+        let id = doc.need_str(items[i], at, "id")?
+        doc.ensure(doc.is_label(id, "._-"), "$at.id", "expected letters, digits, dots, dashes and underscores")?
+        let markers = doc.opt_str(items[i], at, "markers")? ?? "mise"
+        doc.one_of(markers, "$at.markers", ["mise", "html"])?
+        blocks.push(Block {
+            id,
+            source: doc.need_str(items[i], at, "source")?,
+            homes: doc.opt_strs(items[i], at, "homes")?,
+            html: markers == "html",
+        })
+    }
+    Options { blocks }
+}
+
+/// The global instruction file a harness loads. Codex and Pi prefer a nonempty override.
+priv fn instruction_file(home: harness.Home) -> str needs { std.sys.Fs } {
+    if home.harness == "claude" { return "${home.path}/CLAUDE.md" }
+    let normal = "${home.path}/AGENTS.md"
+    if home.harness == "opencode" { return normal }
+    let override = "${home.path}/AGENTS.override.md"
+    let st = try { std.sys.Fs.stat(override)? } catch { std.sys.IoError { .. } => return normal }
+    if st.kind is .File && st.len > 0 { override } else { normal }
+}
+
+pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {
+    for block in options.blocks {
+        harness.require_matches(NAME, context.homes, block.homes ?? [])?
+        let .Some(body) = files.read(context.expand(block.source))? else {
+            fail .Refusal("$NAME: the source for ${block.id} does not exist.")
+        }
+        let markers = if block.html { doc.html_markers(block.id) } else { doc.mise_markers(block.id) }
+        for home in harness.select(context.homes, block.homes, ["codex", "pi", "claude", "opencode"]) {
+            if !host.is_dir(home.path) {
+                files.note(NAME, home.id, "skipped", "home does not exist")
+                continue
+            }
+            let target = instruction_file(home)
+            let after = doc.write_block(files.read(target)? ?? "", markers, body)?
+            files.propose(NAME, target, after, "${block.id} block")?
+        }
+    }
+}

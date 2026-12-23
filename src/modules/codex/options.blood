@@ -1,0 +1,218 @@
+/// Codex options: portable settings per account scope. Routing, credentials and agent capacity
+/// stay with their owners.
+namespace codex
+
+const NAME: str = "codex"
+const EFFORTS: [str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+/// Per-route metadata, in declaration order.
+priv struct ModelPolicy {
+    route: str
+    fields: Vec<(str, i64)>
+}
+
+priv struct Scope {
+    name: str
+    /// The declared native settings: root scalars and an `agents` table.
+    config: doc.Value
+    models: Vec<ModelPolicy>
+}
+
+priv struct FlagSet {
+    flags: Vec<(str, bool)>
+    homes: Option<Vec<str>>
+}
+
+/// An opt-in, probe-verified catalog for one route in one profile home.
+priv struct Descriptor {
+    home: str
+    route: str
+    version: str
+    state: str
+    executable: Option<str>
+    capabilities: Option<str>
+    effort: str
+}
+
+pub struct Options {
+    priv scopes: Vec<Scope>
+    priv homes: Option<Vec<str>>
+    priv features: Vec<FlagSet>
+    /// CLIProxyAPI client profiles root.
+    priv cpa: Option<str>
+    priv descriptors: Vec<Descriptor>
+    priv gateway_homes: Vec<str>
+}
+
+priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
+
+priv fn effort_at(v: doc.Value, at: str, key: str) fails { doc.Invalid } {
+    if doc.opt_str(v, at, key)? is .Some(e) { doc.one_of(e, "$at.$key", EFFORTS)? }
+}
+
+priv fn positive(v: doc.Value, at: str, key: str) -> Option<i64> fails { doc.Invalid } {
+    let found = doc.opt_int(v, at, key)?
+    if found is .Some(n) { doc.ensure(n > 0, "$at.$key", "expected a positive integer")? }
+    found
+}
+
+priv fn decode_scope(name: str, v: doc.Value, at: str) -> Scope fails { doc.Invalid } {
+    doc.shape(v, at, ["config", "models"])?
+    let config = doc.need(v, at, "config")?.to_owned()
+    let c = "$at.config"
+    doc.shape(config, c, [
+        "model", "model_reasoning_effort", "web_search", "model_auto_compact_token_limit",
+        "model_auto_compact_token_limit_scope", "agents",
+    ])?
+    let _ = doc.opt_str(config, c, "model")?
+    effort_at(config, c, "model_reasoning_effort")?
+    if doc.opt_str(config, c, "web_search")? is .Some(s) { doc.one_of(s, "$c.web_search", ["disabled", "cached", "live"])? }
+    let _ = positive(config, c, "model_auto_compact_token_limit")?
+    if doc.opt_str(config, c, "model_auto_compact_token_limit_scope")? is .Some(s) {
+        doc.one_of(s, "$c.model_auto_compact_token_limit_scope", ["total", "body_after_prefix"])?
+    }
+    if config.get("agents") is .Some(agents) {
+        doc.shape(agents, "$c.agents", ["default_subagent_model", "default_subagent_reasoning_effort"])?
+        let _ = doc.opt_str(agents, "$c.agents", "default_subagent_model")?
+        effort_at(agents, "$c.agents", "default_subagent_reasoning_effort")?
+    }
+    let models: Vec<ModelPolicy> = []
+    if v.get("models") is .Some(table) {
+        for m in doc.members(table, "$at.models")? {
+            let place = "$at.models.${m.key}"
+            doc.shape(m.value, place, ["context_window", "auto_compact_token_limit"])?
+            let fields: Vec<(str, i64)> = []
+            for f in doc.members(m.value, place)? {
+                if positive(m.value, place, f.key)? is .Some(n) { fields.push((f.key.clone(), n)) }
+            }
+            models.push(ModelPolicy { route: m.key.clone(), fields })
+        }
+    }
+    Scope { name: name.clone(), config, models }
+}
+
+priv fn decode_features(v: doc.Value) -> Vec<FlagSet> fails { doc.Invalid } {
+    let out: Vec<FlagSet> = []
+    let items = doc.opt_items(v, "", "features")?
+    for i in 0..items.len() {
+        let at = "features[$i]"
+        doc.shape(items[i], at, ["flags", "homes"])?
+        let flags: Vec<(str, bool)> = []
+        for m in doc.members(doc.need(items[i], at, "flags")?, "$at.flags")? {
+            doc.ensure(doc.is_slug(m.key, "_"), "$at.flags.${m.key}", "expected a lowercase feature name")?
+            let .Bool(on) = m.value else { fail doc.invalid("$at.flags.${m.key}", "expected a boolean") }
+            flags.push((m.key.clone(), on))
+        }
+        out.push(FlagSet { flags, homes: doc.opt_strs(items[i], at, "homes")? })
+    }
+    out
+}
+
+priv fn is_version(s: str) -> bool {
+    let parts = s.split(".")
+    for part in parts {
+        if part.len() == 0 { return false }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+        }
+    }
+    parts.len() == 3
+}
+
+priv fn decode_descriptors(v: doc.Value) -> Vec<Descriptor> fails { doc.Invalid } {
+    let out: Vec<Descriptor> = []
+    let items = doc.opt_items(v, "", "descriptorCatalogs")?
+    doc.ensure(items.len() > 0 || !v.has("descriptorCatalogs"), "descriptorCatalogs", "expected at least one catalog")?
+    for i in 0..items.len() {
+        let at = "descriptorCatalogs[$i]"
+        doc.shape(items[i], at, ["home", "route", "codexVersion", "state", "executable", "capabilities", "effort"])?
+        let version = doc.need_str(items[i], at, "codexVersion")?
+        doc.ensure(is_version(version), "$at.codexVersion", "expected a version such as 1.2.3")?
+        effort_at(items[i], at, "effort")?
+        out.push(Descriptor {
+            home: doc.need_str(items[i], at, "home")?,
+            route: doc.need_str(items[i], at, "route")?,
+            version,
+            state: doc.need_str(items[i], at, "state")?,
+            executable: doc.opt_str(items[i], at, "executable")?,
+            capabilities: doc.opt_str(items[i], at, "capabilities")?,
+            effort: doc.opt_str(items[i], at, "effort")? ?? "low",
+        })
+    }
+    out
+}
+
+pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["scopes", "homes", "features", "cpa", "descriptorCatalogs", "gatewayCatalogs"])?
+    let scopes: Vec<Scope> = []
+    for m in doc.members(doc.need(v, "", "scopes")?, "scopes")? {
+        let at = "scopes.${m.key}"
+        doc.ensure(doc.is_slug(m.key, "-"), at, "expected a lowercase scope name")?
+        scopes.push(decode_scope(m.key, m.value, at)?)
+    }
+    let gateway_homes: Vec<str> = []
+    if v.get("gatewayCatalogs") is .Some(g) {
+        doc.shape(g, "gatewayCatalogs", ["homes"])?
+        gateway_homes = doc.strings(doc.need(g, "gatewayCatalogs", "homes")?, "gatewayCatalogs.homes")?
+        doc.ensure(gateway_homes.len() > 0, "gatewayCatalogs.homes", "expected at least one home")?
+        gateway_homes = distinct(gateway_homes)
+    }
+    Options {
+        scopes,
+        homes: doc.opt_strs(v, "", "homes")?,
+        features: decode_features(v)?,
+        cpa: claude.decode_cpa(v)?,
+        descriptors: decode_descriptors(v)?,
+        gateway_homes,
+    }
+}
+
+priv fn distinct(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !out.contains(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn find_scope(options: Options, name: str) -> Option<Scope> {
+    for s in options.scopes {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn default_model(s: Scope) -> Option<str> { s.config.str_at("model") }
+
+priv fn subagent_model(s: Scope) -> Option<str> {
+    if s.config.get("agents") is .Some(a) { a.str_at("default_subagent_model") } else { .None }
+}
+
+/// A route's metadata field, when the scope declares it.
+priv fn route_limit(s: Scope, route: str, field: str) -> Option<i64> {
+    for m in s.models {
+        if m.route != route { continue }
+        for (key, n) in m.fields {
+            if key == field { return .Some(n) }
+        }
+    }
+    .None
+}
+
+/// Cross-field rules: every route a scope declares belongs to that scope.
+priv fn validate_routes(options: Options) fails { exit.Failure } {
+    for s in options.scopes {
+        let own = "${s.name}/"
+        if default_model(s) is .Some(m) && !m.starts_with(own) { fail refuse("the ${s.name} default model belongs to a different account scope.") }
+        if subagent_model(s) is .Some(m) && !m.starts_with(own) { fail refuse("the ${s.name} subagent model belongs to a different account scope.") }
+        if s.models.any({ m => !m.route.starts_with(own) }) { fail refuse("a ${s.name} model policy belongs to a different account scope.") }
+    }
+}
+
+priv fn validate_catalogs(options: Options) fails { exit.Failure } {
+    for d in options.descriptors {
+        if options.gateway_homes.contains(d.home) {
+            fail refuse("${d.home}: gatewayCatalogs and descriptorCatalogs cannot manage the same home.")
+        }
+    }
+}
