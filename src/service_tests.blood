@@ -1,0 +1,21 @@
+namespace service
+
+priv fn spec() -> Spec {
+    Spec { label: "test.service", program: "/example/A & B/%h/$$tool", args: ["serve", "a \"b\""], state_home: "/state", search_path: ["/bin", "/x"], keep_alive: true }
+}
+
+test "launchd receives arguments as escaped data" {
+    let u = unit("/home", .Launchd, spec())
+    assert u.path == "/home/Library/LaunchAgents/test.service.plist"
+    assert u.contents.contains("<string>/example/A &amp; B/%h/$$tool</string>")
+    assert u.contents.contains("<key>PATH</key><string>/bin:/x</string>")
+    assert u.contents.contains("<key>KeepAlive</key><true/>")
+}
+
+test "systemd neither expands nor splits arguments" {
+    let u = unit("/home", .Systemd, spec())
+    assert u.path == "/home/.config/systemd/user/test.service.service"
+    assert u.contents.contains("ExecStart=:\"/example/A & B/%%h/$$tool\" \"serve\" \"a \\\"b\\\"\"\n")
+    assert u.contents.contains("Environment=\"XDG_STATE_HOME=/state\"\n")
+    assert u.contents.contains("Restart=always")
+}

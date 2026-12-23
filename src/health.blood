@@ -1,0 +1,37 @@
+/// One health observation and what to do about it.
+namespace health
+
+@derive(Copy, Eq)
+pub enum State {
+    Ok
+    Attention
+    Unknown
+    Info
+}
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Ok => "ok",
+        .Attention => "attention",
+        .Unknown => "unknown",
+        .Info => "info",
+    }
+}
+
+pub struct Check {
+    pub name: str
+    pub state: State
+    pub detail: str
+    /// A command that shows more detail.
+    pub action: str
+    /// Fix steps, one per line; may contain `code` spans.
+    pub fix: str
+}
+
+pub fn check(name: str, state: State, detail: str, action: str, fix: str) -> Check {
+    Check { name: name.clone(), state, detail: detail.clone(), action: action.clone(), fix: fix.clone() }
+}
+
+pub fn good(name: str, detail: str) -> Check { check(name, .Ok, detail, "", "") }
+
+pub fn Check.needs_attention(c: Check) -> bool { c.state is .Attention | .Unknown }

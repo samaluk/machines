@@ -1,0 +1,164 @@
+/// Harness homes: one configuration directory of one agent harness, bound to one account scope.
+/// Homes are declared once in the user's config and selected by modules; Machines never creates
+/// them.
+namespace harness
+
+pub struct Home {
+    pub id: str
+    pub harness: str
+    pub path: str
+    pub scope: str
+    /// The harness's vendor-default home, which mirrors a selected account, rather than a
+    /// dedicated per-account profile.
+    pub vendor: bool
+}
+
+/// What a module receives besides its own validated options.
+pub struct Context {
+    pub home: str
+    pub homes: Vec<Home>
+}
+
+/// Expand a leading `~/` against the user's home directory.
+pub fn Context.expand(c: Context, path: str) -> str {
+    if path == "~" { c.home.clone() }
+    else if path.starts_with("~/") { "${c.home}/${path[2..]}" }
+    else { path.clone() }
+}
+
+pub fn without_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    doc.cut(path, 0, end)
+}
+
+pub fn decode_homes(v: Option<view doc.Value>, context: Context) -> Vec<Home> fails { doc.Invalid } {
+    let homes: Vec<Home> = []
+    let .Some(table) = v else { return homes }
+    for m in doc.members(table, "homes")? {
+        let at = "homes.${m.key}"
+        doc.ensure(doc.is_label(m.key, "._/-"), at, "expected a home id of letters, digits, dots, slashes and dashes")?
+        doc.shape(m.value, at, ["harness", "path", "scope", "role"])?
+        let name = doc.need_str(m.value, at, "harness")?
+        doc.ensure(doc.is_slug(name, "-"), "$at.harness", "expected a lowercase name")?
+        let path = doc.need_str(m.value, at, "path")?
+        let scope = doc.need_str(m.value, at, "scope")?
+        doc.ensure(doc.is_slug(scope, "-"), "$at.scope", "expected a lowercase name")?
+        let role = doc.opt_str(m.value, at, "role")?
+        if role is .Some(r) { doc.one_of(r, "$at.role", ["profile", "default"])? }
+        homes.push(Home {
+            id: m.key.clone(),
+            harness: name,
+            path: without_trailing_slashes(context.expand(path)),
+            scope,
+            vendor: role is .Some(r) && r == "default",
+        })
+    }
+    homes
+}
+
+/// `*` matches any run of characters in a home id, e.g. `*/codex` or `studio/*`.
+priv fn matches(selector: str, id: str) -> bool {
+    let .Some(star) = (try selector.find("*")).ok() else { return selector == id }
+    if !id.starts_with(selector[..star]) { return false }
+    let rest = doc.cut(selector, star + 1, selector.len())
+    for from in star..id.len() + 1 {
+        if id.is_char_boundary(from) && matches(rest, id[from..]) { return true }
+    }
+    false
+}
+
+/// Homes matching any selector (all without selectors), limited to some harnesses when `only` is
+/// nonempty, in declaration order.
+pub fn select(homes: Vec<Home>, selectors: Option<Vec<str>>, only: [str]) -> Vec<Home> {
+    let out: Vec<Home> = []
+    for home in homes {
+        let wanted = only.len() == 0
+        for name in only { wanted = wanted || name == home.harness }
+        if selectors is .Some(list) { wanted = wanted && list.any({ s => matches(s, home.id) }) }
+        if wanted { out.push(home.clone()) }
+    }
+    out
+}
+
+/// Refuse selectors that match no declared home, so a typo is reported instead of ignored.
+pub fn require_matches(module: str, homes: Vec<Home>, selectors: Vec<str>) fails { exit.Failure } {
+    let unmatched: Vec<str> = []
+    for s in selectors {
+        if !homes.any({ h => matches(s, h.id) }) { unmatched.push(s.clone()) }
+    }
+    if unmatched.len() > 0 { fail .Refusal("$module: no declared home matches ${std.text.join(unmatched, ", ")}.") }
+}
+
+/// Resolve an exact profile home without letting a tool fall back to its default home.
+pub fn scoped(homes: Vec<Home>, id: str, name: str) -> Home fails { exit.Failure } {
+    for home in homes {
+        if home.id == id && home.harness == name && !home.vendor { return home.clone() }
+    }
+    fail .Refusal("$id must be declared as a scoped $name profile.")
+}
+
+/// Where a harness discovers skills. Empty text means the harness has no such place.
+pub struct Discovery {
+    /// Shared root below the user's home.
+    pub user: str = ""
+    /// Root below the harness home.
+    pub home: str = ""
+    pub project_provider: str = ""
+    pub project_root: str = ""
+    pub link_settings: str = ""
+}
+
+priv fn agents(user: str, home: str) -> Discovery {
+    Discovery { user: user.clone(), home: home.clone(), project_provider: "agents", project_root: ".agents/skills" }
+}
+
+pub fn discovery(name: str) -> Option<Discovery> {
+    let shared = ".agents/skills"
+    if name == "codex" { return .Some(agents(shared, "skills")) }
+    if name == "claude" { return .Some(Discovery { home: "skills", project_provider: "claude", project_root: ".claude/skills" }) }
+    if name == "opencode" || name == "pi" || name == "cursor" { return .Some(agents(shared, "")) }
+    if name == "fx" {
+        let layout = agents("", ".fx/skills")
+        layout.link_settings = ".fx/settings.json"
+        return .Some(layout)
+    }
+    if name == "grok" { return .Some(Discovery { home: "skills" }) }
+    if name == "antigravity" { return .Some(agents(".gemini/config/skills", "")) }
+    .None
+}
+
+/// Deployable skill roots, and configured homes without a known layout.
+pub fn skill_layout(context: Context) -> doc.Value {
+    let shared: Vec<str> = []
+    let project: Vec<doc.Value> = []
+    let roots: Vec<str> = []
+    let links: Vec<str> = []
+    let unsupported: Vec<str> = []
+    for target in context.homes {
+        let .Some(layout) = discovery(target.harness) else {
+            unsupported.push(target.id.clone())
+            continue
+        }
+        shared.push(if layout.user.len() > 0 { "${context.home}/${layout.user}" } else { "${target.path}/${layout.home}" })
+        if layout.project_root.len() > 0 && !roots.any({ r => r == layout.project_root }) {
+            roots.push(layout.project_root.clone())
+            project.push(.Object([
+                doc.member("provider", doc.text(layout.project_provider)),
+                doc.member("relativeRoot", doc.text(layout.project_root)),
+            ]))
+        }
+        if layout.link_settings.len() > 0 { links.push("${target.path}/${layout.link_settings}") }
+    }
+    shared.sort()
+    shared.dedup()
+    links.sort()
+    links.dedup()
+    unsupported.sort()
+    .Object([
+        doc.member("shared", doc.texts(shared)),
+        doc.member("project", .List(project)),
+        doc.member("linkAuthoritySettings", doc.texts(links)),
+        doc.member("unsupported", doc.texts(unsupported)),
+    ])
+}
