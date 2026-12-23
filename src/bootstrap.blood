@@ -1,0 +1,116 @@
+/// `machines bootstrap`: runs or describes native mise bootstrap commands for a selected scope.
+namespace bootstrap
+
+pub struct Request {
+    pub directory: Option<str>
+    pub only: Option<str>
+    pub scope: Option<str>
+    pub all: bool
+}
+
+priv fn check_parts(parts: str) fails { exit.Failure } {
+    let seen: Vec<str> = []
+    for part in parts.split(",") {
+        if !doc.is_slug(part, "-") || std.text.find_byte_from(part, 0, { c => std.text.is_ascii_digit(c) }) is .Some(_) || seen.contains(part) {
+            fail .Refusal("--only needs a comma-separated list of distinct mise bootstrap parts.")
+        }
+        seen.push(part.clone())
+    }
+}
+
+priv struct Selection {
+    value: doc.Value
+    parts: Option<str>
+}
+
+priv fn select(settings: config.Bootstrap, r: Request) -> Selection fails { exit.Failure } {
+    let chosen: u64 = 0
+    if r.all { chosen += 1 }
+    if r.only is .Some(_) { chosen += 1 }
+    if r.scope is .Some(_) { chosen += 1 }
+    if chosen > 1 { fail .Refusal("Select only one of --only, --scope, or --all.") }
+    if r.all { return Selection { value: .Object([doc.member("kind", doc.text("all"))]), parts: .None } }
+    if r.only is .Some(parts) {
+        check_parts(parts)?
+        return Selection { value: .Object([doc.member("kind", doc.text("parts")), doc.member("parts", doc.text(parts))]), parts: .Some(parts.clone()) }
+    }
+    let name = if r.scope is .Some(_) { r.scope.clone() } else { settings.default_scope.clone() }
+    let .Some(wanted) = name else { fail .Refusal("Select --only PARTS or explicitly opt in with --all.") }
+    let .Some(at) = settings.scopes.find_index({ s => s.0 == wanted }) else {
+        fail .Refusal("Unknown bootstrap scope. Use --help to list installation scopes.")
+    }
+    let parts = settings.scopes[at].1.clone()
+    check_parts(parts)?
+    let value: doc.Value = .Object([doc.member("kind", doc.text("named")), doc.member("name", doc.text(wanted)), doc.member("parts", doc.text(parts))])
+    Selection { value, parts: .Some(parts) }
+}
+
+/// The mise program and its leading arguments for the selected directory.
+priv struct Invocation {
+    directory: str
+    executable: str
+    base: Vec<str>
+}
+
+priv fn invocation(settings: config.Bootstrap, directory: Option<str>) -> Invocation needs { std.sys.Fs } fails { exit.Failure } {
+    if settings.directory is .Some(_) && directory is .Some(_) { fail .Refusal("The installation selects the mise directory.") }
+    let root = if settings.directory is .Some(d) { d.clone() } else { directory.clone() ?? "" }
+    if root.len() == 0 { fail .Refusal("Select the mise working directory with --directory DIR.") }
+    let .Some(at) = host.real_path(root) else { fail .Refusal("Could not resolve the mise working directory.") }
+    if !host.is_dir(at) { fail .Refusal("The mise working directory must be a directory.") }
+    Invocation { base: ["-C", at.clone(), "bootstrap"], directory: at, executable: settings.executable.clone() ?? "mise" }
+}
+
+priv fn scoped(settings: config.Bootstrap, r: Request) -> (Invocation, Selection) needs { std.sys.Fs } fails { exit.Failure } {
+    let i = invocation(settings, r.directory)?
+    let s = select(settings, r)?
+    if s.parts is .Some(parts) {
+        i.base.push("--only")
+        i.base.push(parts.clone())
+    }
+    (i, s)
+}
+
+priv fn with(base: Vec<str>, last: str) -> Vec<str> {
+    let out = base.clone()
+    out.push(last.clone())
+    out
+}
+
+/// Print the exact preview and apply commands without running mise.
+pub fn describe(settings: config.Bootstrap, r: Request) needs { host.Os } fails { exit.Failure } {
+    let (i, s) = scoped(settings, r)?
+    let out: doc.Value = .Object([
+        doc.member("directory", doc.text(i.directory)),
+        doc.member("executable", doc.text(i.executable)),
+        doc.member("selection", s.value.clone()),
+        doc.member("preview", doc.texts(with(i.base, "--dry-run"))),
+        doc.member("apply", doc.texts(with(i.base, "--yes"))),
+    ])
+    host.print(out.json())
+}
+
+priv fn run_mise(executable: str, args: Vec<str>) needs { host.Os } fails { exit.Failure } {
+    let argv: Vec<str> = [executable.clone()]
+    argv.append_cloned(args)
+    let code = try { host.attach(argv, .Inherit, 0)? } catch {
+        reason => {
+            if reason is .MissingExecutable { fail .Refusal("mise is not installed or its configured executable is missing.") }
+            fail .Refusal("Could not run mise or it was interrupted.")
+        },
+    }
+    if code != 0 { fail .Exit(code) }
+}
+
+pub fn run(settings: config.Bootstrap, r: Request, apply: bool) needs { host.Os } fails { exit.Failure } {
+    let (i, _) = scoped(settings, r)?
+    run_mise(i.executable, with(i.base, if apply { "--yes" } else { "--dry-run" }))?
+}
+
+/// Native `status` or `plan` for the whole configuration.
+pub fn diagnose(settings: config.Bootstrap, directory: Option<str>, mode: str, json: bool) needs { host.Os } fails { exit.Failure } {
+    let i = invocation(settings, directory)?
+    let args = with(i.base, mode)
+    if json { args.push("--json") }
+    run_mise(i.executable, args)?
+}

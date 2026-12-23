@@ -1,0 +1,219 @@
+/// The `machines` command: its command tree and what each command runs.
+namespace machines
+
+priv fn switch(name: str, help: str) -> args.Flag { args.Flag { name: name.clone(), kind: .Switch, help: help.clone() } }
+priv fn option(name: str, help: str) -> args.Flag { args.Flag { name: name.clone(), kind: .Text, help: help.clone() } }
+priv fn required(name: str, help: str) -> args.Flag { args.Flag { name: name.clone(), kind: .Needed, help: help.clone() } }
+
+priv fn module_flag() -> args.Flag {
+    args.Flag { name: "module", kind: .Repeated, help: "Limit to an enabled module (repeatable)" }
+}
+
+priv fn bootstrap_tree(settings: config.Bootstrap) -> args.Command {
+    let scope: Vec<args.Flag> = [
+        option("only", "Select comma-separated mise bootstrap parts"),
+        option("scope", "Select a named installation scope"),
+        switch("all", "Select every bootstrap part, including privileged setup"),
+    ]
+    let confirmed = scope.clone()
+    confirmed.push(switch("yes", "Confirm applying the selected bootstrap parts"))
+    let json: Vec<args.Flag> = [switch("json", "Request native mise JSON output")]
+    let help = "Preview, apply, or inspect native mise configuration."
+    if settings.scopes.len() > 0 {
+        let names: Vec<str> = []
+        for s in settings.scopes { names.push(s.0.clone()) }
+        help.push(" Installation scopes: ${std.text.join(names, ", ")}")
+        if settings.default_scope is .Some(name) { help.push(" (default: $name)") }
+    }
+    args.Command {
+        name: "bootstrap",
+        help,
+        flags: [option("directory", "Select the mise working directory")],
+        shared: true,
+        commands: [
+            args.Command { name: "describe", help: "Print the exact preview and apply commands as JSON", flags: scope.clone() },
+            args.Command { name: "preview", help: "Preview the selected mise bootstrap parts", flags: scope },
+            args.Command { name: "apply", help: "Apply the selected mise bootstrap parts", flags: confirmed },
+            args.Command { name: "status", help: "Show native mise resource status for the whole configuration", flags: json.clone() },
+            args.Command { name: "plan", help: "Show the native mise resource plan for the whole configuration", flags: json },
+        ],
+    }
+}
+
+priv fn tree(settings: config.Bootstrap) -> args.Command {
+    let inspection: Vec<args.Flag> = [required("checkout", ""), option("config", ""), option("machine", "")]
+    args.Command {
+        name: "machines",
+        commands: [
+            bootstrap_tree(settings),
+            args.Command {
+                name: "codex-features",
+                help: "Inspect feature-only Codex configuration without changing it",
+                commands: [args.Command {
+                    name: "preview",
+                    help: "Compare declared flags with on-disk and effective Codex settings",
+                    flags: [
+                        required("policy", "Feature-only TOML policy"),
+                        required("executable", "Absolute path to the native Codex binary, not a profile launcher"),
+                        args.Flag { name: "home", kind: .Many, help: "Existing Codex home (repeat for each profile)" },
+                    ],
+                }],
+            },
+            args.Command { name: "project-inventory", help: "Inspect a Git checkout, harnesses, and skill placements", flags: inspection.clone() },
+            args.Command { name: "project-plan", help: "Preview declared project skill destinations without preparing an apply review", flags: inspection },
+            args.Command { name: "skill-layout", help: "Resolve shared and project skill discovery from configured harness homes" },
+            args.Command {
+                name: "status",
+                help: "Inspect machine health: apply runs, schedule, sync, dotfiles, tools, disks and listeners",
+                flags: [
+                    switch("json", "Print the report as JSON"),
+                    switch("local", "Inspect only this host (peers use this when probed over SSH)"),
+                    option("dashboard", "Write machine-health.json and machine-health.html into this directory"),
+                    switch("notify", "Notify when the set of problems changes; requires --dashboard"),
+                ],
+            },
+            args.Command {
+                name: "plan",
+                help: "Show the file changes enabled modules would make (no contents are printed)",
+                flags: [
+                    switch("json", "Print the plan as JSON with content hashes"),
+                    switch("check", "Exit 1 when changes are pending"),
+                    module_flag(),
+                ],
+            },
+            args.Command {
+                name: "apply",
+                help: "Write planned changes atomically under a lock and verify them",
+                flags: [
+                    switch("yes", "Confirm writing the planned changes"),
+                    option("plan", "Refuse unless the changes match this `plan --json` output"),
+                    module_flag(),
+                ],
+            },
+            args.Command {
+                name: "run",
+                help: "Run a module operation (see `machines run - -` for the list)",
+                operands: [
+                    args.Operand { name: "module", help: "Enabled module" },
+                    args.Operand { name: "operation", help: "Module operation" },
+                ],
+                flags: [
+                    option("target", "Select the home for an operation that takes a target"),
+                    switch("yes", "Confirm a mutating operation"),
+                ],
+            },
+        ],
+    }
+}
+
+priv fn run_bootstrap(settings: config.Bootstrap, p: args.Parsed) needs { host.Os } fails { exit.Failure } {
+    if p.path.len() < 2 { fail .Refusal("Select a bootstrap command. Use --help to list commands.") }
+    let r = bootstrap.Request { directory: p.text("directory"), only: p.text("only"), scope: p.text("scope"), all: p.on("all") }
+    let command = p.path[1].clone()
+    if command == "describe" { bootstrap.describe(settings, r)? }
+    else if command == "preview" { bootstrap.run(settings, r, false)? }
+    else if command == "apply" {
+        if !p.on("yes") { fail .Refusal("Apply requires --yes. Preview the same directory and scope first.") }
+        bootstrap.run(settings, r, true)?
+    } else { bootstrap.diagnose(settings, r.directory, command, p.on("json"))? }
+}
+
+priv fn run_plan(i: registry.Installation, p: args.Parsed) needs { host.Os } fails { exit.Failure } {
+    let files = apply.compute(i, p.all("module"))?
+    host.print(if p.on("json") { files.report().json() } else { files.describe() })
+    if p.on("check") && files.changes.len() > 0 { fail .Exit(1) }
+}
+
+priv fn run_apply(i: registry.Installation, p: args.Parsed) needs { host.Os } fails { exit.Failure } {
+    if !p.on("yes") { fail .Refusal("Apply requires --yes. Review `machines plan` first.") }
+    let review: Option<Vec<str>> = .None
+    if p.text("plan") is .Some(path) { review = .Some(apply.read_review(path)?) }
+    let files = apply.run(i, p.all("module"), review)?
+    let lines: Vec<str> = []
+    for c in files.changes { lines.push("applied ${c.path}") }
+    if lines.len() == 0 { lines.push("No changes.") }
+    // Notes carry migration state a scheduled apply must not hide.
+    for n in files.notes { lines.push("note ${n.line()}") }
+    host.print(std.text.join(lines, "\n"))
+}
+
+priv fn run_operation(i: registry.Installation, p: args.Parsed) needs { host.Os, host.Net } fails { exit.Failure } {
+    let name = p.operands[0].clone()
+    let operation = p.operands[1].clone()
+    let listing: Vec<str> = []
+    for m in i.modules {
+        for o in m.offers() {
+            if m.name() != name || o.name != operation {
+                listing.push("${m.name()} ${o.name}: ${o.help}")
+                continue
+            }
+            if p.text("target") is .Some(_) && !o.targeted { fail .Refusal("$name $operation does not accept --target.") }
+            if o.mutates && !p.on("yes") { fail .Refusal("$name $operation changes files; rerun with --yes.") }
+            return m.run(o.operation, i.context, p.text("target"))?
+        }
+    }
+    if listing.len() == 0 { listing.push("(none)") }
+    fail .Refusal("Unknown operation. Available:\n${std.text.join(listing, "\n")}")
+}
+
+priv fn run_status(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Net } fails { exit.Failure } {
+    let context = loaded.installation.context.clone()
+    let executable = loaded.bootstrap.executable.clone() ?? "mise"
+    let place = status.Place {
+        directory: host.absolute(loaded.bootstrap.directory.clone() ?? context.home.clone()),
+        mise: if executable.contains("/") { host.absolute(executable) } else { executable },
+        context,
+    }
+    let request = status.Request { json: p.on("json"), local: p.on("local"), dashboard: p.text("dashboard"), notify: p.on("notify") }
+    status.run(loaded.status, loaded.installation, place, request)?
+}
+
+priv fn dispatch(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Net } fails { exit.Failure } {
+    let i = loaded.installation.clone()
+    let command = p.path[0].clone()
+    let inspection = inventory.Request { checkout: p.text("checkout") ?? "", config: p.text("config"), machine: p.text("machine") }
+    if command == "bootstrap" { run_bootstrap(loaded.bootstrap, p)? }
+    else if command == "codex-features" {
+        if p.path.len() < 2 { fail .Refusal("Select codex-features preview.") }
+        features.preview(p.text("policy") ?? "", p.text("executable") ?? "", p.all("home"))?
+    }
+    else if command == "project-inventory" { inventory.print_inventory(i, inspection)? }
+    else if command == "project-plan" { inventory.print_plan(i, inspection)? }
+    else if command == "skill-layout" { host.print(harness.skill_layout(i.context).json()) }
+    else if command == "status" { run_status(loaded, p)? }
+    else if command == "plan" { run_plan(i, p)? }
+    else if command == "apply" { run_apply(i, p)? }
+    else { run_operation(i, p)? }
+}
+
+priv fn run() -> u8 needs { host.Os, host.Net } {
+    try {
+        let loaded = config.load()?
+        match args.parse(tree(loaded.bootstrap), VERSION, std.os.args()) {
+            .Show(text) => host.print(text),
+            .Bad(problems) => {
+                std.sys.Stdio.eprintln(args.error_text(problems))
+                return 1
+            },
+            .Run(p) => dispatch(loaded, p)?,
+        }
+        0
+    } catch {
+        exit.Failure.Refusal(message) => {
+            std.sys.Stdio.eprintln(args.error_text([message.clone()]))
+            1
+        },
+        exit.Failure.Config(message) => {
+            std.sys.Stdio.eprintln(message)
+            2
+        },
+        exit.Failure.Exit(code) => code,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live,
+        std.sys.Signals.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.os.Libc,
+    } { run() }
+}

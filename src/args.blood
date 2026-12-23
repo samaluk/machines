@@ -1,0 +1,391 @@
+/// Command-line grammar: subcommands, long and short flags, negation, `--`, suggestions and help.
+/// Flags of a parent marked `shared` may follow the subcommand.
+namespace args
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Switch
+    Text
+    Repeated
+    /// Repeated, at least once.
+    Many
+    /// Text that must be given.
+    Needed
+}
+
+pub struct Flag {
+    pub name: str
+    pub kind: Kind
+    pub help: str = ""
+    pub short: str = ""
+}
+
+pub struct Operand {
+    pub name: str
+    pub help: str
+}
+
+pub struct Command {
+    pub name: str
+    pub help: str = ""
+    pub flags: Vec<Flag> = []
+    pub operands: Vec<Operand> = []
+    pub commands: Vec<Command> = []
+    /// Whether this command's flags also apply to its subcommands.
+    pub shared: bool = false
+}
+
+pub struct Given {
+    name: str
+    value: str
+}
+
+pub struct Parsed {
+    /// The selected subcommand names, outermost first.
+    pub path: Vec<str>
+    pub operands: Vec<str>
+    priv given: Vec<Given>
+}
+
+pub fn Parsed.text(p: Parsed, name: str) -> Option<str> {
+    for g in p.given {
+        if g.name == name { return .Some(g.value.clone()) }
+    }
+    .None
+}
+
+pub fn Parsed.on(p: Parsed, name: str) -> bool { p.text(name) is .Some(v) && is_true(v) }
+
+pub fn Parsed.all(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in p.given {
+        if g.name == name { out.push(g.value.clone()) }
+    }
+    out
+}
+
+pub enum Outcome {
+    Run(Parsed)
+    /// Text for standard output; exits 0.
+    Show(str)
+    /// Usage problems; exits 1.
+    Bad(Vec<str>)
+}
+
+priv struct Problem { message: str }
+
+priv enum Token {
+    Option { name: str, raw: str, value: Option<str>, long: bool }
+    Word(str)
+}
+
+priv fn is_true(s: str) -> bool { s == "true" || s == "yes" || s == "on" || s == "1" || s == "y" }
+priv fn is_false(s: str) -> bool { s == "false" || s == "no" || s == "off" || s == "0" || s == "n" }
+
+/// `-3`, `-3.7`, `-.5`, `-1e9`: values, not options.
+priv fn is_negative_number(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' { return false }
+    let i: u64 = 1
+    let whole: u64 = 0
+    let fraction: u64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1; whole += 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1; fraction += 1 }
+    }
+    if whole + fraction == 0 { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let from = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if i == from { return false }
+    }
+    i == s.len()
+}
+
+priv fn lex(argv: [str]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for arg in argv {
+        let equal = (try arg.find("=")).ok()
+        if arg.len() < 2 || arg.byte(0) != '-' || is_negative_number(arg) {
+            out.push(.Word(arg.clone()))
+        } else if arg.starts_with("--") {
+            let end = equal ?? arg.len()
+            if end == 2 && equal is .Some(_) { out.push(.Word(arg.clone())); continue }
+            let value: Option<str> = if equal is .Some(e) { .Some(arg[e + 1..].clone()) } else { .None }
+            out.push(.Option { name: doc.cut(arg, 2, end), raw: arg.clone(), value, long: true })
+        } else {
+            let end = equal ?? arg.len()
+            let at: u64 = 1
+            while at < end {
+                let next = at + 1
+                while next < end && !arg.is_char_boundary(next) { next += 1 }
+                let name = doc.cut(arg, at, next)
+                let value: Option<str> = if next == end && equal is .Some(e) { .Some(arg[e + 1..].clone()) } else { .None }
+                out.push(.Option { name: name.clone(), raw: "-$name", value, long: false })
+                at = next
+            }
+        }
+    }
+    out
+}
+
+priv fn global_flags() -> Vec<Flag> {
+    [
+        Flag { name: "help", kind: .Switch, help: "Show help information", short: "h" },
+        Flag { name: "version", kind: .Switch, help: "Show version information", short: "v" },
+    ]
+}
+
+/// A matching flag and whether it was written as `--no-<name>`.
+priv fn resolve(flags: Vec<Flag>, name: str, long: bool) -> Option<(u64, bool)> {
+    for i in 0..flags.len() {
+        if flags[i].name == name || (flags[i].short.len() > 0 && flags[i].short == name) { return .Some((i, false)) }
+    }
+    if !long { return .None }
+    for i in 0..flags.len() {
+        if flags[i].kind is .Switch && name == "no-${flags[i].name}" { return .Some((i, true)) }
+    }
+    .None
+}
+
+priv fn literal_next(tokens: Vec<Token>, at: u64) -> Option<str> {
+    if at < tokens.len() && tokens[at] is .Word(w) && (is_true(w) || is_false(w)) { .Some(w.clone()) } else { .None }
+}
+
+/// The value of the flag before `at`, advancing past a separate value; a usage message otherwise.
+priv fn flag_value(tokens: Vec<Token>, mut at: u64, flag: Flag, negated: bool, raw: str, inline: Option<str>) -> str fails { Problem } {
+    let name = flag.name.clone()
+    if negated {
+        let extra = inline.clone()
+        if extra is .None {
+            extra = literal_next(tokens, at)
+            if extra is .Some(_) { at += 1 }
+        }
+        if extra is .Some(v) {
+            fail Problem { message: "Invalid value for flag --$name: \"$v\". Expected: omit the value and use $raw by itself to set --$name to false" }
+        }
+        return "false"
+    }
+    if inline is .Some(v) { return v.clone() }
+    if flag.kind is .Switch {
+        let .Some(v) = literal_next(tokens, at) else { return "true" }
+        at += 1
+        return v
+    }
+    if at < tokens.len() && tokens[at] is .Word(w) {
+        let value = w.clone()
+        at += 1
+        return value
+    }
+    fail Problem { message: "Missing value for flag --$name. Expected: string" }
+}
+
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = std.num.min<u64>(std.num.min<u64>(row[j] + 1, row[j + 1] + 1), diagonal + cost)
+            diagonal = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[b.len()]
+}
+
+priv fn suggestions(input: str, candidates: Vec<str>) -> str {
+    let best: u64 = 3
+    let close: Vec<str> = []
+    for c in candidates {
+        let bare: str = if c.starts_with("--") { c[2..] } else { c }
+        let d = distance(input, bare)
+        if d > 2 || d > best { continue }
+        if d < best { close.clear() }
+        best = d
+        close.push(c.clone())
+    }
+    let out = ""
+    if close.len() > 0 { out.push("\n\n  Did you mean this?") }
+    for c in close { out.push("\n    $c") }
+    out
+}
+
+priv fn path_name(root: str, path: Vec<str>) -> str {
+    let out = root.clone()
+    for p in path { out.push(" $p") }
+    out
+}
+
+priv fn table(rows: Vec<(str, str)>, cap: u64) -> str {
+    let col: u64 = 0
+    for row in rows { col = std.num.max<u64>(col, row.0.len() + 4) }
+    col = std.num.min<u64>(col, cap)
+    let out = ""
+    for row in rows {
+        let width = std.num.max<u64>(col, row.0.len() + 1)
+        out.push("  ${row.0}${std.text.repeat(" ", width - row.0.len())}${row.1}\n")
+    }
+    out
+}
+
+priv fn flag_rows(flags: Vec<Flag>) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    for f in flags {
+        let left = "--${f.name}"
+        if f.short.len() > 0 { left.push(", -${f.short}") }
+        if !(f.kind is .Switch) { left.push(" string") }
+        rows.push((left, f.help.clone()))
+    }
+    rows
+}
+
+const WIDE: u64 = 1000
+
+priv fn help_text(root: str, path: Vec<str>, command: Command, inherited: Vec<Flag>) -> str {
+    let out = ""
+    if command.help.len() > 0 { out.push("DESCRIPTION\n  ${command.help}\n\n") }
+    let usage = path_name(root, path)
+    if command.commands.len() > 0 { usage.push(" <subcommand>") }
+    usage.push(" [flags]")
+    for o in command.operands { usage.push(" <${o.name}>") }
+    out.push("USAGE\n  $usage\n\n")
+    if command.operands.len() > 0 {
+        let rows: Vec<(str, str)> = []
+        for o in command.operands { rows.push(("${o.name} string", o.help.clone())) }
+        out.push("ARGUMENTS\n${table(rows, 25)}\n")
+    }
+    if command.flags.len() > 0 { out.push("FLAGS\n${table(flag_rows(command.flags), WIDE)}\n") }
+    if inherited.len() > 0 { out.push("INHERITED FLAGS\n${table(flag_rows(inherited), WIDE)}\n") }
+    out.push("GLOBAL FLAGS\n${table(flag_rows(global_flags()), WIDE)}\n")
+    if command.commands.len() > 0 {
+        let rows: Vec<(str, str)> = []
+        for c in command.commands { rows.push((c.name.clone(), c.help.clone())) }
+        out.push("SUBCOMMANDS\n${table(rows, 20)}\n")
+    }
+    doc.cut(out, 0, out.len() - 2)
+}
+
+/// Checks counts and values in declaration order, stopping at the first problem.
+priv fn check_flags(flags: Vec<Flag>, parsed: Parsed) fails { Problem } {
+    for f in flags {
+        let values = parsed.all(f.name)
+        let name = f.name.clone()
+        if values.len() == 0 && f.kind is .Needed | .Many { fail Problem { message: "Missing required flag: --$name" } }
+        if values.len() > 1 && !(f.kind is .Repeated | .Many) {
+            fail Problem { message: "Invalid value for flag --$name: \"${values.len()} occurrences\". Expected: at most 1 value" }
+        }
+        if f.kind is .Switch && values.len() == 1 && !is_true(values[0]) && !is_false(values[0]) {
+            let expected = "\"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \"0\" | \"n\""
+            fail Problem { message: "Invalid value for flag --$name: \"${values[0]}\". Expected $expected" }
+        }
+    }
+}
+
+priv fn check(command: Command, inherited: Vec<Flag>, parsed: Parsed) fails { Problem } {
+    if parsed.operands.len() < command.operands.len() {
+        fail Problem { message: "Missing required argument: ${command.operands[parsed.operands.len()].name}" }
+    }
+    check_flags(command.flags, parsed)?
+    if parsed.operands.len() > command.operands.len() {
+        let extra = ""
+        let first = command.operands.len()
+        for i in first..parsed.operands.len() {
+            if i > first { extra.push(", ") }
+            extra.push(doc.quoted(parsed.operands[i]))
+        }
+        let noun = if parsed.operands.len() - first == 1 { "argument" } else { "arguments" }
+        fail Problem { message: "Unexpected positional $noun: $extra" }
+    }
+    check_flags(inherited, parsed)?
+}
+
+priv struct Level {
+    command: Command
+    inherited: Vec<Flag>
+}
+
+/// Parse `argv` (without the program name) against `root`.
+pub fn parse(root: Command, version: str, argv: Vec<str>) -> Outcome {
+    let split = argv.find_index({ a => a == "--" }) ?? argv.len()
+    let tokens = lex(argv.view_of()[..split])
+    let level = Level { command: root.clone(), inherited: [] }
+    let parsed = Parsed { path: [], operands: [], given: [] }
+    let globals = global_flags()
+    let errors: Vec<str> = []
+    let asked: Vec<str> = []
+    let first = true
+    let at: u64 = 0
+    while at < tokens.len() {
+        let here = at
+        at += 1
+        match tokens[here] {
+            .Word(word) => {
+                if first {
+                    first = false
+                    let next = level.command.commands.find_index({ c => c.name == word })
+                    if next is .Some(i) {
+                        let child = level.command.commands[i].clone()
+                        parsed.path.push(word.clone())
+                        let inherited: Vec<Flag> = if level.command.shared { level.command.flags.clone() } else { [] }
+                        level = Level { command: child, inherited }
+                        first = true
+                        continue
+                    }
+                    if level.command.commands.len() > 0 {
+                        let names: Vec<str> = []
+                        for c in level.command.commands { names.push(c.name.clone()) }
+                        errors.push("Unknown subcommand \"$word\" for \"${path_name(root.name, parsed.path)}\"${suggestions(word, names)}")
+                    }
+                }
+                parsed.operands.push(word.clone())
+            },
+            .Option { name, raw, value, long } => {
+                let sets: [Vec<Flag>; 3] = [level.command.flags.clone(), level.inherited.clone(), globals.clone()]
+                let handled = false
+                for s in 0..3u64 {
+                    let .Some((i, negated)) = resolve(sets[s], name, long) else { continue }
+                    let flag = sets[s][i].clone()
+                    let got = try flag_value(tokens, mut at, flag, negated, raw, value)
+                    match got {
+                        .Ok(v) => {
+                            if s == 2 { asked.push(flag.name.clone()) }
+                            else { parsed.given.push(Given { name: flag.name.clone(), value: v.clone() }) }
+                        },
+                        .Err(problem) => errors.push(problem.message),
+                    }
+                    handled = true
+                    break
+                }
+                if handled { continue }
+                let names: Vec<str> = []
+                for f in level.command.flags {
+                    names.push("--${f.name}")
+                    if f.kind is .Switch { names.push("--no-${f.name}") }
+                }
+                let shown = if long { "--$name" } else { "-$name" }
+                errors.push("Unrecognized flag: $shown in command ${path_name(root.name, parsed.path)}${suggestions(name, names)}")
+            },
+        }
+    }
+    if asked.contains("help") || (asked.len() == 0 && errors.len() == 0 && argv.len() == 0) {
+        return .Show(help_text(root.name, parsed.path, level.command, level.inherited))
+    }
+    if asked.contains("version") { return .Show("${root.name} v$version") }
+    if errors.len() > 0 { return .Bad(errors) }
+    for i in split + 1..std.num.max<u64>(argv.len(), split + 1) { parsed.operands.push(argv[i].clone()) }
+    let checked = try check(level.command, level.inherited, parsed)
+    if checked is .Err(problem) { return .Bad([problem.message.clone()]) }
+    .Run(parsed)
+}
+
+/// The block printed to standard error for one or more problems.
+pub fn error_text(messages: Vec<str>) -> str {
+    let out = if messages.len() == 1 { "\nERROR" } else { "\nERRORS" }
+    for m in messages { out.push("\n  $m") }
+    out
+}
