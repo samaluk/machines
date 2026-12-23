@@ -103,8 +103,8 @@ mise exec -- hk install --mise
 mise exec -- hk check --all
 ```
 
-The full check runs the compiler, its linter, the Blood tests and the contract
-scenarios (which need Python 3). While editing, `mise exec -- blood test` runs
+The full check runs the compiler, its linter, the Blood tests, the contract
+scenarios and a fuzzer (both need Python 3). While editing, `mise exec -- blood test` runs
 only the tests a change can reach. See
 [docs/distribution.md](docs/distribution.md#verify) for what each layer covers.
 

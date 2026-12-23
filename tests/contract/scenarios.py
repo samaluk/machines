@@ -65,6 +65,7 @@ def usage_errors(c):
         "|codex-features preview --policy p --executable e|codex-features preview --policy p --executable e --home h"
         "|codex-features preview --policy /p --executable /e --home /h|project-inventory|project-plan --checkout /tmp"
         "|project-plan --checkout /tmp --config x|project-plan extra|skill-layout|skill-layout x|status|status --notify"
+        "|--|-- --help|bootstrap --"
     ).split("|"):
         c.run(*line.split())
     c.run("")
@@ -181,6 +182,10 @@ def config_shape_errors(c):
         '[modules.cliproxyapi-discovery]\nopencode = [{ home = "a", package = "b@latest", providerId = "c" }]\n',
         '[modules.opencode-service]\nservices = [{ home = "a", label = "b", launcher = "c", stateHome = "d", port = 80 }]\n',
         '[modules.hex]\nexecutable = "/a"\nlabel = "b"\nmodel = "nomodel"\nservice = { stateHome = "/s", port = 4000 }\n',
+        '[homes."ä"]\nharness = "codex"\npath = "~/a"\nscope = "a"\n',
+        '[homes.a]\nharness = "cödex"\npath = "~/a"\nscope = "a"\n',
+        '[homes.a]\nharness = "codex"\npath = "~/a"\nscope = "aé"\n',
+        '[modules."é"]\n',
     ):
         c.config(text)
         step = c.run("--help")
@@ -653,7 +658,7 @@ def codex_gateway_catalogs(c):
 
 FAKE_CODEX = r"""#!/usr/bin/env python3
 # A stand-in Codex CLI. It runs with an isolated environment, so its settings path is fixed.
-import json, os, sys, urllib.request
+import json, os, sys, time, urllib.request
 settings = json.load(open("%s/bin/codex.json"))
 args = sys.argv[1:]
 open("%s/log", "a").write("codex " + args[0] + "\n")
@@ -661,6 +666,8 @@ if args[0] == "--version":
     print("codex-cli " + settings["version"])
 elif args[0] == "debug":
     print(json.dumps({"models": [{"slug": "bundled-model", "context_window": 272000, "ratio": 1.0, "note": "é"}]}))
+elif args[0] == "exec" and settings.get("hang"):
+    time.sleep(20)
 elif args[0] == "exec":
     config, model = {}, ""
     for i, word in enumerate(args):
@@ -772,6 +779,12 @@ def codex_descriptor_refusals(c):
     c.mkdir("private")
     c.path("private").chmod(0o755)
     c.run("run", "codex", "catalog-generate", "--yes")
+
+
+@scenario
+def codex_descriptor_interrupted(c):
+    descriptor_files(c, hang=True)
+    c.interrupt("run", "codex", "catalog-generate", "--yes")
 
 
 DISCOVERY = """
@@ -1050,6 +1063,23 @@ def status_without_native_answers(c):
     c.run("status")
 
 
+@scenario
+def status_with_a_noisy_peer(c):
+    c.config(STATUS % (PLATFORM, "linux" if PLATFORM == "darwin" else "darwin"))
+    status_stubs(c)
+    # Endless output makes the peer unknown rather than filling memory.
+    c.stub("ssh", "exec yes")
+    c.run("status", timeout=40)
+
+
+@scenario
+def status_paths_outside_ascii(c):
+    c.mkdir("grüße 😀")
+    c.config((STATUS % (PLATFORM, "linux" if PLATFORM == "darwin" else "darwin")).replace('directory = "."', 'directory = "~/grüße 😀"').replace("apply setup", "größe"))
+    status_stubs(c)
+    c.run("status", "--local", "--json")
+
+
 CODEX_STATUS = f"""
 [status]
 applyTask = "apply"
@@ -1187,6 +1217,8 @@ def t3_server(c, projects, instances, providers, protocol=2, outcome="ok"):
         if path == "/.well-known/t3/environment":
             return 200, {"environmentId": "fixture-environment", "orchestrationProtocolVersion": protocol}
         if path == "/api/auth/websocket-ticket" and method == "POST" and headers.get("Authorization") == "Bearer fixture-token":
+            if outcome == "silent":
+                time.sleep(4)
             if outcome == "redirect":
                 return 307, {}, [("Location", "/unexpected")]
             if outcome == "oversized":
@@ -1264,6 +1296,15 @@ for _name, _options in {
     "t3_answers_too_much": {"outcome": "oversized"}, "t3_speaks_another_protocol": {"protocol": 1},
 }.items():
     SCENARIOS[_name] = refused_t3(**_options)
+
+
+@scenario
+def t3_interrupted(c):
+    """An interrupted inspection still revokes its session."""
+    _, worktree, *_ = project_files(c)
+    c.config("[modules.t3]\n")
+    t3_server(c, [], {}, [], outcome="silent")
+    c.interrupt("project-inventory", "--checkout", worktree)
 
 
 @scenario

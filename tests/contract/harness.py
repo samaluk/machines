@@ -24,6 +24,8 @@ import time
 ROOT = pathlib.Path(os.path.realpath("/tmp")) / "machines-contract"
 PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
 VERSION = re.compile(r"machines v\d+\.\d+\.\d+")
+# New files take their mode from this, whatever the caller's setting is.
+os.umask(0o022)
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{3})?Z")
 
 
@@ -34,7 +36,11 @@ def dump(value):
 class Case:
     def __init__(self, binary):
         self.binary = str(binary)
-        shutil.rmtree(ROOT, ignore_errors=True)
+        # Contents and hashes embed this path, so it is fixed. Claim it rather than delete what is there.
+        try:
+            ROOT.mkdir(mode=0o755)
+        except FileExistsError:
+            sys.exit(f"{ROOT} exists. Wait for the other run to finish, or remove it if a run was killed.")
         self.home = ROOT / "home"
         self.bin = ROOT / "bin"
         self.home.mkdir(parents=True)
@@ -100,11 +106,13 @@ class Case:
 
     def interrupt(self, *args, number=signal.SIGINT, after=1.5):
         """Signal a running command and record how it ends."""
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(ROOT / "tmp")}
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        args = [str(a) for a in args]
         child = subprocess.Popen([self.binary, *args], cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(after)
         child.send_signal(number)
-        self.steps.append({"args": list(args), "code": child.wait(timeout=30), "files": self.snapshot()})
+        self.steps.append({"args": args, "code": child.wait(timeout=30), "files": self.snapshot()})
 
     def snapshot(self):
         found = {}

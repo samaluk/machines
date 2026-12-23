@@ -66,7 +66,8 @@ and Linux x64.
 | `blood check`     | Types, ownership, declared effects and failures, and access between namespaces.                                                   |
 | `blood lint src`  | Compiler lints. Any warning fails.                                                                                                |
 | `blood test`      | Unit and property tests, real files, locks and processes, and the two crash checks below.                                         |
-| `tests/contract`  | 45 scenarios (432 commands) in synthetic homes, compared with results recorded from the v0.10.4 release: output, exit codes, files and permissions. |
+| `tests/contract`  | 49 scenarios (443 commands) in synthetic homes, compared with results recorded from the v0.10.4 release: output, exit codes, files and permissions. |
+| `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |
 
 - **Crash safety.** `src/host_tests.blood` runs the real replacement code on a
   simulated disk and cuts the power before and after every write, flush and
@@ -86,6 +87,9 @@ python3 tests/contract/run.py dist/machines-darwin-arm64 --baseline path/to/othe
 python3 tests/mise_upgrade.py machines-0.10.4-darwin-arm64.tar.gz dist/machines-0.11.0-darwin-arm64.tar.gz
 python3 scripts/quickstart.py dist/machines-darwin-arm64
 ```
+
+The scenarios use the fixed directory `/tmp/machines-contract`, because recorded
+hashes include paths. A run refuses to start while that directory exists.
 
 `tests/mise_upgrade.py` serves both archives from a local stand-in for the
 GitHub API, with an isolated mise home. All of these stub external programs.
