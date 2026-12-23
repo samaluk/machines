@@ -1,0 +1,117 @@
+/// `machines project-inventory` and `machines project-plan`.
+namespace inventory
+
+pub struct Request {
+    pub checkout: str
+    pub config: Option<str>
+    pub machine: Option<str>
+}
+
+priv fn draft(r: Request) -> Option<(str, str)> fails { exit.Failure } {
+    let both = r.config is .Some(c) && c.len() > 0 && r.machine is .Some(m) && m.len() > 0
+    let neither = r.config is .None && r.machine is .None
+    if r.checkout.len() == 0 || !(both || neither) {
+        fail .Refusal("Select --checkout PATH and, optionally, both --config FILE and --machine ID.")
+    }
+    if neither { return .None }
+    .Some((r.config.clone() ?? "", r.machine.clone() ?? ""))
+}
+
+priv fn observed(result: Result<doc.Value, host.Reason>) -> Observation {
+    match result {
+        .Ok(v) => Observation { value: v.clone(), issue: if v is .Null { .Some("no-response") } else { .None } },
+        .Err(reason) => Observation { value: .Null, issue: .Some(reason.code()) },
+    }
+}
+
+priv fn not_connected() -> Observation { Observation { value: .Null, issue: .Some("not-connected") } }
+
+priv fn read_intent(i: registry.Installation, draft: Option<(str, str)>) -> Observation needs { host.Os } {
+    let out = not_connected()
+    for m in i.modules {
+        if m is .SkillHome(o) { out = observed(try skills.read_intent(o, i.context, draft)) }
+    }
+    out
+}
+
+priv fn read_status(i: registry.Installation) -> Observation needs { host.Os } {
+    let out = not_connected()
+    for m in i.modules {
+        if m is .SkillHome(o) { out = observed(try skills.read_status(o, i.context)) }
+    }
+    out
+}
+
+priv fn read_t3(i: registry.Installation) -> Observation needs { host.Os, host.Net } {
+    let out = not_connected()
+    for m in i.modules {
+        if m is .T3(o) { out = observed(try t3.read(o, i.context)) }
+    }
+    out
+}
+
+priv fn host_name() -> str needs { std.sys.Env } { std.sys.Env.hostname() ?? "" }
+
+pub fn print_inventory(i: registry.Installation, r: Request) needs { host.Os, host.Net } fails { exit.Failure } {
+    let selection = draft(r)?
+    let c = open(r.checkout)?
+    let report = inspect_skills(c, read_status(i), read_intent(i, selection))
+    let harnesses = inspect_harnesses(c, read_t3(i), report, i.context.home)
+    let out: doc.Value = .Object([
+        doc.member("version", .Int(1)),
+        doc.member("host", doc.text(host_name())),
+        doc.member("project", c.value()),
+        doc.member("t3", harnesses),
+        doc.member("skillHome", report.value),
+    ])
+    host.print(out.json())
+}
+
+/// Lists declared project destinations; fails with status 1 when any can't be used.
+pub fn print_plan(i: registry.Installation, r: Request) needs { host.Os } fails { exit.Failure } {
+    let selection = draft(r)?
+    let c = open(r.checkout)?
+    let out: Vec<doc.Member> = [
+        doc.member("version", .Int(1)),
+        doc.member("host", doc.text(host_name())),
+        doc.member("project", c.value()),
+        doc.member("kind", doc.text("preview-only")),
+    ]
+    let blocked = false
+    let placements: Vec<doc.Value> = []
+    match select_policy(c, read_intent(i, selection)) {
+        .Unavailable(reason) => {
+            blocked = true
+            out.push(doc.member("state", doc.text("unavailable")))
+            out.push(doc.member("reason", doc.text(reason)))
+        },
+        .NotConfigured => out.push(doc.member("state", doc.text("not-configured"))),
+        .Configured(found) => {
+            for p in found.placements {
+                let .Some(project) = p.project else { continue }
+                let seen = c.visibility(p.destination, project.cwd)
+                let there = presence(p.destination)
+                blocked = blocked || seen.state == "tracked" || seen.state == "unavailable" || there == "unavailable"
+                let row = p.value.clone()
+                row.push(doc.member("project", project.value.clone()))
+                row.push(doc.member("presence", doc.text(there)))
+                row.push(doc.member("gitVisibility", doc.text(seen.state)))
+                if seen.issue is .Some(issue) { row.push(doc.member("gitIssue", doc.text(issue))) }
+                placements.push(.Object(row))
+            }
+            let bindings: Vec<doc.Value> = []
+            for b in found.bindings { bindings.push(.Object(b.value.clone())) }
+            out.push(doc.member("state", doc.text("configured")))
+            out.push(doc.member("machine", doc.text(found.machine)))
+            out.push(doc.member("catalogRevision", doc.text(found.revision)))
+            out.push(doc.member("enrollment", doc.text(found.enrollment)))
+            let policy = if bindings.len() > 0 { "configured" } else { "not-configured" }
+            out.push(doc.member("bindings", .List(bindings)))
+            out.push(doc.member("projectPolicy", doc.text(policy)))
+        },
+    }
+    out.push(doc.member("placements", .List(placements)))
+    let report: doc.Value = .Object(out)
+    host.print(report.json())
+    if blocked { fail .Exit(1) }
+}

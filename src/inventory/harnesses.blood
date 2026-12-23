@@ -1,0 +1,230 @@
+/// T3 Code's registered projects and harness instances for a checkout, with cached discovery
+/// joined to reconciled skill placements.
+namespace inventory
+
+priv struct Provider {
+    id: str
+    driver: Option<doc.Value>
+    display: Option<str>
+    enabled: Option<bool>
+    installed: bool
+    status: str
+    version: Option<str>
+    snapshots: Option<doc.Value>
+}
+
+priv struct Instance {
+    id: str
+    driver: Option<doc.Value>
+    display: Option<str>
+    enabled: Option<bool>
+    home: str
+    binary: str
+}
+
+priv struct Server {
+    environment: str
+    instances: Vec<Instance>
+    providers: Vec<Provider>
+    projects: Vec<doc.Value>
+}
+
+/// A string-or-null member as reported; absent stays absent.
+priv fn reported(v: doc.Value, key: str) -> Option<doc.Value> fails { doc.Invalid } {
+    let text = doc.loose_str(v, "", key)?
+    if v.has(key) { .Some(doc.opt_text(text)) } else { .None }
+}
+
+priv fn decode_server(v: doc.Value) -> Server fails { doc.Invalid } {
+    let instances: Vec<Instance> = []
+    for m in doc.members(doc.need(v, "", "instances")?, "instances")? {
+        let home = ""
+        let binary = ""
+        if m.value.get("config") is .Some(config) && !(config is .Null) {
+            let _ = doc.members(config, "config")?
+            home = doc.loose_str(config, "config", "homePath")? ?? ""
+            binary = doc.loose_str(config, "config", "binaryPath")? ?? ""
+        }
+        instances.push(Instance {
+            id: m.key.clone(),
+            driver: reported(m.value, "driver")?,
+            display: doc.loose_str(m.value, "", "displayName")?,
+            enabled: doc.opt_bool(m.value, "", "enabled")?,
+            home,
+            binary,
+        })
+    }
+    let providers: Vec<Provider> = []
+    for p in doc.items(doc.need(v, "", "providers")?, "providers")? {
+        let snapshots: Option<doc.Value> = if p.get("workspaceSnapshots") is .Some(s) { .Some(s.to_owned()) } else { .None }
+        let found = Provider {
+            id: doc.need_str(p, "", "instanceId")?,
+            driver: reported(p, "driver")?,
+            display: doc.loose_str(p, "", "displayName")?,
+            enabled: doc.opt_bool(p, "", "enabled")?,
+            installed: doc.opt_bool(p, "", "installed")? ?? false,
+            status: doc.loose_str(p, "", "status")? ?? "",
+            version: doc.loose_str(p, "", "version")?,
+            snapshots,
+        }
+        // A later report for the same instance replaces an earlier one.
+        if providers.find_index({ x => x.id == found.id }) is .Some(at) { providers[at] = found } else { providers.push(found) }
+    }
+    let projects: Vec<doc.Value> = []
+    for p in doc.items(doc.need(v, "", "projects")?, "projects")? {
+        let id = doc.need_str(p, "", "id")?
+        let _ = doc.loose_str(p, "", "workspaceRoot")?
+        if projects.find_index({ x => (x.str_at("id") ?? "") == id }) is .Some(at) { projects[at] = p.clone() } else { projects.push(p.clone()) }
+    }
+    Server { environment: doc.need_str(v, "", "environmentId")?, instances, providers, projects }
+}
+
+/// Whether a harness discovers skills from the directory holding `row`.
+priv fn discovers(c: Checkout, row: Row, driver: str, home: str, user_home: str) -> bool {
+    let name = if driver == "claudeAgent" { "claude" } else { driver }
+    let .Some(layout) = harness.discovery(name) else { return false }
+    let root = std.path.parent(row.destination) ?? "/"
+    let shared = row.provider == "agents"
+    if row.global {
+        if shared { return layout.user.len() > 0 && root == "$user_home/${layout.user}" }
+        return row.provider == name && home.len() > 0 && layout.home.len() > 0 && root == std.path.join(home, layout.home)
+    }
+    if !shared { return row.provider == name }
+    layout.project_provider == "agents" && root == "${c.path}/${layout.project_root}"
+}
+
+priv struct Cached {
+    checked_at: str
+    skills: Vec<doc.Value>
+}
+
+priv fn decode_skills(snapshot: doc.Value) -> Vec<doc.Value> fails { doc.Invalid } {
+    let out: Vec<doc.Value> = []
+    for s in doc.items(doc.need(snapshot, "", "skills")?, "skills")? {
+        let kept: Vec<doc.Member> = [doc.member("name", doc.text(doc.need_str(s, "", "name")?))]
+        for key in ["path", "scope"] {
+            if reported(s, key)? is .Some(found) { kept.push(doc.member(key, found.clone())) }
+        }
+        if doc.opt_bool(s, "", "enabled")? is .Some(on) { kept.push(doc.member("enabled", .Bool(on))) }
+        out.push(.Object(kept))
+    }
+    out
+}
+
+/// The newest cached discovery for this checkout. Malformed snapshots are ignored.
+priv fn newest_snapshot(c: Checkout, snapshots: Option<doc.Value>) -> Option<Cached> needs { std.sys.Fs } {
+    let .Some(found) = snapshots else { return .None }
+    let .List(items) = found else { return .None }
+    let best: Option<doc.Value> = .None
+    let checked = ""
+    for s in items {
+        let .Some(cwd) = s.str_at("cwd") else { continue }
+        let .Some(at) = s.str_at("checkedAt") else { continue }
+        if !(c.worktree(cwd) is .Some(w) && w == c.path) { continue }
+        if best is .Some(_) && !(doc.collate(at, checked) is .Greater) { continue }
+        checked = at
+        best = .Some(s.clone())
+    }
+    let .Some(snapshot) = best else { return .None }
+    let .Some(skills) = (try decode_skills(snapshot)).ok() else { return .None }
+    .Some(Cached { checked_at: checked, skills })
+}
+
+priv fn discovery_value(cached: Option<Cached>, candidates: Vec<str>, owned: Vec<(str, Option<str>)>) -> doc.Value {
+    let .Some(found) = cached else { return .Object([doc.member("state", doc.text("unavailable"))]) }
+    let skills: Vec<doc.Value> = []
+    for s in found.skills {
+        let destination: Option<str> = .None
+        if s.str_at("path") is .Some(path) {
+            for (place, _) in owned {
+                if std.path.join(place, "SKILL.md") == path { destination = .Some(place.clone()) }
+            }
+            if destination is .None {
+                // Attribute a shared backing path only when one candidate placement links to it.
+                let matches: Vec<str> = []
+                for (place, backing) in owned {
+                    if candidates.contains(place) && backing is .Some(b) && b == path { matches.push(place.clone()) }
+                }
+                if matches.len() == 1 { destination = .Some(matches[0].clone()) }
+            }
+        }
+        skills.push(doc.put(s.clone(), [.Key("managedDestination")], doc.opt_text(destination)))
+    }
+    .Object([doc.member("state", doc.text("cached")), doc.member("checkedAt", doc.text(found.checked_at)), doc.member("skills", .List(skills))])
+}
+
+priv fn harness_value(c: Checkout, id: str, instance: Option<Instance>, provider: Option<Provider>, skills: SkillReport, user_home: str) -> doc.Value needs { std.sys.Fs } {
+    let driver: Option<doc.Value> = if provider is .Some(p) { p.driver.clone() } else { .None }
+    let absent = driver is .None || (driver is .Some(d) && d is .Null)
+    if absent { driver = if instance is .Some(i) { i.driver.clone() } else { .None } }
+    let driver_name = ""
+    if driver is .Some(d) && d is .Str(s) { driver_name = s.clone() }
+    let home = if instance is .Some(i) && i.home.starts_with("/") { i.home.clone() } else { "" }
+    let binary = if instance is .Some(i) { i.binary.clone() } else { "" }
+
+    let name = id.clone()
+    if instance is .Some(i) && i.display is .Some(n) { name = n.clone() }
+    if provider is .Some(p) && p.display is .Some(n) { name = n.clone() }
+    let enabled: Option<bool> = if instance is .Some(i) { i.enabled } else { .None }
+    if provider is .Some(p) && p.enabled is .Some(on) { enabled = .Some(on) }
+    let state = "unavailable"
+    if enabled is .Some(on) && !on { state = "disabled" }
+    else if provider is .Some(p) && p.installed { state = if p.status == "ready" { "ready" } else { "attention" } }
+
+    let candidates: Vec<str> = []
+    for row in skills.rows {
+        if discovers(c, row, driver_name, home, user_home) { candidates.push(row.destination.clone()) }
+    }
+    let version: Option<str> = if provider is .Some(p) { p.version.clone() } else { .None }
+    let snapshots: Option<doc.Value> = if provider is .Some(p) { p.snapshots.clone() } else { .None }
+    let out: Vec<doc.Member> = [doc.member("id", doc.text(id))]
+    if driver is .Some(d) { out.push(doc.member("driver", d.clone())) }
+    out.push(doc.member("name", doc.text(name)))
+    out.push(doc.member("home", if home.len() > 0 { doc.text(home) } else { .Null }))
+    out.push(doc.member("binary", if binary.len() > 0 { doc.text(binary) } else { .Null }))
+    out.push(doc.member("state", doc.text(state)))
+    out.push(doc.member("version", doc.opt_text(version)))
+    out.push(doc.member("candidatePlacements", doc.texts(candidates)))
+    out.push(doc.member("discovery", discovery_value(newest_snapshot(c, snapshots), candidates, skills.owned)))
+    .Object(out)
+}
+
+pub fn inspect_harnesses(c: Checkout, o: Observation, skills: SkillReport, user_home: str) -> doc.Value needs { std.sys.Fs } {
+    let decoded = (try decode_server(o.value)).ok()
+    let .Some(server) = decoded else {
+        return .Object([
+            doc.member("state", doc.text("unavailable")),
+            doc.member("reason", doc.text(o.reason())),
+            doc.member("projects", .List([])),
+            doc.member("harnesses", .List([])),
+        ])
+    }
+    let projects: Vec<doc.Value> = []
+    for p in server.projects {
+        let .Some(path) = c.worktree(p.str_at("workspaceRoot") ?? "") else { continue }
+        if p.get("deletedAt") is .Some(d) && d.truthy() { continue }
+        let archived = p.get("archivedAt") is .Some(a) && a.truthy()
+        projects.push(.Object([
+            doc.member("id", doc.text(p.str_at("id") ?? "")),
+            doc.member("path", doc.text(path)),
+            doc.member("state", doc.text(if archived { "archived" } else { "registered" })),
+        ]))
+    }
+    let ids: Vec<str> = []
+    for i in server.instances { ids.push(i.id.clone()) }
+    for p in server.providers {
+        if p.enabled is .Some(on) && on && !ids.contains(p.id) { ids.push(p.id.clone()) }
+    }
+    let harnesses: Vec<doc.Value> = []
+    for id in ids {
+        let instance: Option<Instance> = if server.instances.find_index({ i => i.id == id }) is .Some(at) { .Some(server.instances[at].clone()) } else { .None }
+        let provider: Option<Provider> = if server.providers.find_index({ p => p.id == id }) is .Some(at) { .Some(server.providers[at].clone()) } else { .None }
+        harnesses.push(harness_value(c, id, instance, provider, skills, user_home))
+    }
+    .Object([
+        doc.member("state", doc.text("available")),
+        doc.member("environmentId", doc.text(server.environment)),
+        doc.member("projects", .List(projects)),
+        doc.member("harnesses", .List(harnesses)),
+    ])
+}

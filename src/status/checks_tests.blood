@@ -1,0 +1,46 @@
+namespace status
+
+const NOW: str = "2026-11-24T03:00:00Z"
+
+priv fn ground() -> Ground fails { std.Malformed } { Ground { now: std.time.parse_rfc3339(NOW)?, mise: "mise -C ~" } }
+
+priv fn shown(c: health.Check) -> str { "${c.state.name()}: ${c.detail}" }
+
+priv fn applied(runs: str, limit: f64) -> str fails { std.Malformed, exit.Failure } {
+    let decoded = decode_runs(doc.parse_json(runs)?) ?? []
+    let g = ground()?
+    let result = try apply_check(decoded, g, "setup", limit)
+    if result is .Ok(c) { shown(c) } else { "refused" }
+}
+
+test "an apply must be recent, successful and not from the future" {
+    assert applied("[{\"started_at\":\"2026-11-24T02:55:00Z\",\"status\":\"ok\",\"exit_code\":0,\"duration_ms\":1250}]", 45.0)? == "ok: Applied 5m ago; 1.3s"
+    assert applied("[{\"started_at\":\"2026-11-24T01:30:00Z\",\"status\":\"ok\",\"exit_code\":0}]", 45.0)? == "attention: Last successful apply 90m ago (limit 45m)"
+    assert applied("[{\"started_at\":\"2026-11-24T01:30:00Z\",\"status\":\"ok\",\"exit_code\":0}]", 120.5)?.starts_with("ok")
+    // The later run counts, whatever its time zone.
+    assert applied("[{\"started_at\":\"2026-11-24T02:50:00Z\",\"status\":\"ok\",\"exit_code\":0},{\"started_at\":\"2026-11-23T21:55:00-05:00\",\"status\":\"failed\",\"exit_code\":1}]", 45.0)? == "attention: Last apply failed; exit 1"
+    assert applied("[{\"started_at\":\"2026-11-24T04:00:00Z\",\"status\":\"ok\",\"exit_code\":0}]", 45.0)? == "refused"
+    assert applied("[]", 45.0)?.starts_with("unknown")
+}
+
+priv fn synced(history: str) -> str fails { std.Malformed, exit.Failure, doc.Invalid } {
+    shown(sync_check(decode_history(doc.parse_json(history)?)?, ground()?, .None, 45.0)?)
+}
+
+test "sync freshness follows the native history mode" {
+    let running = "\"enabled\":true,\"watcher\":\"running\",\"unsaved\":[],\"health\":{\"watcher\":{\"last_reconcile\":\"2026-11-24T02:58:00Z\"}}"
+    assert synced("{$running}")? == "ok: No history issues reported"
+    assert synced("{$running,\"sync\":{\"origin\":\"x\",\"mode\":\"fetch-only\",\"last_fetch\":\"2026-11-24T01:00:00Z\"}}")? == "attention: origin fetch stale/missing"
+    assert synced("{$running,\"sync\":{\"origin\":\"x\",\"mode\":\"manual\"}}")?.starts_with("ok")
+    assert synced("{\"enabled\":false}")?.starts_with("info")
+    assert synced("{\"enabled\":true,\"watcher\":\"stopped\",\"tracked_entries\":0}")? == "attention: history watcher not running"
+    assert synced("{\"enabled\":true,\"watcher\":\"not-declared\"}")? == "attention: tracked changes unverified"
+}
+
+test "disk usage counts everything unavailable" {
+    let u = parse_df("Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 1000000 1 250000 1% /\n", "/")?
+    assert u.percent == 75.0 && u.free_gib == 0.0
+    assert (try parse_df("nothing useful", "/")) is .Err(_)
+}
+
+test "timestamps print like JavaScript's" { assert iso(std.time.Timestamp { ns: 1795489200007000000 }) == "2026-11-24T03:00:00.007Z" }
