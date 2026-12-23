@@ -42,7 +42,7 @@ priv fn mise_json(place: Place, args: [str]) -> Option<doc.Value> needs { host.O
 
 priv fn shell_word(s: str) -> str {
     let plain = s.len() > 0
-    for i in 0..s.len() { plain = plain && (std.text.is_ascii_alnum(s.byte(i)) || "_./:@%+=,-".contains(doc.cut(s, i, i + 1))) }
+    for i in 0..s.len() { plain = plain && (std.text.is_ascii_alnum(s.byte(i)) || doc.has_byte("_./:@%+=,-", s.byte(i))) }
     if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
 }
 
@@ -95,8 +95,7 @@ priv fn check_applies(options: Options, place: Place, ground: Ground, mut out: S
         let runs = decode_runs(history)?
         let check = apply_check(runs, ground, task, options.apply_minutes)?
         for r in runs {
-            let age = std.time.between(r.at, ground.now).ns
-            if age <= 86400000000000 { out.recent.push((r.started.clone(), r.status.clone())) }
+            if seconds_since(r.at, ground.now) <= 86400.0 { out.recent.push((r.started.clone(), r.status.clone())) }
         }
         out.checks.push(check)
     } catch {

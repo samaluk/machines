@@ -21,6 +21,10 @@ test "an apply must be recent, successful and not from the future" {
     assert applied("[{\"started_at\":\"2026-11-24T02:50:00Z\",\"status\":\"ok\",\"exit_code\":0},{\"started_at\":\"2026-11-23T21:55:00-05:00\",\"status\":\"failed\",\"exit_code\":1}]", 45.0)? == "attention: Last apply failed; exit 1"
     assert applied("[{\"started_at\":\"2026-11-24T04:00:00Z\",\"status\":\"ok\",\"exit_code\":0}]", 45.0)? == "refused"
     assert applied("[]", 45.0)?.starts_with("unknown")
+    // Dates at and beyond what a timestamp holds.
+    assert applied("[{\"started_at\":\"1700-01-01\",\"status\":\"ok\",\"exit_code\":0}]", 45.0)?.starts_with("attention: Last successful apply")
+    assert (try timestamp("1600-01-01", "")) is .Err(_)
+    assert (try timestamp("9999-12-31", "")) is .Err(_)
 }
 
 priv fn synced(history: str) -> str fails { std.Malformed, exit.Failure, doc.Invalid } {
@@ -44,3 +48,10 @@ test "disk usage counts everything unavailable" {
 }
 
 test "timestamps print like JavaScript's" { assert iso(std.time.Timestamp { ns: 1795489200007000000 }) == "2026-11-24T03:00:00.007Z" }
+
+test "suggested commands quote what a shell would split" {
+    assert shell_word("/a-b/c.d") == "/a-b/c.d"
+    assert shell_word("/grüße") == "'/grüße'"
+    assert shell_word("it's 😀") == "'it'\\''s 😀'"
+    assert shell_word("") == "''"
+}

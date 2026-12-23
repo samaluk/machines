@@ -98,8 +98,11 @@ priv fn string(mut r: Reader) -> str fails { Unsupported } {
             let code = hex_digits(mut r, 4)?
             if code >= 55296 && code < 56320 && r.s.matches_at(r.at, "\\u") {
                 r.at += 2
-                code = 65536 + ((code - 55296) << 10) + (hex_digits(mut r, 4)? - 56320)
+                let low = hex_digits(mut r, 4)?
+                if low < 56320 || low >= 57344 { fail unsupported(r) }
+                code = 65536 + ((code - 55296) << 10) + (low - 56320)
             }
+            if code >= 55296 && code < 57344 { fail unsupported(r) }
             out.push_scalar(code)
         } else if e == '\\' || e == '\'' || e == '"' || e == '`' || e == '/' || e == '$' { out.push_byte(e) }
         else if e != '\n' { fail unsupported(r) }

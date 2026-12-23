@@ -81,9 +81,12 @@ pub fn opt_items(v: Value, at: str, key: str) -> Vec<Value> fails { Invalid } {
 }
 
 /// An integer, accepting integral floats as JavaScript does.
+/// Integers beyond this lose precision in JSON tools, so they are refused.
+const MAX_INTEGER: i64 = 9007199254740991
+
 pub fn integer(v: Value, at: str) -> i64 fails { Invalid } {
-    if v is .Int(n) { return n }
-    if v is .Float(f) && f == f.to_i64().to_f64() { return f.to_i64() }
+    if v is .Int(n) && n >= -MAX_INTEGER && n <= MAX_INTEGER { return n }
+    if v is .Float(f) && f >= -MAX_INTEGER.to_f64() && f <= MAX_INTEGER.to_f64() && f == f.to_i64().to_f64() { return f.to_i64() }
     fail invalid(at, "expected an integer")
 }
 
@@ -113,12 +116,20 @@ pub fn one_of(s: str, at: str, choices: [str]) fails { Invalid } {
     fail invalid(at, "expected one of $list")
 }
 
+/// Whether the ASCII `set` holds the byte `c`.
+pub fn has_byte(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
 /// `[a-z][a-z0-9<extra>]*`
 pub fn is_slug(s: str, extra: str) -> bool {
     if s.len() == 0 || !std.text.is_ascii_lower(s.byte(0)) { return false }
     for i in 1..s.len() {
         let c = s.byte(i)
-        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || extra.contains(cut(s, i, i + 1))) { return false }
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || has_byte(extra, c)) { return false }
     }
     true
 }
@@ -128,8 +139,7 @@ pub fn is_label(s: str, extra: str) -> bool {
     if s.len() == 0 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
     for i in 1..s.len() {
         let c = s.byte(i)
-        if c >= 128 { return false }
-        if !(std.text.is_ascii_alnum(c) || extra.contains(cut(s, i, i + 1))) { return false }
+        if !(std.text.is_ascii_alnum(c) || has_byte(extra, c)) { return false }
     }
     true
 }

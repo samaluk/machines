@@ -372,7 +372,7 @@ pub fn parse(root: Command, version: str, argv: Vec<str>) -> Outcome {
             },
         }
     }
-    if asked.contains("help") || (asked.len() == 0 && errors.len() == 0 && argv.len() == 0) {
+    if asked.contains("help") {
         return .Show(help_text(root.name, parsed.path, level.command, level.inherited))
     }
     if asked.contains("version") { return .Show("${root.name} v$version") }
@@ -380,6 +380,8 @@ pub fn parse(root: Command, version: str, argv: Vec<str>) -> Outcome {
     for i in split + 1..std.num.max<u64>(argv.len(), split + 1) { parsed.operands.push(argv[i].clone()) }
     let checked = try check(level.command, level.inherited, parsed)
     if checked is .Err(problem) { return .Bad([problem.message.clone()]) }
+    // `machines` and `machines --` select nothing to run.
+    if parsed.path.len() == 0 { return .Show(help_text(root.name, parsed.path, level.command, level.inherited)) }
     .Run(parsed)
 }
 

@@ -19,6 +19,8 @@ test "anything computed is refused with its line" {
         assert evaluated("\nexport default $body;") == "line 2"
     }
     assert evaluated("throw new Error('no');") == "line 1"
+    // Half a surrogate pair is no character.
+    for body in ["'\\ud800'", "'\\udc00'", "'\\ud800\\u0041'"] { assert evaluated("export default $body;") == "line 1" }
     assert evaluated("const a = 1;") == "line 1"
     assert evaluated("import fs from 'node:fs';\nexport default {};") == "line 1"
 }

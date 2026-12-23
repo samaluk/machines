@@ -187,3 +187,12 @@ test "JSON edits equal re-serialization of the edited document" {
         (edit_json(source, [edit]) ?? "refused") == "${want.json()}\n"
     }
 }
+
+test "names are ASCII and integers survive other JSON tools" {
+    assert is_slug("a-b1", "-") && !is_slug("a_b", "-") && !is_slug("cödex", "-") && !is_slug("a😀", "-")
+    assert is_label("A.b", ".") && !is_label("aé", ".") && !is_label("", ".")
+    assert integer(.Int(9007199254740991), "")? == 9007199254740991 && integer(.Float(3.0), "")? == 3
+    assert (try integer(.Int(9007199254740992), "")) is .Err(_)
+    assert (try integer(.Float(1e300), "")) is .Err(_)
+    assert (try integer(.Float(0.5), "")) is .Err(_)
+}
