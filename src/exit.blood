@@ -1,0 +1,18 @@
+/// Every way a command ends unsuccessfully.
+namespace exit
+
+pub enum Failure {
+    /// A message for the user; exits 1.
+    Refusal(str)
+    /// A native command's exit status, already reported by that command.
+    Exit(u8)
+    /// An unusable Machines configuration; exits 2 before any command runs.
+    Config(str)
+}
+
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .Refusal(m) | .Config(m) => m.clone(),
+        .Exit(code) => "The native command exited $code.",
+    }
+}
