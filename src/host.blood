@@ -7,9 +7,10 @@ pub bundle host.Os = {
     std.sys.Clock.Live, std.sys.Signals.Live, std.os.Libc,
 }
 
-/// What talking to a local service needs.
+/// What talking to local services and to peers needs.
 pub bundle host.Net = {
     std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc,
+    std.tasks.PoolTasks,
 }
 
 pub const MAX_FILE: u64 = 16777216

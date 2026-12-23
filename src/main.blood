@@ -215,5 +215,6 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live,
         std.sys.Signals.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.os.Libc,
+        std.tasks.PoolTasks,
     } { run() }
 }

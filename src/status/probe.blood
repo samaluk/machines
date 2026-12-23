@@ -204,8 +204,9 @@ priv fn unreachable(h: Host, now: std.time.Timestamp) -> Snapshot {
 const PEER_LIMIT: u64 = 4194304
 
 /// Ask peers to report themselves over SSH, all at once. A peer that fails to answer with its own
-/// report is `unknown`.
-pub fn collect_peers(options: Options, peers: Vec<Host>, now: std.time.Timestamp) -> Vec<Snapshot> needs { std.sys.Process } {
+/// report, or sends more than `PEER_LIMIT`, is `unknown`.
+pub fn collect_peers(options: Options, peers: Vec<Host>, now: std.time.Timestamp) -> Vec<Snapshot> needs { std.sys.Process, std.tasks.Tasks } {
+    if peers.len() == 0 { return [] }
     let commands: Vec<std.sys.Command> = []
     for h in peers {
         let c = std.sys.command("ssh")
@@ -218,12 +219,12 @@ pub fn collect_peers(options: Options, peers: Vec<Host>, now: std.time.Timestamp
         std.sys.timeout(mut c, host.seconds(100))
         commands.push(c)
     }
-    let replies: Vec<std.sys.BytesOutput> = if commands.len() == 0 { [] } else { std.sys.run_capture_batch(commands, commands.len()) ?? [] }
+    let replies = std.tasks.for_n_bounded(commands.len(), commands.len()) { i => (try std.sys.run_bytes(commands[i], PEER_LIMIT)).ok() }
     let out: Vec<Snapshot> = []
     for i in 0..peers.len() {
         let snapshot = unreachable(peers[i], now)
-        if i < replies.len() && replies[i].status is .Code(code) && code < 2 && !replies[i].timed_out && replies[i].stdout.len() <= PEER_LIMIT {
-            let found = (try doc.parse_json(std.text.from_utf8_lossy(replies[i].stdout))).ok() ?? .Null
+        if replies[i] is .Some(reply) && reply.status is .Code(code) && code < 2 && !reply.timed_out && !reply.truncated {
+            let found = (try doc.parse_json(std.text.from_utf8_lossy(reply.stdout))).ok() ?? .Null
             if (try decode_snapshot(found)).ok() is .Some(own) && own.host == peers[i].name { snapshot = own.clone() }
         }
         out.push(snapshot)
