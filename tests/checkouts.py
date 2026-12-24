@@ -120,6 +120,18 @@ class Checkouts(unittest.TestCase):
         self.skip("special index flags")
         self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.base)
 
+    def test_promisor_boolean(self):
+        self.git(self.dev, "config", "remote.origin.promisor", "false")
+        self.git(self.dev, "config", "remote.backup.promisor", "yes")
+        self.skip("partial clone")
+        self.git(self.dev, "config", "remote.backup.promisor", "off")
+        self.git(self.dev, "config", "remote.origin.partialclonefilter", "blob:none")
+        self.skip("partial clone")
+        self.git(self.dev, "config", "--unset", "remote.origin.partialclonefilter")
+        self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.base)
+        self.assertIn("updated", self.sync())
+        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), self.tip)
+
     def test_partial_clone(self):
         self.git(self.origin, "config", "uploadpack.allowFilter", "true")
         self.dev.rename(self.home / "full")

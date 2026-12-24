@@ -121,10 +121,16 @@ priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { e
         if host.present("$path/.git/$marker") ?? true { return .Some(.Skip("busy")) }
     }
     // A missing blob can make merge fail after removing files. Never start a partial checkout.
-    let partial = git(path, ["config", "--name-only", "--get-regexp",
+    let partial = git(path, ["config", "--null", "--name-only", "--get-regexp",
         "^(extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))$"])?
-    if partial.code == 0 { return .Some(.Skip("partial clone")) }
-    if partial.code != 1 { fail .Refusal("cannot check for partial clone") }
+    if partial.code > 1 { fail .Refusal("cannot check for partial clone") }
+    for key in partial.stdout.split("\0") {
+        if key.len() == 0 { continue }
+        // Git normalizes boolean spellings and resolves layered settings for each remote.
+        if !key.ends_with(".promisor") || read(path, ["config", "--type=bool", "--get", key.clone()])? != "false\n" {
+            return .Some(.Skip("partial clone"))
+        }
+    }
     let branch = git(path, ["symbolic-ref", "-q", "HEAD"])?
     if branch.code == 1 { return .Some(.Skip("detached HEAD")) }
     if branch.code != 0 { fail .Refusal("cannot read HEAD") }
