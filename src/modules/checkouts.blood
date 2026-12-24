@@ -71,6 +71,11 @@ priv fn Outcome.detail(o: Outcome) -> str {
 priv fn git(path: str, args: [str]) -> host.Captured needs { host.Os } fails { exit.Failure } {
     let argv: Vec<str> = ["git", "--no-optional-locks", "--no-replace-objects", "-C", path.clone(),
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]
+    // Newer Git also discovers hooks from config, independently of core.hooksPath.
+    for event in ["reference-transaction", "post-index-change", "post-merge"] {
+        argv.push("-c")
+        argv.push("hook.$event.enabled=false")
+    }
     for arg in args { argv.push(arg.clone()) }
     let cmd = host.Command {
         argv,
