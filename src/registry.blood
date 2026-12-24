@@ -26,7 +26,7 @@ pub fn is_known(name: str) -> bool {
     false
 }
 
-pub fn decode(name: str, v: doc.Value) -> Module fails { doc.Invalid } {
+pub fn decode(name: str, v: doc.Value, context: harness.Context) -> Module fails { doc.Invalid } {
     if name == "t3" { .T3(t3.decode(v)?) }
     else if name == "skill-home" { .SkillHome(skills.decode(v)?) }
     else if name == "cpa" { .Cpa(cpa.decode(v)?) }
@@ -36,7 +36,7 @@ pub fn decode(name: str, v: doc.Value) -> Module fails { doc.Invalid } {
     else if name == "cli-guidance" { .Guidance(guidance.decode(v)?) }
     else if name == "cliproxyapi-discovery" { .Discovery(discovery.decode(v)?) }
     else if name == "opencode-service" { .Opencode(opencode.decode(v)?) }
-    else if name == "checkouts" { .Checkouts(checkouts.decode(v)?) }
+    else if name == "checkouts" { .Checkouts(checkouts.decode(v, context)?) }
     else if name == "hex" { .Hex(hex.decode(v)?) }
     else { fail doc.invalid("modules", "unknown module ${doc.quoted(name)}") }
 }

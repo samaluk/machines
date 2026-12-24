@@ -262,7 +262,7 @@ branch = "main"
 
 Paths must be absolute or start with `~/`. The branch defaults to `main`.
 An optional `os` of `darwin` or `linux` limits an entry to that platform.
-Names and paths must be unique on each platform.
+Names and home-expanded paths must be unique on each platform.
 
 ```sh
 machines run checkouts plan
@@ -276,10 +276,12 @@ to update all declared clones. Sync fetches only the configured branch from
 exact commit. It disables Git hooks and autostash and refuses to overwrite
 ignored files. Ordinary `machines apply` leaves clones alone.
 
-Sync skips absent or linked checkouts, other branches, detached HEADs,
+Sync skips partial clones, absent or linked checkouts, other branches, detached HEADs,
 dirty or busy trees, special index flags, custom merge options, submodule
 changes and local commits ahead of or diverged from the remote. Use a
-primary branch tracking the matching branch on `origin`. Unexpected origins,
+primary branch tracking the matching branch on `origin`. After a fast-forward,
+Machines checks the branch, commit and worktree again. If Git left changes
+behind, Machines reports a failure and leaves the files for review. Unexpected origins,
 Git errors and refused updates return a nonzero exit code. Inspect local work
 before retrying. Git operations by other programs do not share the Machines
 lock, so avoid switching branches during a sync.

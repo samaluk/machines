@@ -120,18 +120,54 @@ class Checkouts(unittest.TestCase):
         self.skip("special index flags")
         self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.base)
 
-    def test_recheck_after_fetch(self):
+    def test_partial_clone(self):
+        self.git(self.origin, "config", "uploadpack.allowFilter", "true")
+        self.dev.rename(self.home / "full")
+        self.git(self.home, "clone", "-q", "--filter=blob:none", self.origin.as_uri(), self.dev)
+        self.configure(origins=[self.origin.as_uri()])
+        self.git(self.source, "rm", "-q", "tracked")
+        self.commit(self.source, "replacement", "new blob")
+        self.git(self.source, "push", "-q", "origin", "main")
+        self.skip("partial clone")
+        self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.tip)
+
+    def test_remapped_upstream(self):
+        self.git(self.dev, "config", "remote.origin.fetch", "+refs/heads/stable:refs/remotes/origin/main")
+        self.git(self.dev, "config", "branch.main.merge", "refs/heads/stable")
+        self.assertEqual(self.git(self.dev, "rev-parse", "--symbolic-full-name", "@{upstream}"),
+                         "refs/remotes/origin/main")
+        self.skip("different upstream branch")
+        self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.base)
+
+    def test_duplicate_expanded_path(self):
+        self.configure(extra=[dict(name="alias", path=str(self.dev), origins=[str(self.origin)])])
+        self.sync(code=2)
+        self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.base)
+        self.assertFalse((self.home / ".local/state/machines/checkouts").exists())
+
+    def edit_after(self, command, filename):
         wrapper = self.home / "git"
         real = shutil.which("git")
         wrapper.write_text(f"""#!/bin/sh
 case " $* " in
-  *" fetch "*) "{real}" "$@" || exit 1
-    echo edit > "$HOME/my project/tracked" ;;
+  *" {command} "*) "{real}" "$@" || exit 1
+    echo edit > "$HOME/my project/{filename}" ;;
   *) exec "{real}" "$@" ;;
 esac
 """)
         wrapper.chmod(0o755)
         self.env["PATH"] = str(self.home) + os.pathsep + self.env["PATH"]
+
+    def test_leftover_after_merge(self):
+        self.edit_after("merge", "leftover")
+        self.assertIn("worktree dirty after fast-forward", self.sync(code=1))
+        self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), self.tip)
+        self.assertEqual((self.dev / "leftover").read_text(), "edit\n")
+        receipt = self.home / ".local/state/machines/checkouts/demo.json"
+        self.assertFalse(json.loads(receipt.read_text())["success"])
+
+    def test_recheck_after_fetch(self):
+        self.edit_after("fetch", "tracked")
         self.assertIn("dirty checkout", self.sync())
         self.assertEqual(self.git(self.dev, "rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git(self.dev, "rev-parse", "origin/main"), self.tip)

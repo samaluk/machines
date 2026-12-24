@@ -123,7 +123,7 @@ pub fn load() -> Loaded needs { std.sys.Fs, std.sys.Env } fails { exit.Failure }
             fail .Config("Unknown module \"${m.key}\". Available: ${std.text.join(names, ", ")}.")
         }
         let options: doc.Value = if m.value is .Null { .Object([]) } else { m.value.clone() }
-        modules.push(try { registry.decode(m.key, options)? } catch {
+        modules.push(try { registry.decode(m.key, options, context)? } catch {
             doc.Invalid { message } => fail .Config("Module \"${m.key}\" options are invalid:\n$message"),
         })
     }

@@ -21,7 +21,7 @@ priv fn valid_branch(name: str) -> bool {
     true
 }
 
-pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
+pub fn decode(v: doc.Value, context: harness.Context) -> Options fails { doc.Invalid } {
     doc.shape(v, "", ["repositories", "maxAgeMinutes"])?
     let max_age = doc.opt_number(v, "", "maxAgeMinutes")?
     if max_age is .Some(n) { doc.ensure(n > 0.0, "maxAgeMinutes", "expected positive minutes")? }
@@ -33,11 +33,13 @@ pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
         let item = items[i].clone()
         doc.shape(item, at, ["name", "path", "branch", "origins", "os"])?
         let name = doc.need_str(item, at, "name")?
-        let path = doc.need_str(item, at, "path")?
+        let location = doc.need_str(item, at, "path")?
         let branch = doc.opt_str(item, at, "branch")? ?? "main"
         let origins = doc.strings(doc.need(item, at, "origins")?, "$at.origins")?
         doc.ensure(doc.is_label(name, "._-"), "$at.name", "expected a checkout label")?
-        doc.ensure((path.starts_with("/") || path.starts_with("~/")) && path.len() > 1 && path != "~/" && std.path.normalize(path) == path, "$at.path", "expected a normalized absolute or ~/ path")?
+        let path = std.path.normalize(context.expand(location))
+        doc.ensure(path.starts_with("/") && path != "/" && (location.starts_with("/") || location.starts_with("~/")) &&
+            location != "~/" && std.path.normalize(location) == location, "$at.path", "expected a normalized absolute or ~/ path")?
         doc.ensure(valid_branch(branch), "$at.branch", "expected a branch name")?
         doc.ensure(origins.len() > 0 && !origins.any({ url => url.len() == 0 || url.contains("\n") || url.contains("\0") }), "$at.origins", "expected allowed Git URLs")?
         if doc.opt_str(item, at, "os")? is .Some(os) {
@@ -101,6 +103,10 @@ priv fn read(path: str, args: [str]) -> str needs { host.Os } fails { exit.Failu
     result.stdout
 }
 
+priv fn dirty(path: str) -> bool needs { host.Os } fails { exit.Failure } {
+    read(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"])?.len() > 0
+}
+
 priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { exit.Failure } {
     if host.is_file("$path/.git") { return .Some(.Skip("linked worktree or separate Git directory")) }
     if !host.is_dir("$path/.git") || host.real_path("$path/.git") != .Some("$path/.git") ||
@@ -114,6 +120,11 @@ priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { e
     ] {
         if host.present("$path/.git/$marker") ?? true { return .Some(.Skip("busy")) }
     }
+    // A missing blob can make merge fail after removing files. Never start a partial checkout.
+    let partial = git(path, ["config", "--name-only", "--get-regexp",
+        "^(extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))$"])?
+    if partial.code == 0 { return .Some(.Skip("partial clone")) }
+    if partial.code != 1 { fail .Refusal("cannot check for partial clone") }
     let branch = git(path, ["symbolic-ref", "-q", "HEAD"])?
     if branch.code == 1 { return .Some(.Skip("detached HEAD")) }
     if branch.code != 0 { fail .Refusal("cannot read HEAD") }
@@ -132,14 +143,16 @@ priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { e
     }
     let merge_options = git(path, ["config", "--get", "branch.${r.branch}.mergeOptions"])?
     if merge_options.code != 1 { return .Some(.Skip("custom merge options")) }
-    if read(path, ["rev-parse", "--symbolic-full-name", "@{upstream}"])? != "refs/remotes/origin/${r.branch}\n" {
+    // A fetch refspec can map a different remote branch to the expected local ref.
+    let upstream = read(path, ["for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", wanted.clone()])?
+    if upstream != "refs/remotes/origin/${r.branch}\0origin\0$wanted\n" {
         return .Some(.Skip("different upstream branch"))
     }
     // Git status deliberately hides these entries, including local edits.
     for line in read(path, ["ls-files", "-v", "-z"])?.split("\0") {
         if line.len() > 0 && !line.starts_with("H ") { return .Some(.Skip("special index flags")) }
     }
-    if read(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"])?.len() > 0 {
+    if dirty(path)? {
         return .Some(.Skip("dirty checkout"))
     }
     .None
@@ -151,8 +164,8 @@ priv fn ancestor(path: str, a: str, b: str) -> bool needs { host.Os } fails { ex
     result.code == 0
 }
 
-priv fn inspect(r: Repo, context: harness.Context, sync: bool) -> Outcome needs { host.Os } fails { exit.Failure } {
-    let location = context.expand(r.path)
+priv fn inspect(r: Repo, sync: bool) -> Outcome needs { host.Os } fails { exit.Failure } {
+    let location = r.path.clone()
     if host.present(location) is .Some(false) { return .Skip("absent") }
     let entry = try { std.sys.Fs.lstat(location)? } catch { _ => fail .Refusal("checkout inaccessible") }
     if !(entry.kind is .Dir) || !host.owned_by_user(location) { fail .Refusal("expected an owned checkout directory") }
@@ -182,11 +195,12 @@ priv fn inspect(r: Repo, context: harness.Context, sync: bool) -> Outcome needs 
     if result.code != 0 { fail .Refusal("fast-forward refused") }
     if read(path, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${r.branch}\n" ||
         read(path, ["rev-parse", "--verify", "HEAD"])?.trim() != tip { fail .Refusal("fast-forward verification failed") }
+    if dirty(path)? { fail .Refusal("worktree dirty after fast-forward") }
     .Updated
 }
 
-priv fn evaluate(r: Repo, context: harness.Context, sync: bool) -> Outcome needs { host.Os } {
-    try { inspect(r, context, sync)? } catch { e => .Error(e.message()) }
+priv fn evaluate(r: Repo, sync: bool) -> Outcome needs { host.Os } {
+    try { inspect(r, sync)? } catch { e => .Error(e.message()) }
 }
 
 priv fn receipt(r: Repo, context: harness.Context) -> str {
@@ -221,7 +235,7 @@ priv fn freshness(r: Repo, context: harness.Context, minutes: f64) -> Outcome ne
 pub fn status(o: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os } {
     let checks: Vec<health.Check> = []
     for r in o.repositories {
-        let result = evaluate(r, context, false)
+        let result = evaluate(r, false)
         if result is .Current && o.max_age is .Some(minutes) { result = freshness(r, context, minutes) }
         let state: health.State = match result {
             .Current | .Updated => .Ok,
@@ -241,7 +255,7 @@ pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool
     let failed = false
     for r in o.repositories {
         if target is .Some(id) && r.name != id { continue }
-        let result = evaluate(r, context, sync)
+        let result = evaluate(r, sync)
         if sync { record(r, context, result)? }
         host.print("${r.name}: ${result.detail()}")
         if result is .Error(_) { failed = true }
