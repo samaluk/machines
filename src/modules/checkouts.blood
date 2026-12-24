@@ -1,0 +1,270 @@
+/// Opt-in development clones. Only the explicit sync operation can move a branch.
+namespace checkouts
+
+priv struct Repo {
+    name: str
+    path: str
+    branch: str
+    origins: Vec<str>
+}
+
+pub struct Options {
+    priv repositories: Vec<Repo>
+    priv max_age: Option<f64>
+}
+
+priv fn valid_branch(name: str) -> bool {
+    if !doc.is_label(name, "._/-") || name == "HEAD" || name.contains("..") { return false }
+    for part in name.split("/") {
+        if part.len() == 0 || part.starts_with(".") || part.ends_with(".") || part.ends_with(".lock") { return false }
+    }
+    true
+}
+
+pub fn decode(v: doc.Value, context: harness.Context) -> Options fails { doc.Invalid } {
+    doc.shape(v, "", ["repositories", "maxAgeMinutes"])?
+    let max_age = doc.opt_number(v, "", "maxAgeMinutes")?
+    if max_age is .Some(n) { doc.ensure(n > 0.0, "maxAgeMinutes", "expected positive minutes")? }
+    let items = doc.items(doc.need(v, "", "repositories")?, "repositories")?
+    doc.ensure(items.len() > 0, "repositories", "expected at least one checkout")?
+    let repos: Vec<Repo> = []
+    for i in 0..items.len() {
+        let at = "repositories[$i]"
+        let item = items[i].clone()
+        doc.shape(item, at, ["name", "path", "branch", "origins", "os"])?
+        let name = doc.need_str(item, at, "name")?
+        let location = doc.need_str(item, at, "path")?
+        let branch = doc.opt_str(item, at, "branch")? ?? "main"
+        let origins = doc.strings(doc.need(item, at, "origins")?, "$at.origins")?
+        doc.ensure(doc.is_label(name, "._-"), "$at.name", "expected a checkout label")?
+        let path = std.path.normalize(context.expand(location))
+        doc.ensure(path.starts_with("/") && path != "/" && (location.starts_with("/") || location.starts_with("~/")) &&
+            location != "~/" && std.path.normalize(location) == location, "$at.path", "expected a normalized absolute or ~/ path")?
+        doc.ensure(valid_branch(branch), "$at.branch", "expected a branch name")?
+        doc.ensure(origins.len() > 0 && !origins.any({ url => url.len() == 0 || url.contains("\n") || url.contains("\0") }), "$at.origins", "expected allowed Git URLs")?
+        if doc.opt_str(item, at, "os")? is .Some(os) {
+            doc.one_of(os, "$at.os", ["darwin", "linux"])?
+            if (os == "darwin") != (std.os.target() is .MacOs) { continue }
+        }
+        doc.ensure(!repos.any({ r => r.name == name || r.path == path }), at, "expected a unique name and path on this OS")?
+        repos.push(Repo { name, path, branch, origins })
+    }
+    Options { repositories: repos, max_age }
+}
+
+priv enum Outcome {
+    Current
+    Behind
+    Updated
+    Skip(str)
+    Error(str)
+}
+
+priv fn Outcome.detail(o: Outcome) -> str {
+    match o {
+        .Current => "current with local tracking ref",
+        .Behind => "behind local tracking ref",
+        .Updated => "updated by fast-forward",
+        .Skip(reason) => "skipped: $reason",
+        .Error(reason) => "failed: $reason",
+    }
+}
+
+priv fn git(path: str, args: [str]) -> host.Captured needs { host.Os } fails { exit.Failure } {
+    let argv: Vec<str> = ["git", "--no-optional-locks", "--no-replace-objects", "-C", path.clone(),
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]
+    // Newer Git also discovers hooks from config, independently of core.hooksPath.
+    for event in ["reference-transaction", "post-index-change", "post-merge"] {
+        argv.push("-c")
+        argv.push("hook.$event.enabled=false")
+    }
+    for arg in args { argv.push(arg.clone()) }
+    let cmd = host.Command {
+        argv,
+        env: [
+            ("GIT_DIR", .None), ("GIT_COMMON_DIR", .None), ("GIT_WORK_TREE", .None), ("GIT_INDEX_FILE", .None),
+            ("GIT_OBJECT_DIRECTORY", .None), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", .None), ("GIT_CONFIG_COUNT", .None),
+            ("SSH_ASKPASS_REQUIRE", .Some("never")), ("GIT_CONFIG_PARAMETERS", .None), ("GIT_TERMINAL_PROMPT", .Some("0")), ("GIT_NO_LAZY_FETCH", .Some("1")),
+            ("GIT_ASKPASS", .Some("/usr/bin/false")), ("SSH_ASKPASS", .Some("/usr/bin/false")),
+        ],
+    }
+    if args[0] == "merge" {
+        let hold = try { host.Hold.open()? } catch { _ => fail .Refusal("cannot guard fast-forward") }
+        defer hold.release()
+        cmd.timeout_ns = host.seconds(120)
+        return try { host.capture_held(cmd, .None) { => () }? } catch { e => fail .Refusal("fast-forward: ${e.code()}") }
+    }
+    try { host.capture(cmd)? } catch { e => fail .Refusal("git ${args[0]}: ${e.code()}") }
+}
+
+priv fn read(path: str, args: [str]) -> str needs { host.Os } fails { exit.Failure } {
+    let result = git(path, args)?
+    if result.code != 0 { fail .Refusal("git ${args[0]} failed") }
+    result.stdout
+}
+
+priv fn dirty(path: str) -> bool needs { host.Os } fails { exit.Failure } {
+    read(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"])?.len() > 0
+}
+
+priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { exit.Failure } {
+    if host.is_file("$path/.git") { return .Some(.Skip("linked worktree or separate Git directory")) }
+    if !host.is_dir("$path/.git") || host.real_path("$path/.git") != .Some("$path/.git") ||
+        read(path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])? != "$path\n$path/.git\n$path/.git\n" {
+        fail .Refusal("expected a primary checkout root")
+    }
+    for marker in [
+        "index.lock", "HEAD.lock", "MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "BISECT_LOG",
+        "rebase-apply", "rebase-merge", "sequencer", "config.lock", "shallow.lock", "packed-refs.lock",
+        "refs/heads/${r.branch}.lock", "refs/remotes/origin/${r.branch}.lock",
+    ] {
+        if host.present("$path/.git/$marker") ?? true { return .Some(.Skip("busy")) }
+    }
+    // A missing blob can make merge fail after removing files. Never start a partial checkout.
+    let partial = git(path, ["config", "--null", "--name-only", "--get-regexp",
+        "^(extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))$"])?
+    if partial.code > 1 { fail .Refusal("cannot check for partial clone") }
+    for key in partial.stdout.split("\0") {
+        if key.len() == 0 { continue }
+        // Git normalizes boolean spellings and resolves layered settings for each remote.
+        if !key.ends_with(".promisor") || read(path, ["config", "--type=bool", "--get", key.clone()])? != "false\n" {
+            return .Some(.Skip("partial clone"))
+        }
+    }
+    let branch = git(path, ["symbolic-ref", "-q", "HEAD"])?
+    if branch.code == 1 { return .Some(.Skip("detached HEAD")) }
+    if branch.code != 0 { fail .Refusal("cannot read HEAD") }
+    let wanted = "refs/heads/${r.branch}"
+    if branch.stdout != "$wanted\n" { return .Some(.Skip("other branch")) }
+    let trees = read(path, ["worktree", "list", "--porcelain", "-z"])?
+    if trees.split("\0").filter({ line => line == "branch $wanted" }).len() != 1 {
+        return .Some(.Skip("branch in another worktree"))
+    }
+    let configured = read(path, ["config", "--local", "--null", "--get-all", "remote.origin.url"])?
+    if !r.origins.any({ allowed => configured == "$allowed\0" }) { fail .Refusal("unexpected configured origin") }
+    let url = read(path, ["remote", "get-url", "--all", "origin"])?
+    if !r.origins.any({ allowed => url == "$allowed\n" }) { fail .Refusal("unexpected origin") }
+    if git(path, ["symbolic-ref", "-q", "refs/remotes/origin/${r.branch}"])?.code != 1 {
+        fail .Refusal("expected a direct tracking ref")
+    }
+    let merge_options = git(path, ["config", "--get", "branch.${r.branch}.mergeOptions"])?
+    if merge_options.code != 1 { return .Some(.Skip("custom merge options")) }
+    // A fetch refspec can map a different remote branch to the expected local ref.
+    let upstream = read(path, ["for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", wanted.clone()])?
+    if upstream != "refs/remotes/origin/${r.branch}\0origin\0$wanted\n" {
+        return .Some(.Skip("different upstream branch"))
+    }
+    // Git status deliberately hides these entries, including local edits.
+    for line in read(path, ["ls-files", "-v", "-z"])?.split("\0") {
+        if line.len() > 0 && !line.starts_with("H ") { return .Some(.Skip("special index flags")) }
+    }
+    if dirty(path)? {
+        return .Some(.Skip("dirty checkout"))
+    }
+    .None
+}
+
+priv fn ancestor(path: str, a: str, b: str) -> bool needs { host.Os } fails { exit.Failure } {
+    let result = git(path, ["merge-base", "--is-ancestor", a.clone(), b.clone()])?
+    if result.code > 1 { fail .Refusal("cannot compare commits") }
+    result.code == 0
+}
+
+priv fn inspect(r: Repo, sync: bool) -> Outcome needs { host.Os } fails { exit.Failure } {
+    let location = r.path.clone()
+    if host.present(location) is .Some(false) { return .Skip("absent") }
+    let entry = try { std.sys.Fs.lstat(location)? } catch { _ => fail .Refusal("checkout inaccessible") }
+    if !(entry.kind is .Dir) || !host.owned_by_user(location) { fail .Refusal("expected an owned checkout directory") }
+    let .Some(path) = host.real_path(location) else { fail .Refusal("checkout inaccessible") }
+    if guard(r, path)? is .Some(reason) { return reason }
+    let tracking = "refs/remotes/origin/${r.branch}"
+    let before = read(path, ["rev-parse", "--verify", "HEAD"])?.trim()
+    if sync {
+        let fetched = git(path, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--no-auto-maintenance", "--refmap=", "origin", "refs/heads/${r.branch}:$tracking"])?
+        if fetched.code != 0 { fail .Refusal("fetch failed") }
+    }
+    let tip = read(path, ["rev-parse", "--verify", "$tracking^{commit}"])?.trim()
+    if before == tip { return .Current }
+    if !ancestor(path, before, tip)? {
+        return if ancestor(path, tip, before)? { .Skip("ahead") } else { .Skip("diverged") }
+    }
+    if !sync { return .Behind }
+    let diff = read(path, ["diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", before.clone(), tip.clone(), "--"])?
+    if diff.split("\n").any({ row => row.starts_with(":160000 ") || row.contains(" 160000 ") }) {
+        return .Skip("submodule change")
+    }
+    if guard(r, path)? is .Some(reason) { return reason }
+    if read(path, ["rev-parse", "--verify", "HEAD"])?.trim() != before { return .Skip("HEAD moved") }
+    if read(path, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${r.branch}\n" { return .Skip("branch changed") }
+    let result = git(path, ["merge", "--ff-only", "--no-stat", "--no-autostash", "--no-overwrite-ignore", tip.clone()])?
+    if result.code != 0 { fail .Refusal("fast-forward refused") }
+    if read(path, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${r.branch}\n" ||
+        read(path, ["rev-parse", "--verify", "HEAD"])?.trim() != tip { fail .Refusal("fast-forward verification failed") }
+    if dirty(path)? { fail .Refusal("worktree dirty after fast-forward") }
+    .Updated
+}
+
+priv fn evaluate(r: Repo, sync: bool) -> Outcome needs { host.Os } {
+    try { inspect(r, sync)? } catch { e => .Error(e.message()) }
+}
+
+priv fn receipt(r: Repo, context: harness.Context) -> str {
+    "${context.home}/.local/state/machines/checkouts/${r.name}.json"
+}
+
+priv fn record(r: Repo, context: harness.Context, result: Outcome) needs { host.Os } fails { exit.Failure } {
+    let report: doc.Value = .Object([
+        doc.member("checkedAt", doc.text(std.time.format_rfc3339(std.sys.Clock.wall()))),
+        doc.member("path", doc.text(r.path)),
+        doc.member("branch", doc.text(r.branch)),
+        doc.member("result", doc.text(result.detail())),
+        doc.member("success", .Bool(result is .Current | .Updated)),
+    ])
+    host.replace_file(receipt(r, context), report.compact())?
+}
+
+priv fn freshness(r: Repo, context: harness.Context, minutes: f64) -> Outcome needs { host.Os } {
+    let .Some(.Some(text)) = (try host.read_text(receipt(r, context))).ok() else { return .Error("no sync receipt") }
+    let .Some(v) = (try doc.parse_json(text)).ok() else { return .Error("invalid sync receipt") }
+    if v.str_at("path") != .Some(r.path.clone()) || v.str_at("branch") != .Some(r.branch.clone()) {
+        return .Error("no matching sync receipt")
+    }
+    let .Some(t) = (try std.time.parse_rfc3339(v.str_at("checkedAt") ?? "")).ok() else { return .Error("invalid sync time") }
+    let age = std.sys.Clock.wall().ns.to_f64() - t.ns.to_f64()
+    if age < 0.0 || age > minutes * 60000000000.0 { return .Error("sync receipt is stale") }
+    if v.get("success") is .Some(.Bool(true)) { return .Current }
+    if (v.str_at("result") ?? "").starts_with("skipped:") { return .Skip("waiting for next sync") }
+    .Error("last sync failed")
+}
+
+pub fn status(o: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os } {
+    let checks: Vec<health.Check> = []
+    for r in o.repositories {
+        let result = evaluate(r, false)
+        if result is .Current && o.max_age is .Some(minutes) { result = freshness(r, context, minutes) }
+        let state: health.State = match result {
+            .Current | .Updated => .Ok,
+            .Skip(_) => .Info,
+            .Behind | .Error(_) => .Attention,
+        }
+        checks.push(health.check("Checkout · ${r.name}", state, result.detail(), "machines run checkouts plan --target ${r.name}", "Inspect the branch and local work before retrying sync."))
+    }
+    checks
+}
+
+pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool) needs { host.Os } fails { exit.Failure } {
+    if target is .Some(id) && !o.repositories.any({ r => r.name == id }) { fail .Refusal("Unknown checkout target.") }
+    let locks = host.no_locks()
+    defer locks.release()
+    if sync { locks.take(host.LockSpec { path: "${context.home}/.local/state/machines/checkouts/sync.lock", label: "checkout sync" })? }
+    let failed = false
+    for r in o.repositories {
+        if target is .Some(id) && r.name != id { continue }
+        let result = evaluate(r, sync)
+        if sync { record(r, context, result)? }
+        host.print("${r.name}: ${result.detail()}")
+        if result is .Error(_) { failed = true }
+    }
+    if failed { fail .Exit(1) }
+}

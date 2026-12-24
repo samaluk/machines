@@ -12,10 +12,11 @@ pub enum Module {
     Discovery(discovery.Options)
     Opencode(opencode.Options)
     Hex(hex.Options)
+    Checkouts(checkouts.Options)
 }
 
-pub const NAMES: [str; 10] = [
-    "t3", "skill-home", "cpa", "codex", "claude", "executor", "cli-guidance", "cliproxyapi-discovery", "opencode-service", "hex",
+pub const NAMES: [str; 11] = [
+    "t3", "skill-home", "cpa", "codex", "claude", "executor", "cli-guidance", "cliproxyapi-discovery", "opencode-service", "hex", "checkouts",
 ]
 
 pub fn is_known(name: str) -> bool {
@@ -25,7 +26,7 @@ pub fn is_known(name: str) -> bool {
     false
 }
 
-pub fn decode(name: str, v: doc.Value) -> Module fails { doc.Invalid } {
+pub fn decode(name: str, v: doc.Value, context: harness.Context) -> Module fails { doc.Invalid } {
     if name == "t3" { .T3(t3.decode(v)?) }
     else if name == "skill-home" { .SkillHome(skills.decode(v)?) }
     else if name == "cpa" { .Cpa(cpa.decode(v)?) }
@@ -35,6 +36,7 @@ pub fn decode(name: str, v: doc.Value) -> Module fails { doc.Invalid } {
     else if name == "cli-guidance" { .Guidance(guidance.decode(v)?) }
     else if name == "cliproxyapi-discovery" { .Discovery(discovery.decode(v)?) }
     else if name == "opencode-service" { .Opencode(opencode.decode(v)?) }
+    else if name == "checkouts" { .Checkouts(checkouts.decode(v, context)?) }
     else if name == "hex" { .Hex(hex.decode(v)?) }
     else { fail doc.invalid("modules", "unknown module ${doc.quoted(name)}") }
 }
@@ -51,6 +53,7 @@ pub fn Module.name(m: Module) -> str {
         .Discovery(_) => 7,
         .Opencode(_) => 8,
         .Hex(_) => 9,
+        .Checkouts(_) => 10,
     }
     NAMES[at].clone()
 }
@@ -71,7 +74,7 @@ pub fn Module.propose(m: Module, context: harness.Context, mut files: plan.Files
         .Discovery(o) => discovery.propose(o, context, mut files)?,
         .Opencode(o) => opencode.propose(o, context, mut files)?,
         .Hex(o) => hex.propose(o, context, mut files)?,
-        .T3(_) | .SkillHome(_) | .Cpa(_) => (),
+        .T3(_) | .SkillHome(_) | .Cpa(_) | .Checkouts(_) => (),
     }
 }
 
@@ -91,6 +94,7 @@ pub fn Module.status(m: Module, context: harness.Context) -> Vec<health.Check> n
         .Codex(o) => codex.status(o, context),
         .Opencode(o) => opencode.status(o, context),
         .Hex(o) => hex.status(o, context),
+        .Checkouts(o) => checkouts.status(o, context),
         _ => [],
     }
 }
@@ -116,6 +120,8 @@ pub enum Operation {
     HexLoad
     HexPlan
     HexApply
+    CheckoutsPlan
+    CheckoutsSync
 }
 
 pub struct Offer {
@@ -162,6 +168,10 @@ pub fn Module.offers(m: Module) -> Vec<Offer> {
             offer("model-plan", .HexPlan, false, false, "Inspect the Global-mode model and report drift"),
             offer("model-apply", .HexApply, true, false, "Set the Global-mode model through Hex's settings CLI"),
         ],
+        .Checkouts(_) => [
+            offer("plan", .CheckoutsPlan, false, true, "Inspect development checkouts against local tracking refs"),
+            offer("sync", .CheckoutsSync, true, true, "Fetch and fast-forward clean development checkouts"),
+        ],
         .Claude(_) | .Executor(_) | .Guidance(_) => [],
     }
 }
@@ -193,6 +203,7 @@ pub fn Module.run(m: Module, operation: Operation, context: harness.Context, tar
             .HexApply => hex.model_apply(o, context)?,
             _ => hex.model_plan(o, context)?,
         },
+        .Checkouts(o) => checkouts.run(o, context, target, operation is .CheckoutsSync)?,
         .Claude(_) | .Executor(_) | .Guidance(_) => (),
     }
 }
