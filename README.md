@@ -243,6 +243,52 @@ named `scopes` (a map of names to comma-separated mise parts) and
 are explicit alternatives. Every apply requires `--yes` and returns the native
 exit code.
 
+## Keep development clones current
+
+Declare each trusted primary clone you want Machines to update. Use Git 2.43
+or later. List both the configured URL and the URL after any Git
+`insteadOf` rewrite. Keep credentials in Git's credential helper or SSH agent.
+
+```toml
+[modules.checkouts]
+maxAgeMinutes = 45
+
+[[modules.checkouts.repositories]]
+name = "docs"
+path = "~/src/docs"
+origins = ["https://github.com/example/docs.git"]
+branch = "main"
+```
+
+Paths must be absolute or start with `~/`. The branch defaults to `main`.
+An optional `os` of `darwin` or `linux` limits an entry to that platform.
+Names and paths must be unique on each platform.
+
+```sh
+machines run checkouts plan
+machines run checkouts sync --yes --target docs
+```
+
+Plan and status compare against the local tracking ref without fetching.
+Schedule `machines run checkouts sync --yes` with your existing apply job
+to update all declared clones. Sync fetches only the configured branch from
+`origin`, checks the worktree again, and asks Git to fast-forward to that
+exact commit. It disables Git hooks and autostash and refuses to overwrite
+ignored files. Ordinary `machines apply` leaves clones alone.
+
+Sync skips absent or linked checkouts, other branches, detached HEADs,
+dirty or busy trees, special index flags, custom merge options, submodule
+changes and local commits ahead of or diverged from the remote. Use a
+primary branch tracking the matching branch on `origin`. Unexpected origins,
+Git errors and refused updates return a nonzero exit code. Inspect local work
+before retrying. Git operations by other programs do not share the Machines
+lock, so avoid switching branches during a sync.
+
+Sync records its last result for each name under
+`~/.local/state/machines/checkouts/`. Set `maxAgeMinutes` to have status
+flag a missing, failed or stale sync even when local refs agree. Skipped
+work is informational. Omit the setting for manual syncs.
+
 ## Inspect machine health
 
 `machines status` reads `[status]` from your Machines config. Set

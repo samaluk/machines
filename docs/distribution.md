@@ -24,8 +24,7 @@ read access.
 | `darwin-arm64` | macOS 15 or newer                                                |
 | `linux-x64`    | An x86-64-v3 CPU (AVX2) and glibc 2.34, such as Debian 12 or later |
 
-To roll back, pin the previous version and run `mise install`. Versions keep no
-state of their own, and files applied by one stay converged under the other.
+To roll back, pin the previous version and run `mise install`. Remove declarations for new modules from the config before downgrading to a release that cannot read them.
 
 ## Build
 
@@ -70,6 +69,7 @@ and Linux x64.
 | `blood lint src`  | Compiler lints. Any warning fails.                                                                                                |
 | `blood test`      | Unit and property tests, real files, locks and processes, and the two crash checks below.                                         |
 | `tests/contract`  | 49 scenarios (443 commands) in synthetic homes, compared with results recorded from the v0.10.4 release: output, exit codes, files and permissions. |
+| `tests/checkouts.py` | Real Git clones in disposable homes, safe fast-forwards, worktree guards, origin checks and sync health. |
 | `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |
 
 - **Crash safety.** `src/host_tests.blood` runs the real replacement code on a

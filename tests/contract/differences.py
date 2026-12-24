@@ -29,7 +29,17 @@ def _status_reports(steps):
                 entry[2] = _ordered(entry[2])
 
 
-DIFFERENCES = {"status_reports": _status_reports}
+def _available_modules(steps):
+    for step in steps:
+        if "Unknown module" in step["stderr"]:
+            step["stderr"] = step["stderr"].replace("opencode-service, hex.", "opencode-service, hex, checkouts.")
+
+
+DIFFERENCES = {
+    "status_reports": _status_reports,
+    "config_refusals": _available_modules,
+    "config_shape_errors": _available_modules,
+}
 
 
 def adjust(name, steps):
