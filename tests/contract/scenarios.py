@@ -304,11 +304,21 @@ def apply_waits_for_the_lock(c):
 def interrupts(c):
     c.config('[modules.cpa]\ncommand = ["~/slow"]\n')
     c.write("slow", '#!/bin/sh\n(sleep 4; touch "$HOME/survivor") &\nwait\n', 0o755)
+    group = c.root / "group"
+    c.stub("sleep", f'ps -o pgid= -p $$ > "{group}"; exec /bin/sleep "$@"', log=False)
     with open(c.write(".local/state/machines/apply.lock", "")) as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         c.interrupt("apply", "--yes", after=0.3)
-        c.interrupt("run", "cpa", "plan", "--yes", number=signal.SIGTERM, after=0.3)
-    time.sleep(4)
+        c.interrupt("run", "cpa", "plan", "--yes", number=signal.SIGTERM, after=5,
+                    ready=lambda: group.exists() and group.stat().st_size > 0)
+    pgid = int(group.read_text())
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
     c.run("--version")
 
 
