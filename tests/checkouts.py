@@ -1,4 +1,5 @@
 """Exercise the installed CLI with real Git repositories in a disposable home."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -6,30 +7,60 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 
 
 class Checkouts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory()
+        cls._template = Path(cls._template_tmp.name).resolve()
+        env = dict(HOME=str(cls._template), PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        git = lambda path, *args: subprocess.check_output(
+            ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.org", *args],
+            cwd=path, env=env, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        origin = cls._template / "upstream.git"
+        source = cls._template / "source"
+        dev = cls._template / "my project"
+        git(cls._template, "init", "-q", "--bare", "-b", "main", origin)
+        git(cls._template, "clone", "-q", origin, source)
+        (source / "tracked").write_text("base")
+        git(source, "add", "tracked")
+        git(source, "commit", "-qm", "fixture")
+        git(source, "push", "-q", "origin", "main")
+        git(cls._template, "clone", "-q", origin, dev)
+        cls._base = git(dev, "rev-parse", "HEAD")
+        (source / "tracked").write_text("new")
+        git(source, "add", "tracked")
+        git(source, "commit", "-qm", "fixture")
+        git(source, "push", "-q", "origin", "main")
+        cls._tip = git(source, "rev-parse", "HEAD")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
+        shutil.copytree(self._template, self.home, dirs_exist_ok=True)
         self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
                         MACHINES_CONFIG=str(self.home / "config.json"), GIT_TERMINAL_PROMPT="0")
         self.source = self.home / "source"
         self.dev = self.home / "my project"
         self.origin = self.home / "upstream.git"
-        self.git(self.home, "init", "-q", "--bare", "-b", "main", self.origin)
-        self.git(self.home, "clone", "-q", self.origin, self.source)
-        self.commit(self.source, "tracked", "base")
-        self.git(self.source, "push", "-q", "origin", "main")
-        self.git(self.home, "clone", "-q", self.origin, self.dev)
-        self.base = self.git(self.dev, "rev-parse", "HEAD")
-        self.commit(self.source, "tracked", "new")
-        self.git(self.source, "push", "-q", "origin", "main")
-        self.tip = self.git(self.source, "rev-parse", "HEAD")
+        old_origin = str(self._template / "upstream.git")
+        new_origin = str(self.origin)
+        for repo in (self.source, self.dev):
+            cfg = repo / ".git" / "config"
+            cfg.write_text(cfg.read_text().replace(old_origin, new_origin))
+        self.base = self._base
+        self.tip = self._tip
         self.configure()
 
     def git(self, path, *args):
@@ -252,5 +283,35 @@ esac
             self.sync(code=2)
 
 
+def run_parallel():
+    started = time.perf_counter()
+    tests = list(unittest.defaultTestLoader.loadTestsFromTestCase(Checkouts))
+    Checkouts.setUpClass()
+    try:
+        def execute(test):
+            result = unittest.TestResult()
+            test.run(result)
+            return result
+
+        workers = min(os.cpu_count() or 1, len(tests), 8)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(execute, tests))
+    finally:
+        Checkouts.tearDownClass()
+    failures = [item for r in results for item in r.failures]
+    errors = [item for r in results for item in r.errors]
+    for test, trace in failures + errors:
+        print(f"FAIL: {test}\n{trace}", file=sys.stderr)
+    elapsed = time.perf_counter() - started
+    print(f"Ran {len(tests)} tests in {elapsed:.3f}s\n", file=sys.stderr)
+    if failures or errors:
+        print(f"FAILED (failures={len(failures)}, errors={len(errors)})", file=sys.stderr)
+        sys.exit(1)
+    print("OK", file=sys.stderr)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    else:
+        run_parallel()

@@ -60,8 +60,9 @@ Upgrade both together, because Blood has no backward compatibility before 1.0.
 
 ## Verify
 
-`mise exec -- hk check --all` runs these in order. CI runs them on macOS arm64
-and Linux x64.
+`mise exec -- hk check --all` runs the Blood checks in order, builds the
+executable, and runs the three Python suites concurrently against it. CI runs
+them on macOS arm64 and Linux x64.
 
 | Layer             | What it covers                                                                                                                    |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------- |
