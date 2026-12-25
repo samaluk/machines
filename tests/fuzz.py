@@ -9,10 +9,13 @@ outside that home, so only commands that write nothing see them.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
+import queue
 import random
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -152,16 +155,28 @@ def mutate(r, text):
     return text
 
 
+def seed_home(home):
+    if home.exists():
+        shutil.rmtree(home)
+    for name, text in FILES.items():
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=pathlib.Path)
     parser.add_argument("--runs", type=int, default=1500)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 8))
     options = parser.parse_args()
     binary = str(options.binary.resolve(strict=True))
     system = "darwin" if os.uname().sysname == "Darwin" else "linux"
     settings = SETTINGS.replace("@OS@", system)
-    seen = {}
+    file_names = list(FILES)
+    workers = max(1, options.workers)
+    crashes = []
     with tempfile.TemporaryDirectory(prefix="machines-fuzz-") as directory:
         root = pathlib.Path(os.path.realpath(directory))
         tools = root / "bin"
@@ -169,31 +184,63 @@ def main():
         for name, body in STUBS.items():
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
             (tools / name).chmod(0o755)
-        for number in range(options.runs):
-            r = random.Random(options.seed * 1000003 + number)
-            home = root / r.choice(["home", "hömé 😀"])
-            for name, text in FILES.items():
-                path = home / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text)
-            script = r.random() < 0.15
-            for name in ("machines.config.toml", "machines.config.ts"):
-                (home / name).unlink(missing_ok=True)
-            config = home / ("machines.config.ts" if script else "machines.config.toml")
-            config.write_text(SCRIPT if script else settings)
-            choice = r.randrange(3)
-            if choice == 0:
-                arguments = [r.choice(WORDS + ODD[:3] + ["--" + r.choice(ODD[:3]), "-" + r.choice(ODD[:3])]) for _ in range(r.randrange(6))]
-            else:
-                arguments = r.choice(READS if choice == 1 else READS + WRITES * 2)
-                target = config if choice == 1 else home / r.choice(list(FILES))
-                target.write_text(mutate(r, target.read_text()), errors="replace")
-            env = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin", "F": str(home), "TMPDIR": str(root)}
-            result = subprocess.run([binary, *arguments], cwd=home, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-            if result.returncode < 0 or result.returncode == 101:
-                error = result.stderr.decode(errors="replace").strip().split("\n")[0]
-                key = re.sub(r"#[0-9a-f]{20,}", "", error)[:150]
-                seen.setdefault(key, []).append((number, arguments))
+
+        slots = queue.SimpleQueue()
+        for idx in range(workers):
+            slot_dir = root / f"w{idx}"
+            tmp_dir = slot_dir / "tmp"
+            tmp_dir.mkdir(parents=True)
+            homes = {}
+            for name in ("home", "hömé 😀"):
+                h = slot_dir / name
+                seed_home(h)
+                homes[name] = h
+            slots.put((slot_dir, tmp_dir, homes))
+
+        def run_one(number):
+            slot_dir, tmp_dir, homes = slots.get()
+            try:
+                r = random.Random(options.seed * 1000003 + number)
+                home = homes[r.choice(["home", "hömé 😀"])]
+                script = r.random() < 0.15
+                for name in ("machines.config.toml", "machines.config.ts"):
+                    (home / name).unlink(missing_ok=True)
+                config = home / ("machines.config.ts" if script else "machines.config.toml")
+                config.write_text(SCRIPT if script else settings)
+                choice = r.randrange(3)
+                mutated = None
+                if choice == 0:
+                    arguments = [r.choice(WORDS + ODD[:3] + ["--" + r.choice(ODD[:3]), "-" + r.choice(ODD[:3])]) for _ in range(r.randrange(6))]
+                else:
+                    arguments = r.choice(READS if choice == 1 else READS + WRITES * 2)
+                    if choice == 1:
+                        config.write_text(mutate(r, config.read_text()), errors="replace")
+                    else:
+                        mutated = r.choice(file_names)
+                        target = home / mutated
+                        target.write_text(mutate(r, FILES[mutated]), errors="replace")
+                env = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin", "F": str(home), "TMPDIR": str(tmp_dir)}
+                result = subprocess.run([binary, *arguments], cwd=home, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                if "apply" in arguments or "run" in arguments:
+                    seed_home(home)
+                elif mutated is not None:
+                    (home / mutated).write_text(FILES[mutated])
+                if result.returncode < 0 or result.returncode == 101:
+                    error = result.stderr.decode(errors="replace").strip().split("\n")[0]
+                    key = re.sub(r"#[0-9a-f]{20,}", "", error)[:150]
+                    return (number, key, arguments)
+                return None
+            finally:
+                slots.put((slot_dir, tmp_dir, homes))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for hit in pool.map(run_one, range(options.runs)):
+                if hit is not None:
+                    crashes.append(hit)
+
+    seen = {}
+    for number, key, arguments in sorted(crashes):
+        seen.setdefault(key, []).append((number, arguments))
     for key, cases in seen.items():
         number, arguments = cases[0]
         print(f"CRASH x{len(cases)}: {key}\n  first: run {number}: machines {' '.join(arguments)}")

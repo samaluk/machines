@@ -126,10 +126,10 @@ test "a timeout stops the whole process group" {
         let dir = std.r#test.TempDir.with_prefix("machines")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let late = dir.join("late")?
-        let slow = sh("(sleep 2; touch $late) & wait")
-        slow.timeout_ns = 200000000
+        let slow = sh("(sleep 0.5; touch $late) & wait")
+        slow.timeout_ns = 150000000
         assert reason(try capture(slow)) == "timeout"
-        pause(seconds(3))
+        pause(700000000)
         assert !exists(late)
     }
 }

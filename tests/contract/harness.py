@@ -120,13 +120,19 @@ class Case:
         self.steps.append(step)
         return step
 
-    def interrupt(self, *args, number=signal.SIGINT, after=1.5):
+    def interrupt(self, *args, number=signal.SIGINT, after=1.5, ready=None):
         """Signal a running command and record how it ends."""
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(ROOT / "tmp")}
         (ROOT / "tmp").mkdir(exist_ok=True)
         args = [str(a) for a in args]
         child = subprocess.Popen([self.binary, *args], cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(after)
+        if ready is not None:
+            deadline = time.monotonic() + after
+            while time.monotonic() < deadline and not ready():
+                time.sleep(0.01)
+            time.sleep(0.05)
+        else:
+            time.sleep(after)
         child.send_signal(number)
         self.steps.append({"args": args, "code": child.wait(timeout=30), "files": self.snapshot()})
 
@@ -221,7 +227,7 @@ class Server:
             allow_reuse_address = True
 
         self.server = Listener(("127.0.0.1", port), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.server.shutdown()

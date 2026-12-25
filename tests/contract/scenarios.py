@@ -306,8 +306,8 @@ def interrupts(c):
     c.write("slow", '#!/bin/sh\n(sleep 4; touch "$HOME/survivor") &\nwait\n', 0o755)
     with open(c.write(".local/state/machines/apply.lock", "")) as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        c.interrupt("apply", "--yes")
-        c.interrupt("run", "cpa", "plan", "--yes", number=signal.SIGTERM)
+        c.interrupt("apply", "--yes", after=0.3)
+        c.interrupt("run", "cpa", "plan", "--yes", number=signal.SIGTERM, after=0.3)
     time.sleep(4)
     c.run("--version")
 
@@ -784,7 +784,8 @@ def codex_descriptor_refusals(c):
 @scenario
 def codex_descriptor_interrupted(c):
     descriptor_files(c, hang=True)
-    c.interrupt("run", "codex", "catalog-generate", "--yes")
+    log = ROOT / "log"
+    c.interrupt("run", "codex", "catalog-generate", "--yes", after=5.0, ready=lambda: log.exists() and "codex exec\n" in log.read_text())
 
 
 DISCOVERY = """
@@ -1303,8 +1304,8 @@ def t3_interrupted(c):
     """An interrupted inspection still revokes its session."""
     _, worktree, *_ = project_files(c)
     c.config("[modules.t3]\n")
-    t3_server(c, [], {}, [], outcome="silent")
-    c.interrupt("project-inventory", "--checkout", worktree)
+    server = t3_server(c, [], {}, [], outcome="silent")
+    c.interrupt("project-inventory", "--checkout", worktree, after=5.0, ready=lambda: "POST /api/auth/websocket-ticket" in server.calls)
 
 
 @scenario
