@@ -54,7 +54,7 @@ priv fn propose_gateway(home: harness.Home, mut files: plan.Files) needs { std.s
         files.note(NAME, home.id, "aligned", "gateway catalog")
         return
     }
-    files.propose(NAME, file, doc.edit_toml(text, edits)?, "gateway catalog: ${std.text.join(names, ", ")}")?
+    files.propose(NAME, file, doc.edit_toml_with(text, move config, edits)?, "gateway catalog: ${std.text.join(names, ", ")}")?
 }
 
 const FALLBACK_WINDOW: i64 = 272000

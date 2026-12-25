@@ -293,7 +293,7 @@ priv fn propose_toml(t: Target, kind: Native, options: Options, origin: web.Url,
     let edits: Vec<doc.Edit> = []
     for name in t.unwanted { edits.push(doc.delete(below(kind.keys, [name.clone()]))) }
     for (name, url) in wanted { edits.push(doc.set(below(kind.keys, [name.clone(), "url"]), doc.text(url))) }
-    doc.edit_toml(source, edits)?
+    doc.edit_toml_with(source, move document, edits)?
 }
 
 priv fn propose_json(t: Target, kind: Native, options: Options, origin: web.Url, file: str, source: str, mut files: plan.Files) -> str fails { exit.Failure } {
@@ -328,7 +328,7 @@ priv fn propose_json(t: Target, kind: Native, options: Options, origin: web.Url,
         edits.push(doc.set(below(entry, ["url"]), doc.text(url)))
         if kind.kind.len() > 0 { edits.push(doc.set(below(entry, ["type"]), doc.text(kind.kind))) }
     }
-    doc.edit_json(source, edits)?
+    doc.edit_json_with(source, move document, edits)?
 }
 
 priv fn propose_home(t: Target, options: Options, origin: web.Url, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {

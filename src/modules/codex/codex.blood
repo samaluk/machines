@@ -26,7 +26,7 @@ priv fn propose_config(home: harness.Home, wanted: Vec<doc.Member>, label: str, 
         files.note(NAME, home.id, "aligned", label)
         return
     }
-    files.propose(NAME, file, doc.edit_toml(text, edits)?, "$label: ${std.text.join(changed, ", ")}")?
+    files.propose(NAME, file, doc.edit_toml_with(text, move current, edits)?, "$label: ${std.text.join(changed, ", ")}")?
 }
 
 priv struct HomeFlags {

@@ -128,12 +128,89 @@ pub fn Value.same(a: Value, b: Value) -> bool {
         .Object(xs) => {
             let .Object(ys) = b else { return false }
             if xs.len() != ys.len() { return false }
-            for x in xs {
-                let .Some(y) = b.get(x.key) else { return false }
-                if !x.value.same(y) { return false }
+            let split: u64 = 0
+            while split < xs.len() {
+                if xs[split].key != ys[split].key { break }
+                if !xs[split].value.same(ys[split].value) { return false }
+                split += 1
+            }
+            if split == xs.len() { return true }
+            let rem = xs.len() - split
+            if rem > 16 {
+                let index: Map<str, u64> = Map.new()
+                for i in split..ys.len() { index.insert(ys[i].key.clone(), i) }
+                for i in split..xs.len() {
+                    let .Some(at) = (try index.get(xs[i].key)).ok() else { return false }
+                    if !xs[i].value.same(ys[at].value) { return false }
+                }
+                return true
+            }
+            for i in split..xs.len() {
+                let matched = for j in split..ys.len() {
+                    if ys[j].key == xs[i].key {
+                        if !xs[i].value.same(ys[j].value) { return false }
+                        break true
+                    }
+                } else { false }
+                if !matched { return false }
             }
             true
         },
+    }
+}
+
+priv fn is_empty_pruned(v: Value) -> bool {
+    let .Object(members) = v else { return false }
+    for m in members {
+        if !is_empty_pruned(m.value) { return false }
+    }
+    true
+}
+
+/// Equality ignoring empty tables, without cloning the document.
+pub fn Value.same_pruned(a: Value, b: Value) -> bool {
+    match a {
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !xs[i].same_pruned(ys[i]) { return false }
+            }
+            true
+        },
+        .Object(xs) => {
+            let .Object(ys) = b else { return false }
+            let i: u64 = 0
+            let j: u64 = 0
+            let ordered = true
+            loop {
+                while i < xs.len() && is_empty_pruned(xs[i].value) { i += 1 }
+                while j < ys.len() && is_empty_pruned(ys[j].value) { j += 1 }
+                if i == xs.len() && j == ys.len() { break }
+                if i == xs.len() || j == ys.len() { return false }
+                if xs[i].key != ys[j].key { ordered = false; break }
+                if !xs[i].value.same_pruned(ys[j].value) { return false }
+                i += 1
+                j += 1
+            }
+            if ordered { return true }
+            let index: Map<str, u64> = Map.new()
+            let y_count: u64 = 0
+            for k in j..ys.len() {
+                if is_empty_pruned(ys[k].value) { continue }
+                index.insert(ys[k].key.clone(), k)
+                y_count += 1
+            }
+            let x_count: u64 = 0
+            for k in i..xs.len() {
+                if is_empty_pruned(xs[k].value) { continue }
+                x_count += 1
+                let .Some(at) = (try index.get(xs[k].key)).ok() else { return false }
+                if !xs[k].value.same_pruned(ys[at].value) { return false }
+            }
+            x_count == y_count
+        },
+        _ => a.same(b),
     }
 }
 
