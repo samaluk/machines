@@ -17,7 +17,7 @@ import pathlib
 import sys
 
 from differences import adjust
-from harness import PLATFORM, execute
+from harness import PLATFORM, execute, take_turn
 from scenarios import SCENARIOS
 
 parser = argparse.ArgumentParser()
@@ -28,6 +28,7 @@ parser.add_argument("-k", default="")
 options = parser.parse_args()
 golden = pathlib.Path(__file__).parent / "golden" / f"{PLATFORM}.json.gz"
 selected = {name: run for name, run in SCENARIOS.items() if options.k in name}
+turn = take_turn()
 
 
 def show(value):

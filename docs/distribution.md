@@ -92,7 +92,8 @@ python3 scripts/quickstart.py dist/machines-darwin-arm64
 ```
 
 The scenarios use the fixed directory `/tmp/machines-contract`, because recorded
-hashes include paths. A run refuses to start while that directory exists.
+hashes include paths. Runs from any checkout take turns, and a run refuses to
+start if a killed one left that directory behind.
 
 `tests/mise_upgrade.py` serves both archives from a local stand-in for the
 GitHub API, with an isolated mise home. All of these stub external programs.

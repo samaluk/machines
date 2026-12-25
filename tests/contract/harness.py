@@ -5,6 +5,7 @@ between executables. External programs are stubs on a private PATH that log thei
 """
 
 import base64
+import fcntl
 import hashlib
 import http.server
 import json
@@ -22,6 +23,7 @@ import threading
 import time
 
 ROOT = pathlib.Path(os.path.realpath("/tmp")) / "machines-contract"
+LOCK = ROOT.with_suffix(".lock")
 PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
 VERSION = re.compile(r"machines v\d+\.\d+\.\d+")
 # New files take their mode from this, whatever the caller's setting is.
@@ -33,6 +35,20 @@ def dump(value):
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
+def take_turn():
+    """Wait until no other run uses ROOT. The system frees the lock if its holder is killed."""
+    # Linux refuses to open another user's file in /tmp for creation, so only create it when missing.
+    if not LOCK.exists():
+        LOCK.touch(mode=0o644)
+    lock = LOCK.open()
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Waiting for another contract run to finish.", file=sys.stderr, flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
 class Case:
     def __init__(self, binary):
         self.binary = str(binary)
@@ -40,7 +56,7 @@ class Case:
         try:
             ROOT.mkdir(mode=0o755)
         except FileExistsError:
-            sys.exit(f"{ROOT} exists. Wait for the other run to finish, or remove it if a run was killed.")
+            sys.exit(f"{ROOT} exists. If no contract run is using it, a killed run left it: remove it.")
         self.home = ROOT / "home"
         self.bin = ROOT / "bin"
         self.home.mkdir(parents=True)
