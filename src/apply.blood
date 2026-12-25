@@ -69,6 +69,7 @@ pub fn run(installation: registry.Installation, only: Vec<str>, review: Option<V
         let current = try { fingerprint(files.report())? } catch { e => fail .Refusal(e.message.clone()) }
         if current != expected { fail .Refusal("The planned changes differ from the reviewed plan; review a new plan.") }
     }
+    if files.changes.len() == 0 { return files }
     for c in files.changes { host.write_atomic(c.path, c.after, c.before)? }
     let again = compute(installation, only)?
     if again.changes.len() > 0 {

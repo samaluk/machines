@@ -19,16 +19,21 @@ priv struct TomlRow {
     kind: TomlKind
     start: u64
     end: u64
-    /// The header's own path, or the path of the table that holds this row.
-    table: Vec<str>
+    /// Index into `TomlScan.tables` for the header's own path, or the table that holds this row.
+    table: u64
     /// Whether that table is an element of an array of tables.
     array: bool
-    path: Vec<str> = []
+    key: Vec<str> = []
     indent: str = ""
     value_start: u64 = 0
     value_end: u64 = 0
     inline: bool = false
     blank: bool = false
+}
+
+priv struct TomlScan {
+    rows: Vec<TomlRow>
+    tables: Vec<Vec<str>>
 }
 
 priv fn same_path(a: [str], b: [str]) -> bool { a.len() == b.len() && within(a, b) }
@@ -38,6 +43,45 @@ priv fn within(path: [str], prefix: [str]) -> bool {
     if prefix.len() > path.len() { return false }
     for i in 0..prefix.len() {
         if path[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn row_path_len(tables: Vec<Vec<str>>, row: TomlRow) -> u64 { tables[row.table].len() + row.key.len() }
+
+priv fn row_same_path(tables: Vec<Vec<str>>, row: TomlRow, path: [str]) -> bool {
+    let t = tables[row.table]
+    if t.len() + row.key.len() != path.len() { return false }
+    for i in 0..t.len() {
+        if t[i] != path[i] { return false }
+    }
+    for i in 0..row.key.len() {
+        if row.key[i] != path[t.len() + i] { return false }
+    }
+    true
+}
+
+/// Whether `path` is at or below `row`'s full path.
+priv fn path_within_row(path: [str], tables: Vec<Vec<str>>, row: TomlRow) -> bool {
+    let t = tables[row.table]
+    let rlen = t.len() + row.key.len()
+    if rlen > path.len() { return false }
+    for i in 0..t.len() {
+        if path[i] != t[i] { return false }
+    }
+    for i in 0..row.key.len() {
+        if path[t.len() + i] != row.key[i] { return false }
+    }
+    true
+}
+
+/// Whether `row`'s full path is at or below `prefix`.
+priv fn row_within_path(tables: Vec<Vec<str>>, row: TomlRow, prefix: [str]) -> bool {
+    let t = tables[row.table]
+    if prefix.len() > t.len() + row.key.len() { return false }
+    for i in 0..prefix.len() {
+        let part = if i < t.len() { t[i] } else { row.key[i - t.len()] }
+        if part != prefix[i] { return false }
     }
     true
 }
@@ -142,9 +186,17 @@ priv fn toml_key(s: str, mut at: u64) -> Vec<str> fails { exit.Failure } {
         toml_spaces(s, mut at)
         let start = at
         if at_byte(s, at, '"') || at_byte(s, at, '\'') {
+            let quote = s.byte(at)
             toml_string(s, mut at)?
-            let decoded = parse_toml("k = ${s[start..at]}")?
-            parts.push(decoded.str_at("k") ?? "")
+            let slice: str = s[start..at]
+            let simple = slice.len() >= 2 && !(slice.len() >= 6 && slice.byte(1) == quote && slice.byte(2) == quote)
+                && (quote == '\'' || !slice.contains("\\"))
+            if simple {
+                parts.push(cut(s, start + 1, at - 1))
+            } else {
+                let decoded = parse_toml("k = $slice")?
+                parts.push(decoded.str_at("k") ?? "")
+            }
         } else {
             while at < s.len() && is_bare_key(s.byte(at)) { at += 1 }
             if at == start { fail .Refusal(TOML_LAYOUT.clone()) }
@@ -194,30 +246,33 @@ priv fn toml_value(s: str, mut at: u64, nested: bool) -> bool fails { exit.Failu
     false
 }
 
-priv fn toml_rows(s: str) -> Vec<TomlRow> fails { exit.Failure } {
+priv fn toml_rows(s: str) -> TomlScan fails { exit.Failure } {
     let rows: Vec<TomlRow> = []
-    let table: Vec<str> = []
+    let tables: Vec<Vec<str>> = [[]]
+    let table: u64 = 0
     let array = false
     let at: u64 = 0
     while at < s.len() {
         let start = at
         toml_spaces(s, mut at)
-        let indent = cut(s, start, at)
+        let indent_end = at
         if toml_line_done(s, at) || at_byte(s, at, '#') {
             let blank = !at_byte(s, at, '#')
             toml_line_end(s, mut at)?
-            rows.push(TomlRow { kind: .Trivia, start, end: at, table: table.clone(), array, blank })
+            rows.push(TomlRow { kind: .Trivia, start, end: at, table, array, blank })
         } else if at_byte(s, at, '[') {
             array = at_byte(s, at + 1, '[')
             let width: u64 = if array { 2 } else { 1 }
             at += width
-            table = toml_key(s, mut at)?
+            let header = toml_key(s, mut at)?
             for i in 0..width {
                 if !at_byte(s, at + i, ']') { fail .Refusal(TOML_LAYOUT.clone()) }
             }
             at += width
             toml_line_end(s, mut at)?
-            rows.push(TomlRow { kind: .Header, start, end: at, table: table.clone(), array })
+            table = tables.len()
+            tables.push(move header)
+            rows.push(TomlRow { kind: .Header, start, end: at, table, array })
         } else {
             let key = toml_key(s, mut at)?
             if !at_byte(s, at, '=') { fail .Refusal(TOML_LAYOUT.clone()) }
@@ -227,12 +282,11 @@ priv fn toml_rows(s: str) -> Vec<TomlRow> fails { exit.Failure } {
             let inline = toml_value(s, mut at, false)?
             let value_end = at
             toml_line_end(s, mut at)?
-            let path = table.clone()
-            path.append_move(move key)
-            rows.push(TomlRow { kind: .Assignment, start, end: at, table: table.clone(), array, path, indent, value_start, value_end, inline })
+            let indent = if indent_end > start { cut(s, start, indent_end) } else { "" }
+            rows.push(TomlRow { kind: .Assignment, start, end: at, table, array, key, indent, value_start, value_end, inline })
         }
     }
-    rows
+    TomlScan { rows, tables }
 }
 
 priv fn toml_basic(s: str) -> str {
@@ -327,21 +381,23 @@ priv fn trim_final_lines(s: str) -> str {
 priv fn toml_set(s: str, path: [str], value: Value) -> str fails { exit.Failure } {
     if path.len() == 0 { fail .Refusal("A TOML key path cannot be empty.") }
     let literal = toml_literal(value)?
-    let rows = toml_rows(s)?
+    let scan = toml_rows(s)?
+    let rows = scan.rows
+    let tables = scan.tables
     let existing: Option<u64> = .None
     let shadowed = false
     let root_last: Option<u64> = .None
     for i in 0..rows.len() {
         if rows[i].kind is .Trivia { continue }
-        if rows[i].array && within(path, rows[i].table) {
+        if rows[i].array && within(path, tables[rows[i].table]) {
             fail .Refusal("${join_path(path)} is inside an array of tables; edit this file manually.")
         }
         if !(rows[i].kind is .Assignment) { continue }
-        if same_path(rows[i].path, path) {
+        if row_same_path(tables, rows[i], path) {
             if existing is .Some(_) { fail .Refusal("${join_path(path)} is assigned more than once.") }
             existing = .Some(i)
-        } else if within(path, rows[i].path) { shadowed = true }
-        if rows[i].table.len() == 0 { root_last = .Some(i) }
+        } else if path_within_row(path, tables, rows[i]) { shadowed = true }
+        if tables[rows[i].table].len() == 0 { root_last = .Some(i) }
     }
     if existing is .Some(i) {
         if rows[i].inline { fail .Refusal("${join_path(path)} is an inline table; edit this file manually.") }
@@ -366,19 +422,19 @@ priv fn toml_set(s: str, path: [str], value: Value) -> str fails { exit.Failure 
     }
     let leaf: [str] = path[parent.len()..]
     for i in 0..rows.len() {
-        if !(rows[i].kind is .Header) || rows[i].array || !same_path(rows[i].table, parent) { continue }
+        if !(rows[i].kind is .Header) || rows[i].array || !same_path(tables[rows[i].table], parent) { continue }
         let last = section_last(rows, i)
         return insert_after(s, rows[last], eol, "${rows[last].indent}${toml_path(leaf)} = $literal$eol")
     }
     // Dotted keys already define the parent inside some table: add another beside them.
     let dotted: Option<u64> = .None
     for i in 0..rows.len() {
-        if rows[i].kind is .Assignment && rows[i].table.len() < parent.len() && within(rows[i].path, parent) && !rows[i].array {
+        if rows[i].kind is .Assignment && tables[rows[i].table].len() < parent.len() && row_within_path(tables, rows[i], parent) && !rows[i].array {
             dotted = .Some(i)
         }
     }
     if dotted is .Some(i) {
-        let below: [str] = path[rows[i].table.len()..]
+        let below: [str] = path[tables[rows[i].table].len()..]
         return insert_after(s, rows[i], eol, "${rows[i].indent}${toml_path(below)} = $literal$eol")
     }
     // A new table: before its first subtable, else after its closest relative, else at the end.
@@ -387,9 +443,10 @@ priv fn toml_set(s: str, path: [str], value: Value) -> str fails { exit.Failure 
     let best_shared: u64 = 0
     for i in 0..rows.len() {
         if !(rows[i].kind is .Header) { continue }
-        if within(rows[i].table, parent) { return splice(s, rows[i].start, rows[i].start, "$block$eol") }
+        let ht = tables[rows[i].table]
+        if within(ht, parent) { return splice(s, rows[i].start, rows[i].start, "$block$eol") }
         let shared: u64 = 0
-        while shared + 1 < parent.len() && shared < rows[i].table.len() && rows[i].table[shared] == parent[shared] { shared += 1 }
+        while shared + 1 < parent.len() && shared < ht.len() && ht[shared] == parent[shared] { shared += 1 }
         if shared > 0 && shared >= best_shared {
             best = .Some(i)
             best_shared = shared
@@ -401,20 +458,22 @@ priv fn toml_set(s: str, path: [str], value: Value) -> str fails { exit.Failure 
 }
 
 priv fn toml_delete(s: str, path: [str]) -> str fails { exit.Failure } {
-    let rows = toml_rows(s)?
+    let scan = toml_rows(s)?
+    let rows = scan.rows
+    let tables = scan.tables
     let removals: Vec<(u64, u64)> = []
     for i in 0..rows.len() {
         match rows[i].kind {
             .Trivia => (),
             .Assignment => {
-                if within(rows[i].path, path) && !within(rows[i].table, path) && !rows[i].array {
+                if row_within_path(tables, rows[i], path) && !within(tables[rows[i].table], path) && !rows[i].array {
                     removals.push((rows[i].start, rows[i].end))
-                } else if rows[i].inline && within(path, rows[i].path) && rows[i].path.len() < path.len() {
+                } else if rows[i].inline && path_within_row(path, tables, rows[i]) && row_path_len(tables, rows[i]) < path.len() {
                     fail .Refusal("${join_path(path)} is inside an inline table; edit this file manually.")
                 }
             },
             .Header => {
-                if !within(rows[i].table, path) { continue }
+                if !within(tables[rows[i].table], path) { continue }
                 if rows[i].array { fail .Refusal("${join_path(path)} is an array of tables; edit this file manually.") }
                 // Comments after the last assignment may introduce the next table and are kept.
                 let last = section_last(rows, i)
@@ -439,11 +498,11 @@ priv fn toml_delete(s: str, path: [str]) -> str fails { exit.Failure } {
     result
 }
 
-/// Apply edits to TOML text; unchanged values leave the text byte-identical.
-pub fn edit_toml(source: str, edits: Vec<Edit>) -> str fails { exit.Failure } {
-    let current = parse_toml(source)?
-    let expected = current.clone()
-    let result = source.clone()
+/// Apply edits to TOML text using an already-parsed document; unchanged values leave the text byte-identical.
+pub fn edit_toml_with(source: str, move current: Value, edits: Vec<Edit>) -> str fails { exit.Failure } {
+    let changed = false
+    let expected = move current
+    let result = ""
     for edit in edits {
         let path: Vec<str> = []
         for seg in edit.path {
@@ -451,20 +510,34 @@ pub fn edit_toml(source: str, edits: Vec<Edit>) -> str fails { exit.Failure } {
         }
         match edit.value {
             .Some(value) => {
-                if current.at(edit.path) is .Some(v) && v.same(value) { continue }
+                if expected.at(edit.path) is .Some(v) && v.same(value) { continue }
+                if !changed {
+                    result = source.clone()
+                    changed = true
+                }
                 result = toml_set(result, path, value)?
                 expected = put(move expected, edit.path, value)
             },
             .None => {
-                if current.at(edit.path) is .None { continue }
+                if expected.at(edit.path) is .None { continue }
+                if !changed {
+                    result = source.clone()
+                    changed = true
+                }
                 result = toml_delete(result, path)?
                 expected = without(move expected, edit.path)
             },
         }
-        current = parse_toml(result)?
     }
-    if !pruned(current).same(pruned(expected)) {
+    if !changed { return source.clone() }
+    let after = parse_toml(result)?
+    if !after.same_pruned(expected) {
         fail .Refusal("A TOML edit would change unowned content; edit this file manually.")
     }
     result
+}
+
+/// Apply edits to TOML text; unchanged values leave the text byte-identical.
+pub fn edit_toml(source: str, edits: Vec<Edit>) -> str fails { exit.Failure } {
+    edit_toml_with(source, parse_toml(source)?, edits)?
 }

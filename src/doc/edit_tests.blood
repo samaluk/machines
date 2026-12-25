@@ -196,3 +196,38 @@ test "names are ASCII and integers survive other JSON tools" {
     assert (try integer(.Float(1e300), "")) is .Err(_)
     assert (try integer(.Float(0.5), "")) is .Err(_)
 }
+
+test "quoted and escaped keys survive fast-path TOML and JSON edits" {
+    let toml_src = "[projects.\"/a\\\"b\"]\ntrust_level = \"old\"\n\n[projects.'c\\d']\ntrust_level = \"keep\"\n"
+    let toml_out = edit_toml(toml_src, [set(["projects", "/a\"b", "trust_level"], text("new")), set(["projects", "c\\d", "extra"], .Bool(true))])?
+    assert toml_out == "[projects.\"/a\\\"b\"]\ntrust_level = \"new\"\n\n[projects.'c\\d']\ntrust_level = \"keep\"\nextra = true\n"
+
+    let json_src = "{\n  \"a\\\"b\": 1,\n  \"c\\\\d\": 2,\n  \"k1\": 1,\n  \"k2\": 2,\n  \"k3\": 3,\n  \"k4\": 4,\n  \"k5\": 5,\n  \"k6\": 6,\n  \"k7\": 7,\n  \"k8\": 8,\n  \"k9\": 9\n}\n"
+    let json_out = edit_json(json_src, [set(["a\"b"], .Int(10)), delete(["c\\d"]), set(["k9"], .Int(90))])?
+    assert parse_json(json_out)?.same_pruned(parse_json("{\"a\\\"b\":10,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":90}")?)
+    assert edit_json("{\n}\n", [set(["x"], .Int(1))])? == "{\n  \"x\": 1\n}\n"
+    assert edit_json("{\n  \"plugins\": []}", [set(["plugins"], texts(["p"]))])? == "{\n  \"plugins\": [\n    \"p\"\n  ]}"
+}
+
+test "same_pruned handles out-of-order large objects and empty tables" {
+    let a_members: Vec<Member> = []
+    let b_members: Vec<Member> = []
+    for i in 0..20u64 {
+        a_members.push(member("k$i", .Int(i.to_i64())))
+        b_members.push(member("k${19 - i}", .Int((19 - i).to_i64())))
+    }
+    a_members.push(member("empty", .Object([member("nested", .Object([]))])))
+    let a: Value = .Object(a_members)
+    let b: Value = .Object(b_members)
+    assert a.same_pruned(b)
+    assert !a.same(b)
+
+    let deep_a: Value = .Int(1)
+    let deep_b: Value = .Int(1)
+    for _ in 0..25u64 {
+        deep_a = .Object([member("child", move deep_a), member("x", .Int(1)), member("y", .Int(2))])
+        deep_b = .Object([member("child", move deep_b), member("y", .Int(2)), member("x", .Int(1))])
+    }
+    assert deep_a.same(deep_b)
+    assert deep_a.same_pruned(deep_b)
+}

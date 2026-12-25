@@ -131,7 +131,7 @@ priv fn propose_opencode(t: Target, context: harness.Context, mut files: plan.Fi
     }
     if t.retire { edits.push(doc.delete(["provider", t.provider.clone()])) }
     let reason = if t.retire { "pinned plugins entry and legacy provider block" } else { "plugins entry for the pinned discovery package" }
-    files.propose(NAME, path, doc.edit_json(raw, edits)?, reason)?
+    files.propose(NAME, path, doc.edit_json_with(raw, move document, edits)?, reason)?
 }
 
 @derive(Copy)
@@ -163,7 +163,7 @@ priv fn propose_pi(t: Target, context: harness.Context, mut files: plan.Files) n
     if !(document is .Object(_)) || document.has("apiKey") || document.has("baseUrl") {
         fail refuse("${t.home} must get the gateway URL and key from its launcher environment.")
     }
-    let after = doc.edit_json(raw, [
+    let after = doc.edit_json_with(raw, move document, [
         doc.set(["providerId"], doc.text(t.provider)),
         doc.set(["api"], doc.text("openai-responses")),
     ])?
@@ -199,7 +199,7 @@ priv fn retire_pi_models(t: Target, path: str, mut files: plan.Files) needs { st
     else {
         for key in LEGACY { edits.push(doc.delete(["providers", t.provider.clone(), key.clone()])) }
     }
-    files.propose(NAME, path, doc.edit_json(raw, edits)?, "legacy Pi static models and transport keys")?
+    files.propose(NAME, path, doc.edit_json_with(raw, move document, edits)?, "legacy Pi static models and transport keys")?
 }
 
 pub fn propose(options: Options, context: harness.Context, mut files: plan.Files) needs { std.sys.Fs } fails { exit.Failure } {

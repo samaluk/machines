@@ -99,7 +99,7 @@ priv fn patch_catalog(text: str, models: Vec<ModelPolicy>) -> Patched fails { ex
             edits.push(doc.Edit { path, value: .Some(.Int(n)) })
         }
     }
-    Patched { text: doc.edit_json(text, edits)?, slugs }
+    Patched { text: doc.edit_json_with(text, move catalog, edits)?, slugs }
 }
 
 /// `max_context_window`, else `context_window`, when it is an integer.
