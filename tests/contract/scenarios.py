@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 
-from harness import PLATFORM, ROOT, dump
+from harness import PLATFORM, dump
 
 SCENARIOS = {}
 
@@ -722,7 +722,7 @@ models = {{ "{ROUTE}" = {{ context_window = 500000 }} }}
 
 
 def fake_codex(c, **settings):
-    c.write(c.bin / "codex", FAKE_CODEX % (ROOT, ROOT), 0o755)
+    c.write(c.bin / "codex", FAKE_CODEX % (c.root, c.root), 0o755)
     c.write(c.bin / "codex.json", {"version": "0.171.0", **settings})
 
 
@@ -784,7 +784,7 @@ def codex_descriptor_refusals(c):
 @scenario
 def codex_descriptor_interrupted(c):
     descriptor_files(c, hang=True)
-    log = ROOT / "log"
+    log = c.root / "log"
     c.interrupt("run", "codex", "catalog-generate", "--yes", after=5.0, ready=lambda: log.exists() and "codex exec\n" in log.read_text())
 
 
@@ -839,7 +839,7 @@ def discovery_projection(c):
 @scenario
 def discovery_pi_install(c):
     c.config(DISCOVERY)
-    c.write("launch", f'#!/bin/sh\necho "launch $* $PI_CODING_AGENT_DIR $CI $PWD" >> {ROOT}/log\n[ -f "$HOME/ok" ] && printf \'{{"packages":["npm:@example/pi@0.1.0"]}}\' > "$PI_CODING_AGENT_DIR/settings.json"\nexit 0\n', 0o755)
+    c.write("launch", f'#!/bin/sh\necho "launch $* $PI_CODING_AGENT_DIR $CI $PWD" >> {c.root}/log\n[ -f "$HOME/ok" ] && printf \'{{"packages":["npm:@example/pi@0.1.0"]}}\' > "$PI_CODING_AGENT_DIR/settings.json"\nexit 0\n', 0o755)
     c.run("run", "cliproxyapi-discovery", "pi-install", "--yes")
     c.run("run", "cliproxyapi-discovery", "pi-install", "--target", "studio/pi")
     c.run("run", "cliproxyapi-discovery", "pi-install", "--target", "studio/pi", "--yes")
@@ -880,7 +880,7 @@ def native_operations(c):
 def codex_features_preview(c):
     policy = c.write("policy.toml", "[features]\nzeta = true\nalpha = false\na_b = true\na1 = true\ngone = true\nmissing = true\n")
     table = "alpha                stable             true\nzeta                 under development  false\na_b                  experimental       true\na1                   stable             true\ngone                 removed            false\n"
-    c.write(c.bin / "codex", f'#!/bin/sh\necho "$CODEX_HOME $PWD $*" >> {ROOT}/log\n[ -f "$CODEX_HOME/out" ] && cat "$CODEX_HOME/out" && exit 0\nprintf "%s" "{table}"\n', 0o755)
+    c.write(c.bin / "codex", f'#!/bin/sh\necho "$CODEX_HOME $PWD $*" >> {c.root}/log\n[ -f "$CODEX_HOME/out" ] && cat "$CODEX_HOME/out" && exit 0\nprintf "%s" "{table}"\n', 0o755)
     c.write("one/config.toml", "[features]\nzeta = true\nalpha = true\na_b = true\n")
     c.write("two/config.toml", "[features]\nalpha = 1\n")
     c.write("three/config.toml", "features = 1\n")
@@ -913,10 +913,10 @@ def unit_path():
 
 
 def supervisor(c, active):
-    c.stub("launchctl", f'case "$1" in print) [ -f {ROOT}/active ];; bootstrap|kickstart) touch {ROOT}/active;; esac')
-    c.stub("systemctl", f'case "$2" in is-active) [ -f {ROOT}/active ];; enable|restart) touch {ROOT}/active;; esac')
+    c.stub("launchctl", f'case "$1" in print) [ -f {c.root}/active ];; bootstrap|kickstart) touch {c.root}/active;; esac')
+    c.stub("systemctl", f'case "$2" in is-active) [ -f {c.root}/active ];; enable|restart) touch {c.root}/active;; esac')
     if active:
-        (ROOT / "active").write_text("")
+        (c.root / "active").write_text("")
 
 
 def opencode_server(c, sessions=None, version="1.2.3", pid=4242, registered=4242):
@@ -963,7 +963,7 @@ def opencode_service_lifecycle(c):
     opencode_server(c)
     c.run("run", "opencode-service", "restart-idle", "--target", "test/opencode", "--yes")
     c.run("run", "opencode-service", "load", "--target", "test/opencode", "--yes")
-    (ROOT / "active").write_text("")
+    (c.root / "active").write_text("")
     c.run("run", "opencode-service", "load", "--target", "test/opencode", "--yes")
 
 
@@ -1066,6 +1066,7 @@ def status_without_native_answers(c):
 
 @scenario
 def status_with_a_noisy_peer(c):
+    c.reserve_port(61380)
     c.config(STATUS % (PLATFORM, "linux" if PLATFORM == "darwin" else "darwin"))
     status_stubs(c)
     # Endless output makes the peer unknown rather than filling memory.
@@ -1075,6 +1076,7 @@ def status_with_a_noisy_peer(c):
 
 @scenario
 def status_paths_outside_ascii(c):
+    c.reserve_port(61380)
     c.mkdir("grüße 😀")
     c.config((STATUS % (PLATFORM, "linux" if PLATFORM == "darwin" else "darwin")).replace('directory = "."', 'directory = "~/grüße 😀"').replace("apply setup", "größe"))
     status_stubs(c)
@@ -1114,7 +1116,7 @@ def status_from_modules(c):
 
 
 def git(cwd, *args):
-    environment = {"PATH": "/usr/bin:/bin", "HOME": str(ROOT), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    environment = {"PATH": "/usr/bin:/bin", "HOME": str(cwd.parent), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=environment)
 
 
@@ -1212,7 +1214,7 @@ def project_inventories(c):
 
 def t3_server(c, projects, instances, providers, protocol=2, outcome="ok"):
     c.write(".t3/userdata/server-runtime.json", {"origin": "http://127.0.0.1:61390"})
-    c.write(".t3/bin/t3", f'#!/bin/sh\nprintf "%s\\n" "t3 $*" >> {ROOT}/log\n[ "$3" = issue ] && printf \'{{"sessionId":"fixture-id","token":"fixture-token"}}\'\nexit 0\n', 0o755)
+    c.write(".t3/bin/t3", f'#!/bin/sh\nprintf "%s\\n" "t3 $*" >> {c.root}/log\n[ "$3" = issue ] && printf \'{{"sessionId":"fixture-id","token":"fixture-token"}}\'\nexit 0\n', 0o755)
 
     def respond(method, path, headers):
         if path == "/.well-known/t3/environment":

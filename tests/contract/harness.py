@@ -29,6 +29,17 @@ VERSION = re.compile(r"machines v\d+\.\d+\.\d+")
 # New files take their mode from this, whatever the caller's setting is.
 os.umask(0o022)
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{3})?Z")
+_PORT_LOCKS = {}
+_PORT_LOCKS_GUARD = threading.Lock()
+
+
+def _port_lock(port):
+    with _PORT_LOCKS_GUARD:
+        lock = _PORT_LOCKS.get(port)
+        if lock is None:
+            lock = threading.RLock()
+            _PORT_LOCKS[port] = lock
+        return lock
 
 
 def dump(value):
@@ -50,15 +61,16 @@ def take_turn():
 
 
 class Case:
-    def __init__(self, binary):
+    def __init__(self, binary, root=ROOT):
         self.binary = str(binary)
-        # Contents and hashes embed this path, so it is fixed. Claim it rather than delete what is there.
+        self.root = pathlib.Path(root)
+        # Claim the directory rather than deleting what is there, so no concurrent run is clobbered.
         try:
-            ROOT.mkdir(mode=0o755)
+            self.root.mkdir(mode=0o755)
         except FileExistsError:
-            sys.exit(f"{ROOT} exists. If no contract run is using it, a killed run left it: remove it.")
-        self.home = ROOT / "home"
-        self.bin = ROOT / "bin"
+            sys.exit(f"{self.root} exists. If no contract run is using it, a killed run left it: remove it.")
+        self.home = self.root / "home"
+        self.bin = self.root / "bin"
         self.home.mkdir(parents=True)
         self.bin.mkdir()
         self.steps = []
@@ -87,19 +99,19 @@ class Case:
 
     def stub(self, name, body="", log=True):
         """An executable on PATH that logs its arguments and then runs `body`."""
-        line = f'printf "%s\\n" "{name} $*" >> "{ROOT}/log"\n' if log else ""
+        line = f'printf "%s\\n" "{name} $*" >> "{self.root}/log"\n' if log else ""
         return self.write(self.bin / name, f"#!/bin/sh\n{line}{body}\n", 0o755)
 
     def run(self, *args, env=None, cwd=None, expect_time=False, timeout=60):
         base = {
             "HOME": str(self.home),
             "PATH": f"{self.bin}:/usr/bin:/bin",
-            "TMPDIR": str(ROOT / "tmp"),
+            "TMPDIR": str(self.root / "tmp"),
             "NO_COLOR": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        (self.root / "tmp").mkdir(exist_ok=True)
         base.update(env or {})
         base = {key: value for key, value in base.items() if value is not None}
         result = subprocess.run(
@@ -122,8 +134,8 @@ class Case:
 
     def interrupt(self, *args, number=signal.SIGINT, after=1.5, ready=None):
         """Signal a running command and record how it ends."""
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(ROOT / "tmp")}
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(self.root / "tmp")}
+        (self.root / "tmp").mkdir(exist_ok=True)
         args = [str(a) for a in args]
         child = subprocess.Popen([self.binary, *args], cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if ready is not None:
@@ -138,7 +150,7 @@ class Case:
 
     def snapshot(self):
         found = {}
-        for base, label in ((self.home, "home"), (ROOT / "log", "log"), (ROOT / "tmp", "tmp")):
+        for base, label in ((self.home, "home"), (self.root / "log", "log"), (self.root / "tmp", "tmp")):
             paths = [base] if base.is_file() else sorted(base.rglob("*")) if base.exists() else []
             for path in paths:
                 relative = f"{label}/{path.relative_to(base)}" if path != base else label
@@ -158,7 +170,13 @@ class Case:
                         found[relative] = ["file", mode, hashlib.sha256(data).hexdigest()]
         return found
 
+    def reserve_port(self, port):
+        lock = _port_lock(port)
+        lock.acquire()
+        self.cleanups.append(lock.release)
+
     def serve(self, port, respond, websocket=None):
+        self.reserve_port(port)
         server = Server(port, respond, websocket)
         self.cleanups.append(server.close)
         return server
@@ -166,10 +184,10 @@ class Case:
     def close(self):
         for cleanup in reversed(self.cleanups):
             cleanup()
-        for path in ROOT.rglob("*"):
+        for path in self.root.rglob("*"):
             if path.is_dir() and not path.is_symlink():
                 path.chmod(0o700)
-        shutil.rmtree(ROOT, ignore_errors=True)
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 class Server:
@@ -263,24 +281,25 @@ class Frames:
         self.writer.flush()
 
 
-def normalize(value):
+def normalize(value, root=ROOT):
     """Hide what legitimately differs between machines and moments."""
     if isinstance(value, dict):
-        return {normalize(key): normalize(item) for key, item in value.items()}
+        return {normalize(key, root): normalize(item, root) for key, item in value.items()}
     if isinstance(value, list):
-        return [normalize(item) for item in value]
+        return [normalize(item, root) for item in value]
     if not isinstance(value, str):
         return value
-    text = TIME.sub(lambda found: "<NOW>" if found[1] else "<TIME>", value)
+    text = value.replace(str(root), str(ROOT)) if root != ROOT else value
+    text = TIME.sub(lambda found: "<NOW>" if found[1] else "<TIME>", text)
     text = VERSION.sub("machines <VERSION>", text)
     text = text.replace(f"gui/{os.getuid()}", "gui/<UID>").replace(socket.gethostname(), "<HOSTNAME>")
     return text
 
 
-def execute(binary, scenario):
-    case = Case(binary)
+def execute(binary, scenario, root=ROOT):
+    case = Case(binary, root=root)
     try:
         scenario(case)
-        return normalize(case.steps)
+        return normalize(case.steps, root=case.root)
     finally:
         case.close()
