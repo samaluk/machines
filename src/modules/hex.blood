@@ -65,6 +65,17 @@ priv fn resolve(options: Options, context: harness.Context) -> Resolved fails { 
     Resolved { executable, unit, endpoint: opencode.Endpoint { state_home, port: options.service.port } }
 }
 
+priv fn settings_with(executable: str, args: [str], input: Option<str>, signal: Option<i32>) -> str needs { host.Proc } fails { exit.Failure } {
+    let argv: Vec<str> = [executable.clone(), "settings"]
+    for a in args { argv.push(a.clone()) }
+    argv.push("--json")
+    let result = try { host.capture_signal(host.Command { argv, input: input.clone(), limit: 1048576 }, signal)? } catch {
+        _ => fail refuse("the settings CLI did not complete."),
+    }
+    if result.code != 0 { fail refuse("the settings CLI rejected the command.") }
+    result.stdout
+}
+
 priv fn settings(executable: str, args: [str], input: Option<str>) -> str needs { host.Os } fails { exit.Failure } {
     let argv: Vec<str> = [executable.clone(), "settings"]
     for a in args { argv.push(a.clone()) }
@@ -97,8 +108,7 @@ priv fn Mode.model(m: Mode) -> Option<str> {
     if m.value.get("post_processing") is .Some(p) { p.str_at("model") } else { .None }
 }
 
-priv fn read_mode(executable: str) -> Mode needs { host.Os } fails { exit.Failure } {
-    let raw = settings(executable, ["get", KEY], .None)?
+priv fn decode_mode_checked(raw: str) -> Mode fails { exit.Failure } {
     let row = try { decode_mode(raw)? } catch { _ => fail refuse("the settings CLI returned an unexpected reply.") }
     let .Some(value) = row else { fail refuse("the Global-mode settings are unavailable or read-only.") }
     let processing: Option<doc.Value> = .None
@@ -107,6 +117,14 @@ priv fn read_mode(executable: str) -> Mode needs { host.Os } fails { exit.Failur
     let typed = found.get("model") is .Some(m) && (m is .Null || m is .Str(_))
     if !typed { fail refuse("the Global-mode model has an unexpected value type.") }
     Mode { value }
+}
+
+priv fn read_mode(executable: str) -> Mode needs { host.Os } fails { exit.Failure } {
+    decode_mode_checked(settings(executable, ["get", KEY], .None)?)?
+}
+
+priv fn read_mode_signal(executable: str, signal: Option<i32>) -> Mode needs { host.Proc } fails { exit.Failure } {
+    decode_mode_checked(settings_with(executable, ["get", KEY], .None, signal)?)?
 }
 
 priv fn require_offered(endpoint: opencode.Endpoint, model: str) needs { std.sys.Fs, host.Net } fails { exit.Failure } {
@@ -164,17 +182,17 @@ pub fn model_apply(options: Options, context: harness.Context) needs { host.Os, 
     host.print("Hex Global-mode model is aligned.")
 }
 
-priv fn aligned(options: Options, context: harness.Context) -> bool needs { host.Os, host.Net } fails { exit.Failure } {
+priv fn aligned(options: Options, context: harness.Context, signal: Option<i32>) -> bool needs { host.Proc, host.Net } fails { exit.Failure } {
     let r = resolve(options, context)?
     require_offered(r.endpoint, options.model)?
-    read_mode(r.executable)?.model() is .Some(m) && m == options.model
+    read_mode_signal(r.executable, signal)?.model() is .Some(m) && m == options.model
 }
 
-pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+pub fn status(options: Options, context: harness.Context, signal: Option<i32>) -> Vec<health.Check> needs { host.Proc, host.Net } {
     let name = "Hex · Global model"
     let action = "machines run hex model-plan"
     [try {
-        if aligned(options, context)? { health.good(name, "Global-mode model is present in the configured OpenCode catalog.") }
+        if aligned(options, context, signal)? { health.good(name, "Global-mode model is present in the configured OpenCode catalog.") }
         else {
             health.check(name, .Attention, "Declared model is in the catalog. Global-mode settings have drifted.", action, "Review the change, then apply it with the Hex settings operation.")
         }

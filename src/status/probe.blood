@@ -18,25 +18,31 @@ pub fn iso(t: std.time.Timestamp) -> str {
     "${text[..19]}.${milliseconds[1..]}Z"
 }
 
-priv fn observe(place: Place, argv: Vec<str>, timeout: u64) -> Option<str> needs { host.Os } {
+priv struct ProbeEnv {
+    signal: Option<i32>
+    base_env: Vec<(str, str)>
+}
+
+priv fn observe(place: Place, argv: Vec<str>, timeout: u64, env: ProbeEnv) -> Option<str> needs { host.Proc } {
     let command = host.Command {
         argv: argv.clone(),
         cwd: place.context.home.clone(),
         env: [("MISE_AUTO_INSTALL", .Some("0")), ("MISE_TASK_LOGS", .Some("0")), ("NO_COLOR", .Some("1"))],
+        base_env: .Some(env.base_env.clone()),
         timeout_ns: host.seconds(timeout),
     }
-    let .Some(result) = (try host.capture(command)).ok() else { return .None }
+    let .Some(result) = (try host.capture_signal(command, env.signal)).ok() else { return .None }
     if result.code == 0 { .Some(result.stdout) } else { .None }
 }
 
-priv fn mise(place: Place, args: [str]) -> Option<str> needs { host.Os } {
+priv fn mise(place: Place, args: [str], env: ProbeEnv) -> Option<str> needs { host.Proc } {
     let argv: Vec<str> = [place.mise.clone(), "-C", place.directory.clone()]
     for a in args { argv.push(a.clone()) }
-    observe(place, argv, 20)
+    observe(place, argv, 20, env)
 }
 
-priv fn mise_json(place: Place, args: [str]) -> Option<doc.Value> needs { host.Os } {
-    let .Some(text) = mise(place, args) else { return .None }
+priv fn mise_json(place: Place, args: [str], env: ProbeEnv) -> Option<doc.Value> needs { host.Proc } {
+    let .Some(text) = mise(place, args, env) else { return .None }
     (try doc.parse_json(text)).ok()
 }
 
@@ -73,24 +79,22 @@ priv fn find_version(s: str) -> Option<str> {
 
 priv fn unknown(name: str, detail: str, action: str, fix: str) -> health.Check { health.check(name, .Unknown, detail, action, fix) }
 
-priv fn check_versions(options: Options, place: Place, prefix: str, mut out: Snapshot) needs { host.Os } {
-    let own = observe(place, [place.mise.clone(), "--version"], 20) ?? ""
+priv fn apply_version(own: str, place: Place, mut out: Snapshot) {
     let command = shell_word(place.mise)
     if find_version(own) is .Some(v) { out.versions.push(("mise", v.clone())) }
     else { out.checks.push(unknown("mise", "Version unavailable", "$command --version", "Check the configured mise executable on this host.")) }
-    for tool in options.versions {
-        let reply = mise(place, ["exec", "--", tool.clone(), "--version"]) ?? ""
-        if find_version(reply) is .Some(v) { out.versions.push((tool.clone(), v.clone())) }
-        else {
-            out.checks.push(unknown(tool, "Version unavailable", "$prefix exec -- ${shell_word(tool)} --version",
-                "Check the selected tool and install it with `$prefix install` if it is missing."))
-        }
+}
+
+priv fn apply_tool_version(tool: str, reply: str, prefix: str, mut out: Snapshot) {
+    if find_version(reply) is .Some(v) { out.versions.push((tool.clone(), v.clone())) }
+    else {
+        out.checks.push(unknown(tool, "Version unavailable", "$prefix exec -- ${shell_word(tool)} --version",
+            "Check the selected tool and install it with `$prefix install` if it is missing."))
     }
 }
 
-priv fn check_applies(options: Options, place: Place, ground: Ground, mut out: Snapshot) needs { host.Os } {
+priv fn apply_applies(options: Options, history: doc.Value, ground: Ground, mut out: Snapshot) {
     let task = shell_word(options.apply_task)
-    let history = mise_json(place, ["tasks", "history", options.apply_task.clone(), "--json"]) ?? .Null
     try {
         let runs = decode_runs(history)?
         let check = apply_check(runs, ground, task, options.apply_minutes)?
@@ -106,48 +110,65 @@ priv fn check_applies(options: Options, place: Place, ground: Ground, mut out: S
     }
 }
 
-priv fn check_schedule(h: Host, place: Place, ground: Ground) -> Option<health.Check> needs { host.Os } {
+priv fn has_schedule(h: Host) -> bool { (h.os == "darwin" && h.launchd.len() > 0) || h.systemd.len() > 0 }
+
+priv fn check_schedule(h: Host, place: Place, ground: Ground, env: ProbeEnv) -> Option<health.Check> needs { host.Proc } {
     let prefix = ground.mise.clone()
     let launchd = h.os == "darwin" && h.launchd.len() > 0
     if !launchd && h.systemd.len() == 0 { return .None }
     if launchd {
         let uid = std.os.current_euid() ?? 0
-        if observe(place, ["launchctl", "print", "gui/$uid/${h.launchd}"], 20) is .Some(reply) {
+        if observe(place, ["launchctl", "print", "gui/$uid/${h.launchd}"], 20, env) is .Some(reply) {
             return .Some(launchd_check(reply, h.launchd, prefix))
         }
     } else {
         let query: Vec<str> = ["systemctl", "--user", "show", h.systemd.clone(), "-p", "ActiveState", "-p", "LoadState", "-p", "UnitFileState"]
-        if observe(place, query, 20) is .Some(reply) { return .Some(systemd_check(reply, h.systemd)) }
+        if observe(place, query, 20, env) is .Some(reply) { return .Some(systemd_check(reply, h.systemd)) }
     }
     .Some(unknown(if launchd { "LaunchAgent" } else { "Schedule" }, "Native scheduler status unavailable", "$prefix doctor",
         "Run `$prefix doctor` and check the scheduler service it reports."))
 }
 
-priv fn check_sources(options: Options, place: Place, ground: Ground, mut out: Snapshot) needs { host.Os } {
+priv fn apply_dot_status(options: Options, dots: doc.Value, ground: Ground, mut out: Snapshot) {
     let prefix = ground.mise.clone()
-    try { out.checks.append_move(dot_checks(mise_json(place, ["dot", "status", "--json"]) ?? .Null, ground, options)?) } catch {
+    try { out.checks.append_move(dot_checks(dots, ground, options)?) } catch {
         doc.Invalid { .. } => out.checks.push(unknown("Sync/dotfiles", "Native source state unavailable", "$prefix dot status", "Run `$prefix dot status` on this host to see the error.")),
     }
-    try { out.checks.push(tools_check(mise_json(place, ["ls", "--current", "--json"]) ?? .Null, prefix)?) } catch {
+}
+
+priv fn apply_tools(tools: doc.Value, ground: Ground, mut out: Snapshot) {
+    let prefix = ground.mise.clone()
+    try { out.checks.push(tools_check(tools, prefix)?) } catch {
         doc.Invalid { .. } => out.checks.push(unknown("Tools", "Installation state unavailable", "$prefix ls --current", "Run `$prefix ls --current` to see the error.")),
     }
 }
 
-priv fn check_disks(h: Host, place: Place, ground: Ground, mut out: Snapshot) needs { host.Os } {
-    for d in h.disks {
-        let path = place.context.expand(d.path)
-        if !host.exists(path) {
-            out.checks.push(health.check(d.label, .Attention, "${d.path} missing", "df -h", "Mount ${d.path} again."))
-            continue
-        }
-        try {
-            let u = parse_df(observe(place, ["df", "-kP", path], 20) ?? "", d.path)?
-            out.checks.push(disk_check(d, u, ground.mise))
-            out.disks.push(u)
-        } catch {
-            doc.Invalid { .. } => out.checks.push(unknown(d.label, "${d.path} inaccessible", "df -h", "Check `df -h ${d.path}` on this host.")),
-        }
+priv enum DiskOutcome {
+    Missing
+    Ok(Usage)
+    Inaccessible
+}
+
+priv fn probe_disk(d: Disk, place: Place, env: ProbeEnv) -> DiskOutcome needs { host.Proc } {
+    let path = place.context.expand(d.path)
+    if !host.exists(path) { return .Missing }
+    try { .Ok(parse_df(observe(place, ["df", "-kP", path], 20, env) ?? "", d.path)?) } catch {
+        doc.Invalid { .. } => .Inaccessible,
     }
+}
+
+priv fn apply_disk(d: Disk, outcome: DiskOutcome, ground: Ground, mut out: Snapshot) {
+    match outcome {
+        .Missing => out.checks.push(health.check(d.label, .Attention, "${d.path} missing", "df -h", "Mount ${d.path} again.")),
+        .Ok(u) => {
+            out.checks.push(disk_check(d, u, ground.mise))
+            out.disks.push(u.clone())
+        },
+        .Inaccessible => out.checks.push(unknown(d.label, "${d.path} inaccessible", "df -h", "Check `df -h ${d.path}` on this host.")),
+    }
+}
+
+priv fn check_mounts(h: Host, place: Place, mut out: Snapshot) needs { std.sys.Fs } {
     for m in h.mounts {
         let path = place.context.expand(m.path)
         let separate = try { std.sys.Fs.stat(path)?.dev != std.sys.Fs.stat(std.path.parent(path) ?? "/")?.dev } catch { std.sys.IoError { .. } => false }
@@ -155,41 +176,19 @@ priv fn check_disks(h: Host, place: Place, ground: Ground, mut out: Snapshot) ne
     }
 }
 
-priv fn check_listeners(h: Host, place: Place, mut out: Snapshot) needs { host.Os, host.Net } {
-    for l in h.tcp {
-        let address = l.address.clone()
-        if address.len() == 0 && l.address_command.len() > 0 {
-            let reply = (observe(place, l.address_command, 10) ?? "").trim()
-            address = doc.cut(reply, 0, std.text.find_byte_from(reply, 0, { c => std.text.is_ascii_space(c) }) ?? reply.len())
-        }
-        if address.len() == 0 {
-            out.checks.push(unknown(l.name, "Address unavailable", std.text.join(l.address_command, " "), "Check the service that provides this address is running."))
-            continue
-        }
-        let result = loopback.probe(address, l.port, host.seconds(5))
-        if result is .Ok {
-            out.checks.push(health.good(l.name, "Port ${l.port} accepting connections"))
-            continue
-        }
-        let detail = if result is .Refused { "Port ${l.port} refuses connections" } else { "Port ${l.port} unreachable" }
-        out.checks.push(health.check(l.name, .Attention, detail, "nc -vz $address ${l.port}", l.fix))
+priv fn probe_listener(l: Listener, place: Place, env: ProbeEnv) -> health.Check needs { host.Proc, host.Net } {
+    let address = l.address.clone()
+    if address.len() == 0 && l.address_command.len() > 0 {
+        let reply = (observe(place, l.address_command, 10, env) ?? "").trim()
+        address = doc.cut(reply, 0, std.text.find_byte_from(reply, 0, { c => std.text.is_ascii_space(c) }) ?? reply.len())
     }
-}
-
-/// Inspect this host.
-pub fn collect_local(options: Options, h: Host, place: Place, now: std.time.Timestamp) -> Snapshot needs { host.Os, host.Net } {
-    let ground = Ground { now, mise: "${shell_word(place.mise)} -C ${shell_word(place.directory)}" }
-    let out = Snapshot { host: h.name.clone(), checked_at: iso(now), checks: [] }
-    check_versions(options, place, ground.mise, mut out)
-    check_applies(options, place, ground, mut out)
-    if check_schedule(h, place, ground) is .Some(c) { out.checks.push(c.clone()) }
-    check_sources(options, place, ground, mut out)
-    check_disks(h, place, ground, mut out)
-    check_listeners(h, place, mut out)
-    if h.os == "linux" && host.exists("/var/run/reboot-required") {
-        out.checks.push(health.check("Reboot", .Attention, "OS reports reboot required", "cat /var/run/reboot-required", "Restart ${h.name} using its usual reboot procedure."))
+    if address.len() == 0 {
+        return unknown(l.name, "Address unavailable", std.text.join(l.address_command, " "), "Check the service that provides this address is running.")
     }
-    out
+    let result = loopback.probe(address, l.port, host.seconds(5))
+    if result is .Ok { return health.good(l.name, "Port ${l.port} accepting connections") }
+    let detail = if result is .Refused { "Port ${l.port} refuses connections" } else { "Port ${l.port} unreachable" }
+    health.check(l.name, .Attention, detail, "nc -vz $address ${l.port}", l.fix)
 }
 
 priv fn unreachable(h: Host, now: std.time.Timestamp) -> Snapshot {
@@ -203,31 +202,154 @@ priv fn unreachable(h: Host, now: std.time.Timestamp) -> Snapshot {
 
 const PEER_LIMIT: u64 = 4194304
 
-/// Ask peers to report themselves over SSH, all at once. A peer that fails to answer with its own
-/// report, or sends more than `PEER_LIMIT`, is `unknown`.
-pub fn collect_peers(options: Options, peers: Vec<Host>, now: std.time.Timestamp) -> Vec<Snapshot> needs { std.sys.Process, std.tasks.Tasks } {
-    if peers.len() == 0 { return [] }
-    let commands: Vec<std.sys.Command> = []
-    for h in peers {
-        let c = std.sys.command("ssh")
-        // A peer exits 1 when one of its checks needs attention; its report is still valid.
-        for word in [
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
-            h.ssh.clone(), "${options.peer_command} status --local --json",
-        ] { std.sys.arg(mut c, word) }
-        c.stderr = .Null
-        std.sys.timeout(mut c, host.seconds(100))
-        commands.push(c)
+priv fn probe_peer(options: Options, h: Host, now: std.time.Timestamp, env: ProbeEnv) -> Snapshot needs { host.Proc } {
+    let argv: Vec<str> = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+        h.ssh.clone(), "${options.peer_command} status --local --json",
+    ]
+    let command = host.Command { argv, limit: PEER_LIMIT, timeout_ns: host.seconds(100) }
+    let snapshot = unreachable(h, now)
+    // A peer exits 1 when one of its checks needs attention; its report is still valid.
+    if (try host.capture_signal(command, env.signal)).ok() is .Some(reply) && reply.code < 2 {
+        let found = (try doc.parse_json(reply.stdout)).ok() ?? .Null
+        if (try decode_snapshot(found)).ok() is .Some(own) && own.host == h.name { snapshot = own.clone() }
     }
-    let replies = std.tasks.for_n_bounded(commands.len(), commands.len()) { i => (try std.sys.run_bytes(commands[i], PEER_LIMIT)).ok() }
-    let out: Vec<Snapshot> = []
-    for i in 0..peers.len() {
-        let snapshot = unreachable(peers[i], now)
-        if replies[i] is .Some(reply) && reply.status is .Code(code) && code < 2 && !reply.timed_out && !reply.truncated {
-            let found = (try doc.parse_json(std.text.from_utf8_lossy(reply.stdout))).ok() ?? .Null
-            if (try decode_snapshot(found)).ok() is .Some(own) && own.host == peers[i].name { snapshot = own.clone() }
+    snapshot
+}
+
+@derive(Copy)
+priv enum ProbeTask {
+    MiseVersion
+    ToolVersion(u64)
+    Applies
+    Schedule
+    DotStatus
+    Tools
+    Disk(u64)
+    Listener(u64)
+    Module(u64)
+    Checkout(u64, u64)
+    Peer(u64)
+}
+
+priv enum ProbeOutput {
+    Text(str)
+    Json(doc.Value)
+    Schedule(Option<health.Check>)
+    Disk(DiskOutcome)
+    Check(health.Check)
+    Checks(Vec<health.Check>)
+    Peer(Snapshot)
+}
+
+priv fn run_task(task: ProbeTask, options: Options, h: Host, installation: registry.Installation, place: Place, ground: Ground, peers: Vec<Host>, now: std.time.Timestamp, env: ProbeEnv) -> ProbeOutput needs { host.Proc, host.Net } {
+    match task {
+        .MiseVersion => .Text(observe(place, [place.mise.clone(), "--version"], 20, env) ?? ""),
+        .ToolVersion(i) => .Text(mise(place, ["exec", "--", options.versions[i].clone(), "--version"], env) ?? ""),
+        .Applies => .Json(mise_json(place, ["tasks", "history", options.apply_task.clone(), "--json"], env) ?? .Null),
+        .Schedule => .Schedule(check_schedule(h, place, ground, env)),
+        .DotStatus => .Json(mise_json(place, ["dot", "status", "--json"], env) ?? .Null),
+        .Tools => .Json(mise_json(place, ["ls", "--current", "--json"], env) ?? .Null),
+        .Disk(i) => .Disk(probe_disk(h.disks[i], place, env)),
+        .Listener(i) => .Check(probe_listener(h.tcp[i], place, env)),
+        .Module(i) => .Checks(installation.modules[i].status(installation.context, env.signal)),
+        .Checkout(mi, ri) => match installation.modules[mi] {
+            .Checkouts(o) => .Check(checkouts.check_at(o, installation.context, ri, env.signal, env.base_env)),
+            _ => .Checks([]),
+        },
+        .Peer(i) => .Peer(probe_peer(options, peers[i], now, env)),
+    }
+}
+
+/// Inspect this host, its enabled modules and its peers concurrently in one flat worker pool,
+/// then assemble the snapshots in deterministic declaration order.
+pub fn collect_all(options: Options, h: Host, installation: registry.Installation, place: Place, peers: Vec<Host>, now: std.time.Timestamp) -> Vec<Snapshot> needs { host.Os, host.Net } {
+    let ground = Ground { now, mise: "${shell_word(place.mise)} -C ${shell_word(place.directory)}" }
+    let schedule = has_schedule(h)
+    let tasks: Vec<ProbeTask> = [.MiseVersion]
+    for i in 0..options.versions.len() { tasks.push(.ToolVersion(i)) }
+    tasks.push(.Applies)
+    if schedule { tasks.push(.Schedule) }
+    tasks.push(.DotStatus)
+    tasks.push(.Tools)
+    for i in 0..h.disks.len() { tasks.push(.Disk(i)) }
+    for i in 0..h.tcp.len() { tasks.push(.Listener(i)) }
+    let module_tasks: u64 = 0
+    for mi in 0..installation.modules.len() {
+        match installation.modules[mi] {
+            .Checkouts(o) => {
+                for ri in 0..checkouts.count(o) {
+                    tasks.push(.Checkout(mi, ri))
+                    module_tasks += 1
+                }
+            },
+            _ => {
+                tasks.push(.Module(mi))
+                module_tasks += 1
+            },
         }
-        out.push(snapshot)
     }
-    out
+    for i in 0..peers.len() { tasks.push(.Peer(i)) }
+
+    let base_env = host.env_snapshot()
+    let outputs: Vec<ProbeOutput> = []
+    let limit = std.num.max<u64>(8, peers.len())
+    let concurrency = std.num.min<u64>(tasks.len(), limit)
+    if (try host.Hold.open()).ok() is .Some(hold) {
+        defer hold.release()
+        let env = ProbeEnv { signal: hold.signal(), base_env }
+        outputs = std.tasks.for_n_bounded(tasks.len(), concurrency) { i =>
+            run_task(tasks[i], options, h, installation, place, ground, peers, now, env)
+        }
+    } else {
+        let env = ProbeEnv { signal: .None, base_env }
+        outputs = std.tasks.for_n_bounded(tasks.len(), concurrency) { i =>
+            run_task(tasks[i], options, h, installation, place, ground, peers, now, env)
+        }
+    }
+
+    let own = Snapshot { host: h.name.clone(), checked_at: iso(now), checks: [] }
+    let at: u64 = 0
+    if outputs[at] is .Text(own_ver) { apply_version(own_ver, place, mut own) }
+    at += 1
+    for i in 0..options.versions.len() {
+        if outputs[at] is .Text(reply) { apply_tool_version(options.versions[i], reply, ground.mise, mut own) }
+        at += 1
+    }
+    if outputs[at] is .Json(history) { apply_applies(options, history, ground, mut own) }
+    at += 1
+    if schedule {
+        if outputs[at] is .Schedule(found) && found is .Some(c) { own.checks.push(c.clone()) }
+        at += 1
+    }
+    if outputs[at] is .Json(dots) { apply_dot_status(options, dots, ground, mut own) }
+    at += 1
+    if outputs[at] is .Json(tools) { apply_tools(tools, ground, mut own) }
+    at += 1
+    for i in 0..h.disks.len() {
+        if outputs[at] is .Disk(outcome) { apply_disk(h.disks[i], outcome, ground, mut own) }
+        at += 1
+    }
+    check_mounts(h, place, mut own)
+    for _ in 0..h.tcp.len() {
+        if outputs[at] is .Check(c) { own.checks.push(c.clone()) }
+        at += 1
+    }
+    if h.os == "linux" && host.exists("/var/run/reboot-required") {
+        own.checks.push(health.check("Reboot", .Attention, "OS reports reboot required", "cat /var/run/reboot-required", "Restart ${h.name} using its usual reboot procedure."))
+    }
+    for _ in 0..module_tasks {
+        match outputs[at] {
+            .Check(c) => own.checks.push(c.clone()),
+            .Checks(list) => own.checks.append_cloned(list),
+            _ => (),
+        }
+        at += 1
+    }
+    let hosts: Vec<Snapshot> = [own]
+    for _ in 0..peers.len() {
+        if outputs[at] is .Peer(s) { hosts.push(s.clone()) }
+        at += 1
+    }
+    hosts
 }

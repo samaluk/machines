@@ -89,11 +89,11 @@ pub fn Module.locks(m: Module, context: harness.Context) -> Vec<host.LockSpec> n
 }
 
 /// Read-only checks reported by `machines status` on this host.
-pub fn Module.status(m: Module, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+pub fn Module.status(m: Module, context: harness.Context, signal: Option<i32>) -> Vec<health.Check> needs { host.Proc, host.Net } {
     match m {
         .Codex(o) => codex.status(o, context),
         .Opencode(o) => opencode.status(o, context),
-        .Hex(o) => hex.status(o, context),
+        .Hex(o) => hex.status(o, context, signal),
         .Checkouts(o) => checkouts.status(o, context),
         _ => [],
     }
