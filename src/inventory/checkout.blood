@@ -16,7 +16,7 @@ pub struct Checkout {
     priv registered: Vec<str>
 }
 
-priv fn git(at: str, args: [str]) -> host.Captured needs { host.Os } fails { host.Reason } {
+priv fn git_with_input(at: str, args: [str], input: Option<str>) -> host.Captured needs { host.Os } fails { host.Reason } {
     let argv: Vec<str> = ["git", "-C", at.clone()]
     for a in args { argv.push(a.clone()) }
     host.capture(host.Command {
@@ -25,7 +25,12 @@ priv fn git(at: str, args: [str]) -> host.Captured needs { host.Os } fails { hos
             ("GIT_OPTIONAL_LOCKS", .Some("0")), ("GIT_DIR", .None), ("GIT_WORK_TREE", .None),
             ("GIT_COMMON_DIR", .None), ("GIT_INDEX_FILE", .None),
         ],
+        input: input.clone(),
     })?
+}
+
+priv fn git(at: str, args: [str]) -> host.Captured needs { host.Os } fails { host.Reason } {
+    git_with_input(at, args, .None)?
 }
 
 priv fn require_git(at: str, args: [str], action: str) -> host.Captured needs { host.Os } fails { exit.Failure } {
@@ -76,11 +81,10 @@ priv fn read_origin(at: str) -> (Option<str>, Option<host.Reason>) needs { host.
 pub fn open(path: str) -> Checkout needs { host.Os } fails { exit.Failure } {
     let not_root = "Select a Git checkout root (the main checkout or a linked worktree)."
     let .Some(at) = host.real_path(path) else { fail .Refusal(not_root) }
-    let root = require_git(at, ["rev-parse", "--show-toplevel"], "inspect the Git checkout")?
-    if root.code != 0 || root.stdout != "$at\n" { fail .Refusal(not_root) }
-    let common = require_git(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"], "read the common Git directory")?
-    let common_directory = without_newline(common.stdout)
-    if common.code != 0 || !common_directory.starts_with("/") { fail .Refusal("Could not read the common Git directory.") }
+    let probe = require_git(at, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], "inspect the Git checkout")?
+    if probe.code != 0 || !probe.stdout.starts_with("$at\n") { fail .Refusal(not_root) }
+    let common_directory = without_newline(doc.cut(probe.stdout, at.len() + 1, probe.stdout.len()))
+    if !common_directory.starts_with("/") { fail .Refusal("Could not read the common Git directory.") }
     let listing = require_git(at, ["worktree", "list", "--porcelain", "-z"], "read the Git worktree list")?
     if listing.code != 0 { fail .Refusal("Could not read the Git worktree list (command-failed).") }
 
@@ -107,11 +111,16 @@ pub fn Checkout.worktree(c: Checkout, path: str) -> Option<str> needs { std.sys.
     if c.registered.contains(actual) { .Some(actual) } else { .None }
 }
 
+priv fn relative_in(c: Checkout, destination: str, worktree: str) -> Option<str> {
+    if !c.registered.contains(worktree) || !destination.starts_with("$worktree/") { return .None }
+    let path = std.path.normalize(doc.cut(destination, worktree.len() + 1, destination.len()))
+    if path == "." || path == ".." || path.starts_with("../") { return .None }
+    .Some(path)
+}
+
 /// `tracked`, `ignored`, `unignored` or `unavailable`.
 priv fn git_visibility(c: Checkout, destination: str, worktree: str) -> str needs { host.Os } fails { host.Reason } {
-    if !c.registered.contains(worktree) || !destination.starts_with("$worktree/") { return "unavailable" }
-    let path = std.path.normalize(doc.cut(destination, worktree.len() + 1, destination.len()))
-    if path == "." || path == ".." || path.starts_with("../") { return "unavailable" }
+    let .Some(path) = relative_in(c, destination, worktree) else { return "unavailable" }
     let index = git(worktree, ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", path.clone()])?
     if index.code != 0 { fail .CommandFailed }
     if index.stdout.len() > 0 { return "tracked" }
@@ -119,6 +128,14 @@ priv fn git_visibility(c: Checkout, destination: str, worktree: str) -> str need
     if ignored.code == 0 { return "ignored" }
     if ignored.code == 1 { return "unignored" }
     fail .CommandFailed
+}
+
+priv fn tracked_match(entries: Vec<str>, path: str) -> bool {
+    let prefix = "$path/"
+    for e in entries {
+        if e.len() > 0 && (e == path || e.starts_with(prefix)) { return true }
+    }
+    false
 }
 
 pub struct Visibility {
@@ -130,6 +147,77 @@ pub fn Checkout.visibility(c: Checkout, destination: str, worktree: str) -> Visi
     try { Visibility { state: git_visibility(c, destination, worktree)?, issue: .None } } catch {
         reason => Visibility { state: "unavailable", issue: .Some(reason.code()) },
     }
+}
+
+/// Batched visibility across `(destination, worktree)` pairs, falling back per item on error so a
+/// bad path cannot poison its siblings.
+pub fn Checkout.visibilities(c: Checkout, items: Vec<(str, str)>) -> Vec<Visibility> needs { host.Os } {
+    let results: Vec<Visibility> = []
+    let trees: Vec<str> = []
+    let batches: Vec<Vec<(u64, str)>> = []
+    for i in 0..items.len() {
+        results.push(Visibility { state: "unavailable", issue: .None })
+        let .Some(rel) = relative_in(c, items[i].0, items[i].1) else { continue }
+        let at = trees.find_index({ t => t == items[i].1 }) ?? trees.len()
+        if at == trees.len() {
+            trees.push(items[i].1.clone())
+            batches.push([])
+        }
+        batches[at].push((i, rel))
+    }
+    for b in 0..trees.len() {
+        let worktree = trees[b].clone()
+        let batch = batches[b].clone()
+        if batch.len() == 1 {
+            let idx = batch[0].0
+            results[idx] = c.visibility(items[idx].0, worktree)
+            continue
+        }
+        let ls_args: Vec<str> = ["--literal-pathspecs", "ls-files", "--cached", "-z", "--"]
+        let seen: Vec<str> = []
+        for (_, rel) in batch {
+            if !seen.contains(rel) {
+                seen.push(rel.clone())
+                ls_args.push(rel.clone())
+            }
+        }
+        let indexed = try git(worktree, ls_args)
+        let .Ok(ls_out) = indexed else {
+            for (idx, _) in batch { results[idx] = c.visibility(items[idx].0, worktree) }
+            continue
+        }
+        if ls_out.code != 0 {
+            for (idx, _) in batch { results[idx] = c.visibility(items[idx].0, worktree) }
+            continue
+        }
+        let entries = ls_out.stdout.split("\0")
+        let remaining: Vec<(u64, str)> = []
+        let check_paths: Vec<str> = []
+        for (idx, rel) in batch {
+            if tracked_match(entries, rel) {
+                results[idx] = Visibility { state: "tracked", issue: .None }
+            } else {
+                remaining.push((idx, rel.clone()))
+                if !check_paths.contains(rel) { check_paths.push(rel.clone()) }
+            }
+        }
+        if check_paths.len() == 0 { continue }
+        let stdin = "${std.text.join(check_paths, "\0")}\0"
+        let checked = try git_with_input(worktree, ["check-ignore", "--no-index", "-z", "--stdin"], .Some(stdin))
+        let .Ok(ig_out) = checked else {
+            for (idx, _) in remaining { results[idx] = c.visibility(items[idx].0, worktree) }
+            continue
+        }
+        if ig_out.code != 0 && ig_out.code != 1 {
+            for (idx, _) in remaining { results[idx] = c.visibility(items[idx].0, worktree) }
+            continue
+        }
+        let ignored: Vec<str> = if ig_out.code == 0 { ig_out.stdout.split("\0") } else { [] }
+        for (idx, rel) in remaining {
+            results[idx] = Visibility { state: if ignored.contains(rel) { "ignored" } else { "unignored" }, issue: .None }
+        }
+    }
+    results
 }
 
 pub fn Checkout.value(c: Checkout) -> doc.Value {

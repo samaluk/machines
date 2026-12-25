@@ -87,9 +87,17 @@ pub fn print_plan(i: registry.Installation, r: Request) needs { host.Os } fails 
         },
         .NotConfigured => out.push(doc.member("state", doc.text("not-configured"))),
         .Configured(found) => {
+            let scoped: Vec<(Placement, IntendedProject)> = []
+            let queries: Vec<(str, str)> = []
             for p in found.placements {
                 let .Some(project) = p.project else { continue }
-                let seen = c.visibility(p.destination, project.cwd)
+                queries.push((p.destination.clone(), project.cwd.clone()))
+                scoped.push((p.clone(), project.clone()))
+            }
+            let visibilities = c.visibilities(queries)
+            for idx in 0..scoped.len() {
+                let (p, project) = scoped[idx].clone()
+                let seen = visibilities[idx].clone()
                 let there = presence(p.destination)
                 blocked = blocked || seen.state == "tracked" || seen.state == "unavailable" || there == "unavailable"
                 let row = p.value.clone()

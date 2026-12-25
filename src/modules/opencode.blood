@@ -276,7 +276,7 @@ priv fn await_service(e: Endpoint, previous: Option<i64>) -> Service needs { hos
     }
 }
 
-pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os, host.Net } {
+pub fn status(options: Options, context: harness.Context) -> Vec<health.Check> needs { std.sys.Fs, host.Net } {
     let out: Vec<health.Check> = []
     for t in options.services {
         let name = "OpenCode · ${t.home}"

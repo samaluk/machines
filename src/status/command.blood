@@ -73,10 +73,7 @@ pub fn run(options: Option<Options>, installation: registry.Installation, place:
         if i != local && !request.local && settings.hosts[i].ssh.len() > 0 { peers.push(settings.hosts[i].clone()) }
     }
     let now = std.sys.Clock.wall()
-    let own = collect_local(settings, settings.hosts[local], place, now)
-    for m in installation.modules { own.checks.append_move(m.status(installation.context)) }
-    let hosts: Vec<Snapshot> = [own]
-    hosts.append_move(collect_peers(settings, peers, now))
+    let hosts = collect_all(settings, settings.hosts[local], installation, place, peers, now)
     let report = Report { checked_at: iso(now), hosts }
     if request.dashboard is .Some(target) {
         let directory = host.absolute(place.context.expand(target))

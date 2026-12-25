@@ -70,7 +70,7 @@ priv fn Outcome.detail(o: Outcome) -> str {
     }
 }
 
-priv fn git(path: str, args: [str]) -> host.Captured needs { host.Os } fails { exit.Failure } {
+priv fn git_command(path: str, args: [str], base_env: Vec<(str, str)>) -> host.Command {
     let argv: Vec<str> = ["git", "--no-optional-locks", "--no-replace-objects", "-C", path.clone(),
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]
     // Newer Git also discovers hooks from config, independently of core.hooksPath.
@@ -79,7 +79,7 @@ priv fn git(path: str, args: [str]) -> host.Captured needs { host.Os } fails { e
         argv.push("hook.$event.enabled=false")
     }
     for arg in args { argv.push(arg.clone()) }
-    let cmd = host.Command {
+    host.Command {
         argv,
         env: [
             ("GIT_DIR", .None), ("GIT_COMMON_DIR", .None), ("GIT_WORK_TREE", .None), ("GIT_INDEX_FILE", .None),
@@ -87,30 +87,44 @@ priv fn git(path: str, args: [str]) -> host.Captured needs { host.Os } fails { e
             ("SSH_ASKPASS_REQUIRE", .Some("never")), ("GIT_CONFIG_PARAMETERS", .None), ("GIT_TERMINAL_PROMPT", .Some("0")), ("GIT_NO_LAZY_FETCH", .Some("1")),
             ("GIT_ASKPASS", .Some("/usr/bin/false")), ("SSH_ASKPASS", .Some("/usr/bin/false")),
         ],
+        base_env: .Some(base_env.clone()),
     }
-    if args[0] == "merge" {
-        let hold = try { host.Hold.open()? } catch { _ => fail .Refusal("cannot guard fast-forward") }
-        defer hold.release()
-        cmd.timeout_ns = host.seconds(120)
-        return try { host.capture_held(cmd, .None) { => () }? } catch { e => fail .Refusal("fast-forward: ${e.code()}") }
-    }
-    try { host.capture(cmd)? } catch { e => fail .Refusal("git ${args[0]}: ${e.code()}") }
 }
 
-priv fn read(path: str, args: [str]) -> str needs { host.Os } fails { exit.Failure } {
-    let result = git(path, args)?
+priv struct RunContext {
+    signal: Option<i32>
+    base_env: Vec<(str, str)>
+}
+
+priv fn git(path: str, args: [str], ctx: RunContext) -> host.Captured needs { host.Proc } fails { exit.Failure } {
+    let cmd = git_command(path, args, ctx.base_env)
+    if args[0] == "merge" {
+        if (try host.has_input(-1, ctx.signal, 0)) is .Err(reason) { fail .Refusal("fast-forward: ${reason.code()}") }
+        cmd.timeout_ns = host.seconds(120)
+        return try { host.capture_signal(cmd, .None)? } catch { e => fail .Refusal("fast-forward: ${e.code()}") }
+    }
+    try { host.capture_signal(cmd, ctx.signal)? } catch { e => fail .Refusal("git ${args[0]}: ${e.code()}") }
+}
+
+priv fn read(path: str, args: [str], ctx: RunContext) -> str needs { host.Proc } fails { exit.Failure } {
+    let result = git(path, args, ctx)?
     if result.code != 0 { fail .Refusal("git ${args[0]} failed") }
     result.stdout
 }
 
-priv fn dirty(path: str) -> bool needs { host.Os } fails { exit.Failure } {
-    read(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"])?.len() > 0
+priv fn dirty(path: str, ctx: RunContext) -> bool needs { host.Proc } fails { exit.Failure } {
+    read(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"], ctx)?.len() > 0
 }
 
-priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { exit.Failure } {
-    if host.is_file("$path/.git") { return .Some(.Skip("linked worktree or separate Git directory")) }
+priv enum Checked {
+    Skip(Outcome)
+    Ready(str)
+}
+
+priv fn guard(r: Repo, path: str, ctx: RunContext) -> Checked needs { host.Proc } fails { exit.Failure } {
+    if host.is_file("$path/.git") { return .Skip(.Skip("linked worktree or separate Git directory")) }
     if !host.is_dir("$path/.git") || host.real_path("$path/.git") != .Some("$path/.git") ||
-        read(path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])? != "$path\n$path/.git\n$path/.git\n" {
+        read(path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], ctx)? != "$path\n$path/.git\n$path/.git\n" {
         fail .Refusal("expected a primary checkout root")
     }
     for marker in [
@@ -118,95 +132,104 @@ priv fn guard(r: Repo, path: str) -> Option<Outcome> needs { host.Os } fails { e
         "rebase-apply", "rebase-merge", "sequencer", "config.lock", "shallow.lock", "packed-refs.lock",
         "refs/heads/${r.branch}.lock", "refs/remotes/origin/${r.branch}.lock",
     ] {
-        if host.present("$path/.git/$marker") ?? true { return .Some(.Skip("busy")) }
+        if host.present("$path/.git/$marker") ?? true { return .Skip(.Skip("busy")) }
     }
     // A missing blob can make merge fail after removing files. Never start a partial checkout.
     let partial = git(path, ["config", "--null", "--name-only", "--get-regexp",
-        "^(extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))$"])?
+        "^(extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))$"], ctx)?
     if partial.code > 1 { fail .Refusal("cannot check for partial clone") }
     for key in partial.stdout.split("\0") {
         if key.len() == 0 { continue }
         // Git normalizes boolean spellings and resolves layered settings for each remote.
-        if !key.ends_with(".promisor") || read(path, ["config", "--type=bool", "--get", key.clone()])? != "false\n" {
-            return .Some(.Skip("partial clone"))
+        if !key.ends_with(".promisor") || read(path, ["config", "--type=bool", "--get", key.clone()], ctx)? != "false\n" {
+            return .Skip(.Skip("partial clone"))
         }
     }
-    let branch = git(path, ["symbolic-ref", "-q", "HEAD"])?
-    if branch.code == 1 { return .Some(.Skip("detached HEAD")) }
+    let branch = git(path, ["symbolic-ref", "-q", "HEAD"], ctx)?
+    if branch.code == 1 { return .Skip(.Skip("detached HEAD")) }
     if branch.code != 0 { fail .Refusal("cannot read HEAD") }
     let wanted = "refs/heads/${r.branch}"
-    if branch.stdout != "$wanted\n" { return .Some(.Skip("other branch")) }
-    let trees = read(path, ["worktree", "list", "--porcelain", "-z"])?
+    if branch.stdout != "$wanted\n" { return .Skip(.Skip("other branch")) }
+    let trees = read(path, ["worktree", "list", "--porcelain", "-z"], ctx)?
     if trees.split("\0").filter({ line => line == "branch $wanted" }).len() != 1 {
-        return .Some(.Skip("branch in another worktree"))
+        return .Skip(.Skip("branch in another worktree"))
     }
-    let configured = read(path, ["config", "--local", "--null", "--get-all", "remote.origin.url"])?
+    let configured = read(path, ["config", "--local", "--null", "--get-all", "remote.origin.url"], ctx)?
     if !r.origins.any({ allowed => configured == "$allowed\0" }) { fail .Refusal("unexpected configured origin") }
-    let url = read(path, ["remote", "get-url", "--all", "origin"])?
+    let url = read(path, ["remote", "get-url", "--all", "origin"], ctx)?
     if !r.origins.any({ allowed => url == "$allowed\n" }) { fail .Refusal("unexpected origin") }
-    if git(path, ["symbolic-ref", "-q", "refs/remotes/origin/${r.branch}"])?.code != 1 {
+    if git(path, ["symbolic-ref", "-q", "refs/remotes/origin/${r.branch}"], ctx)?.code != 1 {
         fail .Refusal("expected a direct tracking ref")
     }
-    let merge_options = git(path, ["config", "--get", "branch.${r.branch}.mergeOptions"])?
-    if merge_options.code != 1 { return .Some(.Skip("custom merge options")) }
+    let merge_options = git(path, ["config", "--get", "branch.${r.branch}.mergeOptions"], ctx)?
+    if merge_options.code != 1 { return .Skip(.Skip("custom merge options")) }
     // A fetch refspec can map a different remote branch to the expected local ref.
-    let upstream = read(path, ["for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", wanted.clone()])?
-    if upstream != "refs/remotes/origin/${r.branch}\0origin\0$wanted\n" {
-        return .Some(.Skip("different upstream branch"))
+    let upstream = read(path, ["for-each-ref", "--format=%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", wanted.clone()], ctx)?
+    let parts = upstream.split("\0")
+    if parts.len() != 4 || parts[0].len() == 0 || parts[1] != "refs/remotes/origin/${r.branch}" || parts[2] != "origin" || parts[3] != "$wanted\n" {
+        return .Skip(.Skip("different upstream branch"))
     }
     // Git status deliberately hides these entries, including local edits.
-    for line in read(path, ["ls-files", "-v", "-z"])?.split("\0") {
-        if line.len() > 0 && !line.starts_with("H ") { return .Some(.Skip("special index flags")) }
+    for line in read(path, ["ls-files", "-v", "-z"], ctx)?.split("\0") {
+        if line.len() > 0 && !line.starts_with("H ") { return .Skip(.Skip("special index flags")) }
     }
-    if dirty(path)? {
-        return .Some(.Skip("dirty checkout"))
+    if dirty(path, ctx)? {
+        return .Skip(.Skip("dirty checkout"))
     }
-    .None
+    .Ready(parts[0].clone())
 }
 
-priv fn ancestor(path: str, a: str, b: str) -> bool needs { host.Os } fails { exit.Failure } {
-    let result = git(path, ["merge-base", "--is-ancestor", a.clone(), b.clone()])?
+priv fn ancestor(path: str, a: str, b: str, ctx: RunContext) -> bool needs { host.Proc } fails { exit.Failure } {
+    let result = git(path, ["merge-base", "--is-ancestor", a.clone(), b.clone()], ctx)?
     if result.code > 1 { fail .Refusal("cannot compare commits") }
     result.code == 0
 }
 
-priv fn inspect(r: Repo, sync: bool) -> Outcome needs { host.Os } fails { exit.Failure } {
+priv fn inspect(r: Repo, sync: bool, ctx: RunContext) -> Outcome needs { host.Proc } fails { exit.Failure } {
     let location = r.path.clone()
     if host.present(location) is .Some(false) { return .Skip("absent") }
     let entry = try { std.sys.Fs.lstat(location)? } catch { _ => fail .Refusal("checkout inaccessible") }
     if !(entry.kind is .Dir) || !host.owned_by_user(location) { fail .Refusal("expected an owned checkout directory") }
     let .Some(path) = host.real_path(location) else { fail .Refusal("checkout inaccessible") }
-    if guard(r, path)? is .Some(reason) { return reason }
+    let before = match guard(r, path, ctx)? {
+        .Skip(reason) => return reason,
+        .Ready(oid) => oid,
+    }
     let tracking = "refs/remotes/origin/${r.branch}"
-    let before = read(path, ["rev-parse", "--verify", "HEAD"])?.trim()
     if sync {
         let fetched = git(path, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head",
-            "--no-auto-maintenance", "--refmap=", "origin", "refs/heads/${r.branch}:$tracking"])?
+            "--no-auto-maintenance", "--refmap=", "origin", "refs/heads/${r.branch}:$tracking"], ctx)?
         if fetched.code != 0 { fail .Refusal("fetch failed") }
     }
-    let tip = read(path, ["rev-parse", "--verify", "$tracking^{commit}"])?.trim()
+    let tip = read(path, ["rev-parse", "--verify", "$tracking^{commit}"], ctx)?.trim()
     if before == tip { return .Current }
-    if !ancestor(path, before, tip)? {
-        return if ancestor(path, tip, before)? { .Skip("ahead") } else { .Skip("diverged") }
+    if !ancestor(path, before, tip, ctx)? {
+        return if ancestor(path, tip, before, ctx)? { .Skip("ahead") } else { .Skip("diverged") }
     }
     if !sync { return .Behind }
-    let diff = read(path, ["diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", before.clone(), tip.clone(), "--"])?
+    let diff = read(path, ["diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", before.clone(), tip.clone(), "--"], ctx)?
     if diff.split("\n").any({ row => row.starts_with(":160000 ") || row.contains(" 160000 ") }) {
         return .Skip("submodule change")
     }
-    if guard(r, path)? is .Some(reason) { return reason }
-    if read(path, ["rev-parse", "--verify", "HEAD"])?.trim() != before { return .Skip("HEAD moved") }
-    if read(path, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${r.branch}\n" { return .Skip("branch changed") }
-    let result = git(path, ["merge", "--ff-only", "--no-stat", "--no-autostash", "--no-overwrite-ignore", tip.clone()])?
+    let rechecked = match guard(r, path, ctx)? {
+        .Skip(reason) => return reason,
+        .Ready(oid) => oid,
+    }
+    if rechecked != before { return .Skip("HEAD moved") }
+    if read(path, ["for-each-ref", "--format=%(HEAD)%00%(objectname)", "refs/heads/${r.branch}"], ctx)? != "*\0$before\n" {
+        return .Skip("branch changed")
+    }
+    let result = git(path, ["merge", "--ff-only", "--no-stat", "--no-autostash", "--no-overwrite-ignore", tip.clone()], ctx)?
     if result.code != 0 { fail .Refusal("fast-forward refused") }
-    if read(path, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${r.branch}\n" ||
-        read(path, ["rev-parse", "--verify", "HEAD"])?.trim() != tip { fail .Refusal("fast-forward verification failed") }
-    if dirty(path)? { fail .Refusal("worktree dirty after fast-forward") }
+    if read(path, ["for-each-ref", "--format=%(HEAD)%00%(objectname)", "refs/heads/${r.branch}"], ctx)? != "*\0$tip\n" {
+        fail .Refusal("fast-forward verification failed")
+    }
+    if dirty(path, ctx)? { fail .Refusal("worktree dirty after fast-forward") }
     .Updated
 }
 
-priv fn evaluate(r: Repo, sync: bool) -> Outcome needs { host.Os } {
-    try { inspect(r, sync)? } catch { e => .Error(e.message()) }
+priv fn evaluate(r: Repo, sync: bool, ctx: RunContext) -> Outcome needs { host.Proc } {
+    try { inspect(r, sync, ctx)? } catch { e => .Error(e.message()) }
 }
 
 priv fn receipt(r: Repo, context: harness.Context) -> str {
@@ -224,7 +247,7 @@ priv fn record(r: Repo, context: harness.Context, result: Outcome) needs { host.
     host.replace_file(receipt(r, context), report.compact())?
 }
 
-priv fn freshness(r: Repo, context: harness.Context, minutes: f64) -> Outcome needs { host.Os } {
+priv fn freshness(r: Repo, context: harness.Context, minutes: f64) -> Outcome needs { host.Proc } {
     let .Some(.Some(text)) = (try host.read_text(receipt(r, context))).ok() else { return .Error("no sync receipt") }
     let .Some(v) = (try doc.parse_json(text)).ok() else { return .Error("invalid sync receipt") }
     if v.str_at("path") != .Some(r.path.clone()) || v.str_at("branch") != .Some(r.branch.clone()) {
@@ -238,30 +261,58 @@ priv fn freshness(r: Repo, context: harness.Context, minutes: f64) -> Outcome ne
     .Error("last sync failed")
 }
 
-pub fn status(o: Options, context: harness.Context) -> Vec<health.Check> needs { host.Os } {
-    let checks: Vec<health.Check> = []
-    for r in o.repositories {
-        let result = evaluate(r, false)
-        if result is .Current && o.max_age is .Some(minutes) { result = freshness(r, context, minutes) }
-        let state: health.State = match result {
-            .Current | .Updated => .Ok,
-            .Skip(_) => .Info,
-            .Behind | .Error(_) => .Attention,
-        }
-        checks.push(health.check("Checkout · ${r.name}", state, result.detail(), "machines run checkouts plan --target ${r.name}", "Inspect the branch and local work before retrying sync."))
+pub fn count(o: Options) -> u64 { o.repositories.len() }
+
+pub fn check_at(o: Options, context: harness.Context, index: u64, signal: Option<i32>, base_env: Vec<(str, str)>) -> health.Check needs { host.Proc } {
+    let r = o.repositories[index].clone()
+    let result = evaluate(r, false, RunContext { signal, base_env: base_env.clone() })
+    if result is .Current && o.max_age is .Some(minutes) { result = freshness(r, context, minutes) }
+    let state: health.State = match result {
+        .Current | .Updated => .Ok,
+        .Skip(_) => .Info,
+        .Behind | .Error(_) => .Attention,
     }
+    health.check("Checkout · ${r.name}", state, result.detail(), "machines run checkouts plan --target ${r.name}", "Inspect the branch and local work before retrying sync.")
+}
+
+pub fn status(o: Options, context: harness.Context) -> Vec<health.Check> needs { host.Proc } {
+    let checks: Vec<health.Check> = []
+    for i in 0..o.repositories.len() { checks.push(check_at(o, context, i, .None, [])) }
     checks
 }
 
-pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool) needs { host.Os } fails { exit.Failure } {
+pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool) needs { host.Os, std.tasks.Tasks } fails { exit.Failure } {
     if target is .Some(id) && !o.repositories.any({ r => r.name == id }) { fail .Refusal("Unknown checkout target.") }
+    let selected: Vec<Repo> = []
+    for r in o.repositories {
+        if target is .Some(id) && r.name != id { continue }
+        selected.push(r.clone())
+    }
+    let base_env = host.env_snapshot()
+    if !sync && selected.len() > 1 {
+        let hold = try { host.Hold.open()? } catch { _ => fail .Refusal("cannot guard checkout plan") }
+        defer hold.release()
+        let ctx = RunContext { signal: hold.signal(), base_env }
+        let concurrency = std.num.min<u64>(selected.len(), 6)
+        let results = std.tasks.for_n_bounded(selected.len(), concurrency) { i => evaluate(selected[i], false, ctx) }
+        let failed = false
+        for i in 0..selected.len() {
+            let result = results[i].clone()
+            host.print("${selected[i].name}: ${result.detail()}")
+            if result is .Error(_) { failed = true }
+        }
+        if failed { fail .Exit(1) }
+        return
+    }
     let locks = host.no_locks()
     defer locks.release()
     if sync { locks.take(host.LockSpec { path: "${context.home}/.local/state/machines/checkouts/sync.lock", label: "checkout sync" })? }
+    let hold = try { host.Hold.open()? } catch { _ => fail .Refusal("cannot guard checkout sync") }
+    defer hold.release()
+    let ctx = RunContext { signal: hold.signal(), base_env }
     let failed = false
-    for r in o.repositories {
-        if target is .Some(id) && r.name != id { continue }
-        let result = evaluate(r, sync)
+    for r in selected {
+        let result = evaluate(r, sync, ctx)
         if sync { record(r, context, result)? }
         host.print("${r.name}: ${result.detail()}")
         if result is .Error(_) { failed = true }

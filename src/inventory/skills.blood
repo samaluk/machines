@@ -130,10 +130,7 @@ priv struct Basis {
     configured: bool
 }
 
-priv fn reconcile(c: Checkout, destination: str, rule: Option<Placement>, evidence: Option<Receipt>, observation: str, basis: Basis) -> Row needs { host.Os } {
-    let scope = row_scope(rule, evidence)
-    let global = (scope.str_at("kind") ?? "") == "global"
-    let git: Option<Visibility> = if global { .None } else { .Some(c.visibility(destination, c.path)) }
+priv fn reconcile(destination: str, rule: Option<Placement>, evidence: Option<Receipt>, observation: str, basis: Basis, scope: doc.Value, global: bool, git: Option<Visibility>) -> Row needs { host.Os } {
     let visible = if git is .Some(g) { g.state.clone() } else { "" }
     let observed = observation == "aligned" || observation == "drift" || observation == "unavailable"
     let mismatch = rule is .Some(_) && evidence is .Some(r) && !matches_scope(scope, r)
@@ -162,7 +159,7 @@ priv fn reconcile(c: Checkout, destination: str, rule: Option<Placement>, eviden
             out.push(doc.member(key, doc.text(value)))
         }
     }
-    out.push(doc.member("scope", scope))
+    out.push(doc.member("scope", scope.clone()))
     out.push(doc.member("state", doc.text(state)))
     out.push(doc.member("declared", .Bool(rule is .Some(_))))
     out.push(doc.member("owned", .Bool(evidence is .Some(_))))
@@ -208,13 +205,36 @@ pub fn inspect_skills(c: Checkout, status: Observation, intent: Observation) -> 
         if !destinations.contains(r.destination) { destinations.push(r.destination.clone()) }
     }
     let basis = Basis { observed, configured: configured is .Some(_) }
-    let rows: Vec<Row> = []
+    let rules: Vec<Option<Placement>> = []
+    let evidences: Vec<Option<Receipt>> = []
+    let scopes: Vec<doc.Value> = []
+    let globals: Vec<bool> = []
+    let queries: Vec<(str, str)> = []
+    let query_slots: Vec<Option<u64>> = []
     for destination in destinations {
         let rule: Option<Placement> = if declared.find_index({ d => d.destination == destination }) is .Some(i) { .Some(declared[i].clone()) } else { .None }
         let evidence: Option<Receipt> = if owned.find_index({ r => r.destination == destination }) is .Some(i) { .Some(owned[i].clone()) } else { .None }
+        let scope = row_scope(rule, evidence)
+        let global = (scope.str_at("kind") ?? "") == "global"
+        if global {
+            query_slots.push(.None)
+        } else {
+            query_slots.push(.Some(queries.len()))
+            queries.push((destination.clone(), c.path.clone()))
+        }
+        rules.push(rule)
+        evidences.push(evidence)
+        scopes.push(scope)
+        globals.push(global)
+    }
+    let visibilities = c.visibilities(queries)
+    let rows: Vec<Row> = []
+    for idx in 0..destinations.len() {
+        let destination = destinations[idx].clone()
         let observation = ""
         if installed is .Some(i) && i.observations.find_index({ o => o.0 == destination }) is .Some(at) { observation = i.observations[at].1.clone() }
-        rows.push(reconcile(c, destination, rule, evidence, observation, basis))
+        let git: Option<Visibility> = if query_slots[idx] is .Some(q) { .Some(visibilities[q].clone()) } else { .None }
+        rows.push(reconcile(destination, rules[idx].clone(), evidences[idx].clone(), observation, basis, scopes[idx].clone(), globals[idx], git))
     }
     let links: Vec<(str, Option<str>)> = []
     for r in owned {

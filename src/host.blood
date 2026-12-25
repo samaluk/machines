@@ -1,6 +1,11 @@
 /// Files, locks and child processes, with the safety rules every module relies on.
 namespace host
 
+/// What a read-only worker may touch without owning signals, environment reads or terminal output.
+pub bundle host.Proc = {
+    std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc,
+}
+
 /// What a command may touch on this machine.
 pub bundle host.Os = {
     std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio,
@@ -304,6 +309,8 @@ pub struct Command {
     pub cwd: str = ""
     /// Variables set (`Some`) or removed (`None`) on top of the inherited environment.
     pub env: Vec<(str, Option<str>)> = []
+    /// Pre-captured base environment for parallel workers that cannot read `std.sys.Env`.
+    pub base_env: Option<Vec<(str, str)>> = .None
     /// Start from an empty environment.
     pub clean: bool = false
     pub input: Option<str> = .None
@@ -316,13 +323,22 @@ pub struct Captured {
     pub stdout: str
 }
 
-priv fn child_env(spec: Command) -> Option<Vec<str>> needs { std.sys.Env } {
+/// Snapshot the current process environment once so worker tasks can build child environments.
+pub fn env_snapshot() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.bytes.to_str(entry.key) ?? ""
+        let value = std.bytes.to_str(entry.value) ?? ""
+        if key.len() > 0 { out.push((key, value)) }
+    }
+    out
+}
+
+priv fn build_env(spec: Command, base: Vec<(str, str)>) -> Option<Vec<str>> {
     if spec.env.len() == 0 && !spec.clean { return .None }
     let out: Vec<str> = []
     if !spec.clean {
-        for entry in std.sys.Env.vars_bytes() {
-            let key = std.bytes.to_str(entry.key) ?? ""
-            let value = std.bytes.to_str(entry.value) ?? ""
+        for (key, value) in base {
             if key.len() == 0 || spec.env.any({ e => e.0 == key }) { continue }
             out.push("$key=$value")
         }
@@ -334,10 +350,15 @@ priv fn child_env(spec: Command) -> Option<Vec<str>> needs { std.sys.Env } {
 }
 
 priv fn std_command(spec: Command) -> std.sys.Command needs { std.sys.Env } {
+    let base: Vec<(str, str)> = if spec.base_env is .Some(b) { b.clone() } else if spec.env.len() > 0 && !spec.clean { env_snapshot() } else { [] }
+    std_command_with(spec, base)
+}
+
+priv fn std_command_with(spec: Command, base: Vec<(str, str)>) -> std.sys.Command {
     let cmd = std.sys.command(spec.argv[0])
     for i in 1..spec.argv.len() { cmd.args.push(spec.argv[i].clone()) }
     cmd.cwd = spec.cwd.clone()
-    cmd.env = child_env(spec)
+    cmd.env = build_env(spec, base)
     cmd
 }
 
@@ -355,14 +376,23 @@ const POLL: u64 = 50000000
 pub fn capture(spec: Command) -> Captured needs { host.Os } fails { Reason } {
     let hold = try { Hold.open()? } catch { _ => fail .ReadFailed }
     defer hold.release()
-    capture_held(spec, hold.signal()) { => () }?
+    let filled = spec.clone()
+    if filled.base_env is .None && filled.env.len() > 0 && !filled.clean { filled.base_env = .Some(env_snapshot()) }
+    capture_held(filled, hold.signal()) { => () }?
+}
+
+/// Run a child using an already-held interrupt descriptor (or `None` to ignore interrupts).
+/// Callers with non-empty `spec.env` and `!spec.clean` must provide `spec.base_env`.
+pub fn capture_signal(spec: Command, signal: Option<i32>) -> Captured needs { host.Proc } fails { Reason } {
+    capture_held(spec, signal) { => () }?
 }
 
 /// `capture` for a caller that holds interrupts: one seen through `signal` stops the child and
 /// fails `Interrupted`; without `signal` the child runs to completion. `tick` is called between
 /// reads so the caller can serve the child.
-pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captured needs { host.Os } fails { Reason } {
+pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captured needs { host.Proc } fails { Reason } {
     if spec.argv.len() == 0 { fail .MissingExecutable }
+    let _ = has_input(-1, signal, 0)?
     let options = std.sys.SpawnOptions {
         stdin: if spec.input is .Some(_) { .Pipe } else { .Null },
         stdout: .Capture,
@@ -371,7 +401,7 @@ pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captu
         reset_sigpipe: true,
     }
     let deadline = std.sys.Clock.now() + spec.timeout_ns
-    let child = try { std.sys.spawn_io(std_command(spec), options)? } catch {
+    let child = try { std.sys.spawn_io(std_command_with(spec, spec.base_env.clone() ?? []), options)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { fail .MissingExecutable }
             fail .ReadFailed
