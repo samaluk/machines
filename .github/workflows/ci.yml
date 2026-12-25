@@ -5,11 +5,48 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          changed=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}" --jq '.changed_files')
+          if [ "$changed" -ge 3000 ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
+          code=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              README.md|docs/*|LICENSE|LICENSES/*|THIRD_PARTY_NOTICES.md) ;;
+              *) code=true; break ;;
+            esac
+          done <<EOF
+          $files
+          EOF
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   platform:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,14 +59,24 @@ jobs:
       # AlmaLinux 9 has glibc 2.34, the oldest supported. The runner's own is newer.
       - if: runner.os == 'Linux'
         run: docker run --rm -v "$PWD/dist:/dist:ro" almalinux:9 /dist/machines-linux-x64 --version
+      - if: always()
+        run: mise exec -- blood cache prune --max-gb 1
 
   # Branch rules require a check of exactly this name. A skipped job would count as passing, so this
-  # always runs and fails unless every platform passed.
+  # always runs and fails unless every platform passed (or a PR touched only documentation).
   check:
-    needs: platform
+    needs: [changes, platform]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "$RESULT" = success
+      - run: |
+          if [ "$EVENT" = pull_request ] && [ "$CHANGES_RESULT" = success ] && [ "$CODE_CHANGED" = false ]; then
+            test "$PLATFORM_RESULT" = skipped
+          else
+            test "$PLATFORM_RESULT" = success
+          fi
         env:
-          RESULT: ${{ needs.platform.result }}
+          EVENT: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          PLATFORM_RESULT: ${{ needs.platform.result }}
