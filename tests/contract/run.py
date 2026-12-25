@@ -8,23 +8,37 @@
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import difflib
 import gzip
 import json
 import os
 import pathlib
+import queue
 import sys
 
 from differences import adjust
-from harness import PLATFORM, execute, take_turn
+from harness import PLATFORM, ROOT, execute, take_turn
 from scenarios import SCENARIOS
+
+SLOW_FIRST = (
+    "apply_waits_for_the_lock",
+    "codex_descriptor_refusals",
+    "interrupts",
+    "codex_descriptor_catalog",
+    "project_plans",
+    "project_inventories",
+    "status_reports",
+    "project_harnesses",
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=pathlib.Path)
 parser.add_argument("--baseline", type=pathlib.Path)
 parser.add_argument("--record", action="store_true")
 parser.add_argument("-k", default="")
+parser.add_argument("--workers", type=int, default=min((os.cpu_count() or 1) + 1, 4))
 options = parser.parse_args()
 golden = pathlib.Path(__file__).parent / "golden" / f"{PLATFORM}.json.gz"
 selected = {name: run for name, run in SCENARIOS.items() if options.k in name}
@@ -51,11 +65,39 @@ if options.record:
     sys.exit()
 
 contract = {} if options.baseline else json.loads(gzip.decompress(golden.read_bytes()))
+binary = options.binary.resolve()
+baseline = options.baseline.resolve() if options.baseline else None
+workers = max(1, min(options.workers, len(selected)))
+
+if workers == 1:
+    results = {}
+    for name, run in selected.items():
+        expected = execute(baseline, run) if baseline else contract[name]
+        actual = execute(binary, run)
+        results[name] = (adjust(name, copy.deepcopy(expected)), actual)
+else:
+    priority = {name: index for index, name in enumerate(SLOW_FIRST)}
+    ordered = sorted(selected.items(), key=lambda item: priority.get(item[0], len(SLOW_FIRST)))
+    slots = queue.SimpleQueue()
+    for index in range(workers):
+        slots.put(ROOT.parent / f"{ROOT.name}-w{index}")
+
+    def run_one(item):
+        name, run = item
+        slot = slots.get()
+        try:
+            expected = execute(baseline, run, root=slot) if baseline else contract[name]
+            actual = execute(binary, run, root=slot)
+            return name, adjust(name, copy.deepcopy(expected)), actual
+        finally:
+            slots.put(slot)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = {name: (expected, actual) for name, expected, actual in pool.map(run_one, ordered)}
+
 failed = steps = 0
-for name, run in selected.items():
-    expected = execute(options.baseline.resolve(), run) if options.baseline else contract[name]
-    actual = execute(options.binary.resolve(), run)
-    expected = adjust(name, copy.deepcopy(expected))
+for name in selected:
+    expected, actual = results[name]
     steps += len(actual)
     if expected == actual:
         print(f"ok   {name} ({len(actual)} steps)")
