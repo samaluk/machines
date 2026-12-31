@@ -17,7 +17,6 @@ runs:
         key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', 'package.lock') }}-${{ hashFiles('src/**/*.blood') }}
         restore-keys: |
           blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', 'package.lock') }}-
-    # Blood 0.0.19 needs a Clang that declares its own intrinsics (anomalyco/blood#1135).
     - if: runner.os == 'Linux'
       shell: bash
       run: |

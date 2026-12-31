@@ -1,5 +1,5 @@
 [tools]
-"github:anomalyco/blood" = "0.0.19"
+"github:anomalyco/blood" = "0.0.28"
 hk = "2.15.0"
 
 [settings]
