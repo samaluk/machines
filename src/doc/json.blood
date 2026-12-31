@@ -7,7 +7,7 @@ namespace doc
 
 priv const JSON_INVALID: str = "The JSON file could not be parsed; inspect it locally."
 
-priv fn from_std_json(v: std.json.Value) -> Value {
+priv fn from_std_json(v: std.json.Value, strict: bool) -> Value fails { exit.Failure } {
     match v {
         .Null => .Null,
         .Bool(b) => .Bool(b),
@@ -21,7 +21,7 @@ priv fn from_std_json(v: std.json.Value) -> Value {
         .Str(s) => .Str(s.clone()),
         .List(items) => {
             let out: Vec<Value> = []
-            for i in 0..items.len() { out.push(from_std_json(items.get(i))) }
+            for i in 0..items.len() { out.push(from_std_json(items.get(i), strict)?) }
             .List(out)
         },
         .Object { keys, values } => {
@@ -30,18 +30,22 @@ priv fn from_std_json(v: std.json.Value) -> Value {
                 let seen: Map<str, u64> = Map.new()
                 for i in 0..keys.len() {
                     let key = keys.get(i)
-                    let value = from_std_json(values.get(i))
-                    if (try seen.get(key)).ok() is .Some(at) { out[at].value = value }
-                    else {
+                    let value = from_std_json(values.get(i), strict)?
+                    if (try seen.get(key)).ok() is .Some(at) {
+                        if strict { fail .Refusal(JSON_INVALID.clone()) }
+                        out[at].value = value
+                    } else {
                         seen.insert(key.clone(), out.len())
                         out.push(Member { key: key.clone(), value })
                     }
                 }
             } else {
                 for i in 0..keys.len() {
-                    let value = from_std_json(values.get(i))
-                    if out.find_index({ m => m.key == keys.get(i) }) is .Some(at) { out[at].value = value }
-                    else { out.push(Member { key: keys.get(i).clone(), value }) }
+                    let value = from_std_json(values.get(i), strict)?
+                    if out.find_index({ m => m.key == keys.get(i) }) is .Some(at) {
+                        if strict { fail .Refusal(JSON_INVALID.clone()) }
+                        out[at].value = value
+                    } else { out.push(Member { key: keys.get(i).clone(), value }) }
                 }
             }
             .Object(out)
@@ -52,7 +56,13 @@ priv fn from_std_json(v: std.json.Value) -> Value {
 /// Parse JSON text, failing without echoing its contents.
 pub fn parse_json(source: str) -> Value fails { exit.Failure } {
     let parsed = try { std.json.Value.parse(source)? } catch { std.json.Bad { .. } => fail .Refusal(JSON_INVALID.clone()) }
-    from_std_json(parsed)
+    from_std_json(parsed, false)?
+}
+
+/// Protocol messages cannot use a second spelling of a key to override a field.
+pub fn parse_strict_json(source: str) -> Value fails { exit.Failure } {
+    let parsed = try { std.json.Value.parse(source)? } catch { std.json.Bad { .. } => fail .Refusal(JSON_INVALID.clone()) }
+    from_std_json(parsed, true)?
 }
 
 priv fn json_space(s: str, mut at: u64) {

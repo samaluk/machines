@@ -35,7 +35,17 @@ def _available_modules(steps):
             step["stderr"] = step["stderr"].replace("opencode-service, hex.", "opencode-service, hex, checkouts.")
 
 
+def _observer_help(steps):
+    status = "  status              Inspect machine health:"
+    for step in steps:
+        step["stdout"] = step["stdout"].replace(
+            status, "  observers           Inspect the contract for local status observers\n" + status,
+        )
+
+
 DIFFERENCES = {
+    "help_for_every_command": _observer_help,
+    "usage_errors": _observer_help,
     "status_reports": _status_reports,
     "config_refusals": _available_modules,
     "config_shape_errors": _available_modules,

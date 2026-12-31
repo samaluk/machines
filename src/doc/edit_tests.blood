@@ -8,6 +8,13 @@ priv fn refusal_of(r: Result<str, exit.Failure>) -> str {
     }
 }
 
+test "protocol JSON rejects repeated keys while ordinary JSON keeps the last value" {
+    for source in [r#"{"x":1,"\u0078":2}"#, r#"[{"x":1,"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"x":2}]"#] {
+        assert (try parse_strict_json(source)) is .Err(_)
+        assert parse_json(source)?.compact().contains(r#""x":2"#)
+    }
+}
+
 test "JSON edits match a full two-space re-serialization" {
     assert edit_json("{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"x\",\n      \"args\": [\n        \"a\"\n      ]\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\"\n}\n", [set(["mcpServers", "executor-lab"], .Object([member("url", text("https://e/mcp?connection=w")), member("type", text("http"))])), set(["mcpServers", "unrelated", "command"], text("y")), set(["added", "nested", "deep"], .List([.Int(1), .Int(2)]))])? == "{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n"
     assert edit_json("{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n", [delete(["absent"])])? == "{\n  \"provider\": {\n    \"existing\": true\n  },\n  \"mcpServers\": {\n    \"unrelated\": {\n      \"command\": \"y\",\n      \"args\": [\n        \"a\"\n      ]\n    },\n    \"executor-lab\": {\n      \"url\": \"https://e/mcp?connection=w\",\n      \"type\": \"http\"\n    }\n  },\n  \"other\": 42,\n  \"emoji\": \"café ✓\",\n  \"added\": {\n    \"nested\": {\n      \"deep\": [\n        1,\n        2\n      ]\n    }\n  }\n}\n"

@@ -25,6 +25,7 @@ python3 tests/checkouts.py "$binary" >"$logs/checkouts.log" 2>&1 & p_checkouts=$
 python3 tests/fuzz.py "$binary" >"$logs/fuzz.log" 2>&1 & p_fuzz=$!; pids="$pids $p_fuzz"
 
 status=0
+python3 tests/observers.py "$binary" || status=1
 python3 tests/contract/run.py "$binary" || status=1
 wait "$p_checkouts" || status=1
 wait "$p_fuzz" || status=1

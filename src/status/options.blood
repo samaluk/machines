@@ -34,6 +34,7 @@ pub struct Host {
     pub disks: Vec<Disk>
     pub tcp: Vec<Listener>
     pub mounts: Vec<Mount>
+    pub observers: Vec<str>
 }
 
 pub struct Origin {
@@ -60,7 +61,7 @@ priv fn minutes(v: doc.Value, key: str) -> f64 fails { doc.Invalid } {
 }
 
 priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
-    doc.shape(v, at, ["name", "os", "hostname", "ssh", "schedule", "disks", "tcp", "mounts"])?
+    doc.shape(v, at, ["name", "os", "hostname", "ssh", "schedule", "disks", "tcp", "mounts", "observers"])?
     let os = doc.need_str(v, at, "os")?
     doc.one_of(os, "$at.os", ["darwin", "linux"])?
     let hostname = doc.opt_str(v, at, "hostname")?
@@ -105,7 +106,14 @@ priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
             path,
         })
     }
-    Host { name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
+    let observers = doc.opt_strs(v, at, "observers")? ?? []
+    doc.ensure(observers.len() <= MAX_OBSERVERS, "$at.observers", "expected at most $MAX_OBSERVERS observers")?
+    for i in 0..observers.len() {
+        let id = observers[i].clone()
+        doc.ensure(doc.is_slug(id, "-_") && id.len() <= 48, "$at.observers", "expected a lowercase ID starting with a letter, up to 48 bytes")?
+        for j in 0..i { doc.ensure(observers[j] != id, "$at.observers", "expected distinct IDs")? }
+    }
+    Host { observers, name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
 }
 
 pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {

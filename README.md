@@ -329,6 +329,92 @@ ssh = "desktop"
 
 Use `machines status --local` to check only the current host.
 
+### Add a local status check
+
+Run `machines observers discover` for the JSON contract, limits and sample
+messages. Discovery never runs an observer. The compiled module registry is for
+built-ins. An observer can be any executable that reads one JSON request on
+stdin and writes one check on stdout.
+
+**Only grant programs you trust.** Observers run as you, without a sandbox.
+They can read files, use the network and change your machine. The grant pins
+the program itself. Review its interpreter, imports and any other dependencies
+separately. Keep the grant directory and its parents under your control,
+outside shared repositories.
+
+For example, add `observers` to the existing entry for the local host.
+
+```toml
+[[status.hosts]]
+name = "Laptop"
+os = "darwin"
+observers = ["minimum"]
+```
+
+Each host can request up to eight distinct IDs matching
+`^[a-z][a-z0-9_-]{0,47}$`. Only `status` runs them, in order, on the selected
+host. A repository can request an ID but cannot supply the local grant.
+An SSH peer uses its own config and grants.
+
+Save this example as a standalone executable. It uses Python 3 for JSON
+parsing. Adjust the absolute interpreter path before reviewing the file.
+
+```python
+#!/usr/bin/python3
+import json
+import sys
+
+request = json.load(sys.stdin)
+if request["protocol"] != "observe.v1":
+    sys.exit(1)
+version = request["facts"]["versions"].get("mise")
+state, detail = "unknown", "mise version unavailable"
+if version:
+    state = "ok" if tuple(map(int, version.split("."))) >= (2026, 11, 12) else "attention"
+    detail = f"Found mise {version}, minimum 2026.11.12"
+print(json.dumps(dict(protocol="observe.v1", state=state, detail=detail)))
+```
+
+Use `chmod 700` on the program. Calculate its SHA-256 with `shasum -a 256`
+on macOS or `sha256sum` on Linux. Create `~/.config/machines/observers`
+with mode `0700`. Save the following as `minimum.json` there with mode
+`0600`, substituting your paths, exact host name and digest. Use absolute
+paths without symlinks for the active config, program and grant directory.
+You must own the program, directory and grant.
+
+```json
+{
+  "protocol": "observe.v1",
+  "config": "/absolute/path/machines.config.toml",
+  "host": "Laptop",
+  "executable": "/absolute/path/minimum",
+  "sha256": "<64 lowercase hexadecimal digits>",
+  "versions": ["mise"]
+}
+```
+
+Run `machines status --local --json` and look for `Observer / minimum`.
+Machines runs a temporary copy of the verified bytes in the grant directory
+with no arguments, an empty environment and working directory `/`. Avoid
+relying on the original program location. The program must be owner-executable
+and cannot be group- or world-writable. The size limits are 16 MiB for the
+program and 16 KiB for the grant.
+
+- Input is one UTF-8 JSON line, such as
+  `{"protocol":"observe.v1","facts":{"versions":{"mise":"2026.12.1"}}}`.
+  Only available local versions named in the grant are included. Set
+  `status.versions` to probe tools beyond mise. An empty grant list shares none.
+- Exit zero and print one UTF-8 JSON object with exactly `protocol`, `state`
+  and `detail`. Both messages are limited to 4,096 bytes each. Use a single
+  nonblank line of up to 256 bytes for `detail`. Keep it safe to publish
+  in reports and dashboards. Duplicate keys and control characters are invalid.
+- `ok` and `info` leave health unchanged. `attention` and `unknown` count as
+  problems. A missing grant, digest mismatch, failure, two-second timeout or
+  invalid reply produces an `unknown` check. Stderr is discarded.
+
+Review changes before updating a digest. Rerun status to recover. Delete the
+grant to revoke trust and remove the ID from the host to retire the check.
+
 ## Preview Codex features
 
 In your installation, create a TOML policy with only the boolean flags you
