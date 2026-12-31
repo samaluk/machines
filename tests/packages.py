@@ -53,9 +53,13 @@ case "$*" in
   "-C $HOME ls --installed --json") cat "$HOME/installed.json" ;;
   "-C $HOME outdated --json") cat "$HOME/updates.json" ;;
   "-C $HOME latest "*" --minimum-release-age 0s") cat "$HOME/latest" ;;
-  "-C $HOME/jobs tasks ls --hidden --include-global --json") cat "$HOME/tasks" ;;
+  "-C $HOME/jobs tasks ls --hidden --json")
+    [ "$MISE_TASK_LS_GLOBAL" = 1 ] || exit 2
+    cat "$HOME/tasks" ;;
   "-C $HOME/jobs tasks history refresh.sh --json") cat "$HOME/script.json" ;;
-  "-C $HOME/jobs tasks history refresh --json") cat "$HOME/runs.json" ;;
+  "-C $HOME/jobs tasks history refresh --json")
+    [ "$MISE_TASK_LS_GLOBAL" = 0 ] || exit 2
+    cat "$HOME/runs.json" ;;
   *) exit 3 ;;
 esac""")
         c.stub("ssh", 'cat "$HOME/peer.json" || exit 255')
@@ -70,7 +74,8 @@ esac""")
         self.case.write("machines.config.json", data)
 
     def cli(self, *args, code=0):
-        step = self.case.run("status", *args, env={"MACHINES_CONFIG": str(self.case.path("machines.config.json"))})
+        env = {"MACHINES_CONFIG": str(self.case.path("machines.config.json")), "MISE_TASK_LS_GLOBAL": "0"}
+        step = self.case.run("status", *args, env=env)
         self.assertEqual(step["code"], code, step["stderr"] + step["stdout"])
         self.assertNotIn("/private/config", step["stdout"])
         self.assertNotIn("/private/token", step["stdout"])
@@ -151,6 +156,12 @@ esac""")
         self.case.write("tasks", [dict(name="refresh", file=None)])
         self.case.write("runs.json", [preview])
         self.assertEqual(self.local_status(1)["jobs"]["daily"]["reason"], "no-run")
+
+    def test_failed_listing_never_uses_history_or_grace(self):
+        self.configure(jobs=[dict(self.job, graceUntil=ago(-60))])
+        self.case.path("tasks").unlink()
+        self.assertEqual(self.local_status(1)["jobs"]["daily"]["reason"], "unavailable")
+        self.assertNotIn("tasks history refresh", (self.case.root / "log").read_text())
 
     def test_script_identity(self):
         script = dict(name="refresh", file="/tasks/refresh.sh", history={"task": "refresh.sh"})

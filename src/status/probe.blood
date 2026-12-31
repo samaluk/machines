@@ -22,6 +22,7 @@ pub fn iso(t: std.time.Timestamp) -> str {
 priv struct ProbeEnv {
     signal: Option<i32>
     base_env: Vec<(str, str)>
+    overrides: Vec<(str, Option<str>)> = []
 }
 
 priv fn observe(place: Place, argv: Vec<str>, timeout: u64, env: ProbeEnv) -> Option<str> needs { host.Proc } {
@@ -32,6 +33,7 @@ priv fn observe(place: Place, argv: Vec<str>, timeout: u64, env: ProbeEnv) -> Op
         base_env: .Some(env.base_env.clone()),
         timeout_ns: host.seconds(timeout),
     }
+    command.env.append_cloned(env.overrides)
     let .Some(result) = (try host.capture_signal(command, env.signal)).ok() else { return .None }
     if result.code == 0 { .Some(result.stdout) } else { .None }
 }
