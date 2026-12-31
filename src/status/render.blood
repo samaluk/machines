@@ -24,14 +24,17 @@ pub fn Snapshot.value(s: Snapshot) -> doc.Value {
     for (started, state) in s.recent {
         recent.push(.Object([doc.member("startedAt", doc.text(started)), doc.member("status", doc.text(state))]))
     }
-    .Object([
+    let fields: Vec<doc.Member> = [
         doc.member("host", doc.text(s.host)),
         doc.member("checkedAt", doc.text(s.checked_at)),
         doc.member("checks", .List(checks)),
         doc.member("versions", .Object(versions)),
         doc.member("disks", .List(disks)),
         doc.member("recent", .List(recent)),
-    ])
+    ]
+    if s.packages.len() > 0 { fields.push(doc.member("packages", .Object(s.packages.clone()))) }
+    if s.jobs.len() > 0 { fields.push(doc.member("jobs", .Object(s.jobs.clone()))) }
+    .Object(fields)
 }
 
 pub fn Report.value(r: Report) -> doc.Value {
@@ -43,6 +46,18 @@ pub fn Report.value(r: Report) -> doc.Value {
 priv fn state_named(name: str, at: str) -> health.State fails { doc.Invalid } {
     doc.one_of(name, at, ["ok", "attention", "unknown", "info"])?
     if name == "ok" { .Ok } else if name == "attention" { .Attention } else if name == "info" { .Info } else { .Unknown }
+}
+
+priv fn peer_facts(v: doc.Value, key: str, limit: u64) -> Vec<doc.Member> fails { doc.Invalid } {
+    let .Some(data) = v.get(key) else { return [] }
+    let rows = doc.members(data, key)?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(row.key.clone())
+        doc.ensure(row.value is .Object(_), key, "expected a fact")?
+    }
+    validate_ids(ids, key, limit)?
+    rows
 }
 
 /// A peer's own report.
@@ -71,7 +86,15 @@ priv fn decode_snapshot(v: doc.Value) -> Snapshot fails { doc.Invalid } {
     for r in doc.items(doc.need(v, "", "recent")?, "recent")? {
         recent.push((doc.need_str(r, "recent", "startedAt")?, doc.need_str(r, "recent", "status")?))
     }
-    Snapshot { host: doc.need_str(v, "", "host")?, checked_at: doc.need_str(v, "", "checkedAt")?, checks, versions, disks, recent }
+    let packages = peer_facts(v, "packages", MAX_PACKAGES)?
+    let jobs = peer_facts(v, "jobs", MAX_JOBS)?
+    for job in jobs {
+        let state = state_named(doc.need_str(job.value, "jobs", "state")?, "jobs.state")?
+        let _ = doc.need_str(job.value, "jobs", "task")?
+        let _ = doc.need_str(job.value, "jobs", "reason")?
+        doc.ensure(checks.any({ c => c.name == "Job / ${job.key}" && c.state == state }), "jobs", "expected a matching job check")?
+    }
+    Snapshot { packages, jobs, host: doc.need_str(v, "", "host")?, checked_at: doc.need_str(v, "", "checkedAt")?, checks, versions, disks, recent }
 }
 
 priv fn steps(c: health.Check) -> Vec<str> {

@@ -329,6 +329,77 @@ ssh = "desktop"
 
 Use `machines status --local` to check only the current host.
 
+### Watch packages and jobs
+
+Add watches to a status host. Each ID starts with a lowercase letter and
+uses up to 48 lowercase letters, digits, underscores or hyphens. Use
+`machines status --local --json` to see `packages` and `jobs` keyed by
+ID. The host's `checkedAt` dates the observations. With no watches, status
+omits these fields and runs no extra probes.
+
+```toml
+[[status.hosts]]
+name = "Build"
+os = "linux"
+packages = [{ id = "runtime", tool = "node" }]
+
+[[status.hosts.jobs]]
+id = "daily"
+task = "refresh"
+maxAgeMinutes = 1560
+systemd = "refresh.timer"
+```
+
+**Packages** are informational, including newer releases and unavailable
+version data. The existing Tools check still flags missing installations.
+Use up to 16 watches per host. The tool name must match the key in
+`mise ls --current --json` for the configured setup directory. Status
+uses native version strings and never sorts them. Release queries can
+use the network or mise's cache.
+
+| Fact | Source and meaning |
+| --- | --- |
+| `selected` | `mise ls --current --json` gives the request, resolved version and installation flag for each selection. |
+| `installed` | `mise ls --installed --json` includes inactive versions. An empty list means none found. A null means unavailable. |
+| `published` | `mise latest TOOL --minimum-release-age 0s` gives the backend's latest release. |
+| `selected[].eligible` | `mise outdated --json` gives an update within the request and release policy. Only matching rows receive a candidate. |
+
+A missing selection differs from an unavailable inventory. An omitted update
+is `unreported`, which can also happen when a backend fails. A null candidate
+doesn't establish that the tool is current. For a self-updating macOS app,
+use an entry such as
+`{ id = "editor", tool = "github:example/editor", bundle = "Editor.app", seed = "5.0" }`.
+Machines reads the installed version from the bundle's
+`CFBundleShortVersionString` under `/Applications`. The optional seed records
+the initial version. The app manages its own updates.
+
+**Jobs** require an existing mise task and a positive `maxAgeMinutes`.
+Use up to eight per host. The configured mise executable reads task names
+and history in the setup directory or the job's optional `directory`
+(absolute or starting with `~/`). Use a trusted directory. Status never runs
+the job. Specify the canonical task name and exact execution `args`, which
+default to `[]`. A preview with different arguments, a skipped task or a
+cache hit cannot refresh a result. Use a separate task for scheduled work
+if manual runs would have identical arguments.
+
+The most recent matching execution must succeed with exit code zero.
+Freshness counts from completion. A future `graceUntil` timestamp such as
+`"2027-01-02T12:00:00Z"` allows an empty matching history until that fixed
+deadline. A missing task, a failed or stale run, and unreadable evidence
+still need attention. Each job reports its state, reason and last observed
+start time when available.
+
+Optionally require a loaded, enabled and active Linux user timer with
+`systemd`, or a loaded macOS agent with `launchd = "com.example.refresh"`.
+Machines checks launchd's disabled list and last exit code. Add both
+`hour = 4` and `minute = 15` to require a matching local calendar entry.
+The scheduler and task history are independent evidence.
+
+Set `notify = false` on a job in the publisher's configuration if another
+consumer sends its alerts. The check remains visible and affects status.
+Set `unreachable = "info"` on an optional SSH peer to tolerate an offline
+host. When reachable, the peer still reports its own checks and policy.
+
 ### Add a local status check
 
 Run `machines observers discover` for the JSON contract, limits and sample
@@ -404,6 +475,10 @@ program and 16 KiB for the grant.
   `{"protocol":"observe.v1","facts":{"versions":{"mise":"2026.12.1"}}}`.
   Only available local versions named in the grant are included. Set
   `status.versions` to probe tools beyond mise. An empty grant list shares none.
+  Optional grant fields `"packages": ["runtime"]` and `"jobs": ["daily"]`
+  select local IDs from the status snapshot. Their records appear under
+  `facts.packages` and `facts.jobs` only for selected IDs. Existing grants
+  continue to receive versions alone.
 - Exit zero and print one UTF-8 JSON object with exactly `protocol`, `state`
   and `detail`. Both messages are limited to 4,096 bytes each. Use a single
   nonblank line of up to 256 bytes for `detail`. Keep it safe to publish

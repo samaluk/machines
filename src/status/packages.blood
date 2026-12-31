@@ -1,0 +1,162 @@
+namespace status
+
+const MAX_PACKAGES: u64 = 16
+
+pub struct Package {
+    id: str
+    tool: str
+    bundle: str
+    seed: Option<str>
+}
+
+priv fn version_text(text: str) -> bool {
+    if text.len() == 0 || text.len() > 256 { return false }
+    for c: u32 in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) { return false }
+    }
+    true
+}
+
+priv fn decode_package(v: doc.Value, at: str, os: str) -> Package fails { doc.Invalid } {
+    doc.shape(v, at, ["id", "tool", "bundle", "seed"])?
+    let tool = doc.need_str(v, at, "tool")?
+    doc.ensure(doc.is_label(tool, "-_.+:/@") && tool.len() <= 160, "$at.tool", "expected a mise tool name")?
+    let bundle = doc.opt_str(v, at, "bundle")? ?? ""
+    if v.has("bundle") {
+        doc.ensure(os == "darwin" && doc.is_label(bundle, "-_. ") && bundle.ends_with(".app"), "$at.bundle", "expected an app name on macOS")?
+    }
+    let seed = doc.opt_str(v, at, "seed")?
+    if seed is .Some(s) { doc.ensure(bundle.len() > 0 && version_text(s), "$at.seed", "expected a bundle seed version")? }
+    Package { id: doc.need_str(v, at, "id")?, tool, bundle, seed }
+}
+
+priv struct Release {
+    published: Option<str>
+    bundle: Option<str>
+}
+
+priv fn read_version(reply: Option<str>) -> Option<str> {
+    if reply is .Some(raw) && version_text(raw.trim()) { return .Some(raw.trim()) }
+    .None
+}
+
+priv fn probe_release(p: Package, place: Place, env: ProbeEnv) -> Release needs { host.Proc } {
+    let bundle: Option<str> = .None
+    if p.bundle.len() > 0 {
+        bundle = read_version(observe(place, ["plutil", "-extract", "CFBundleShortVersionString", "raw", "/Applications/${p.bundle}/Contents/Info.plist"], 5, env))
+    }
+    let published = read_version(observe(place, [place.mise.clone(), "-C", place.directory.clone(), "latest", p.tool.clone(), "--minimum-release-age", "0s"], 10, env))
+    Release { published, bundle }
+}
+
+priv fn rows_for(v: doc.Value, name: str) -> Vec<doc.Value> fails { doc.Invalid } {
+    doc.ensure(v is .Object(_), "", "expected mise inventory")?
+    let .Some(rows) = v.get(name) else { return [] }
+    let values = doc.items(rows, "")?
+    doc.ensure(values.len() > 0 && values.len() <= 256, "", "expected version records")?
+    values
+}
+
+priv fn version_field(row: doc.Value, key: str) -> str fails { doc.Invalid } {
+    let value = doc.need_str(row, "", key)?
+    doc.ensure(version_text(value), key, "expected a version")?
+    value
+}
+
+priv fn installed_versions(data: doc.Value, tool: str) -> Vec<str> fails { doc.Invalid } {
+    let versions: Vec<str> = []
+    for row in rows_for(data, tool)? {
+        doc.ensure(doc.opt_bool(row, "", "installed")? ?? false, "", "expected an installed version")?
+        versions.push(version_field(row, "version")?)
+    }
+    versions
+}
+
+priv struct Selection {
+    requested: str
+    version: str
+    installed: bool
+    source: doc.Value
+}
+
+priv fn selections(data: doc.Value, tool: str) -> Vec<Selection> fails { doc.Invalid } {
+    let selected: Vec<Selection> = []
+    for row in rows_for(data, tool)? {
+        let .Some(installed) = doc.opt_bool(row, "", "installed")? else { fail doc.invalid("", "missing installation state") }
+        let source = if row.get("source") is .Some(value) { value.to_owned() } else { doc.Value.Null }
+        selected.push(Selection { requested: version_field(row, "requested_version")?, version: version_field(row, "version")?, installed, source })
+    }
+    selected
+}
+
+priv fn candidate(data: doc.Value, tool: str, selected: Vec<Selection>) -> Option<(u64, str)> fails { doc.Invalid } {
+    doc.ensure(data is .Object(_), "", "expected mise update results")?
+    let .Some(row) = data.get(tool) else { return .None }
+    doc.ensure(doc.need_str(row, "", "name")? == tool, "", "unexpected tool")?
+    let requested = version_field(row, "requested")?
+    let _ = doc.need(row, "", "current")?
+    let current = doc.loose_str(row, "", "current")?
+    let source = if row.get("source") is .Some(value) { value.to_owned() } else { doc.Value.Null }
+    let index: Option<u64> = .None
+    for i in 0..selected.len() {
+        let s = selected[i].clone()
+        if s.source.same(source) && s.requested == requested && current == (if s.installed { .Some(s.version.clone()) } else { .None }) {
+            doc.ensure(index is .None, "", "ambiguous update")?
+            index = .Some(i)
+        }
+    }
+    let .Some(i) = index else { fail doc.invalid("", "unmatched update") }
+    .Some((i, version_field(row, "latest")?))
+}
+
+priv fn add_package(p: Package, tools: doc.Value, installs: doc.Value, updates: doc.Value, release: Release, mut own: Snapshot) {
+    let app = p.bundle.len() > 0
+    let rows: Vec<doc.Value> = []
+    let labels: Vec<str> = []
+    let installed: Option<Vec<str>> = .None
+    let selection = "self-managed"
+    let eligibility = "self-managed"
+    if app {
+        if release.bundle is .Some(version) { installed = .Some([version.clone()]) }
+        if p.seed is .Some(seed) { labels.push("seed $seed") }
+        labels.push("self-managed")
+    } else {
+        installed = (try installed_versions(installs, p.tool)).ok()
+        selection = "unavailable"
+        eligibility = "unavailable"
+        if (try selections(tools, p.tool)).ok() is .Some(selected) {
+            selection = if selected.len() > 0 { "selected" } else { "missing" }
+            let update: Option<(u64, str)> = .None
+            if (try candidate(updates, p.tool, selected)) is .Ok(found) {
+                update = found.clone()
+                eligibility = if found is .Some(_) { "reported" } else { "unreported" }
+            }
+            for i in 0..selected.len() {
+                let s = selected[i].clone()
+                let target: Option<str> = .None
+                if update is .Some(pair) && pair.0 == i { target = .Some(pair.1.clone()) }
+                labels.push("selected ${s.version} (requested ${s.requested})")
+                if target is .Some(t) { labels.push("eligible $t") }
+                rows.push(.Object([
+                    doc.member("requested", doc.text(s.requested)), doc.member("version", doc.text(s.version)),
+                    doc.member("installed", .Bool(s.installed)), doc.member("eligible", doc.opt_text(target)),
+                ]))
+            }
+        }
+        if selection != "selected" { labels.push("selection $selection") }
+        if eligibility != "reported" { labels.push("eligible update $eligibility") }
+    }
+    let versions = if installed is .Some(v) { if v.len() == 0 { "none" } else { std.text.join(v, ", ") } } else { "unavailable" }
+    labels.push("installed $versions")
+    labels.push("published ${release.published ?? "unavailable"}")
+    own.checks.push(health.check("Package / ${p.id}", .Info, std.text.join(labels, " · "), "", ""))
+    own.packages.push(doc.member(p.id, .Object([
+        doc.member("tool", doc.text(p.tool)), doc.member("selfManaged", .Bool(app)),
+        doc.member("source", doc.text(if app { "bundle" } else { "mise" })),
+        doc.member("bundle", if app { doc.text(p.bundle) } else { .Null }),
+        doc.member("seed", doc.opt_text(p.seed)), doc.member("selection", doc.text(selection)),
+        doc.member("selected", .List(rows)), doc.member("eligibility", doc.text(eligibility)),
+        doc.member("installed", if installed is .Some(v) { doc.texts(v) } else { .Null }),
+        doc.member("published", doc.opt_text(release.published)),
+    ])))
+}

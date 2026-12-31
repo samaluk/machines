@@ -34,6 +34,9 @@ pub struct Host {
     pub disks: Vec<Disk>
     pub tcp: Vec<Listener>
     pub mounts: Vec<Mount>
+    pub packages: Vec<Package>
+    pub jobs: Vec<Job>
+    pub optional_peer: bool
     pub observers: Vec<str>
 }
 
@@ -60,8 +63,16 @@ priv fn minutes(v: doc.Value, key: str) -> f64 fails { doc.Invalid } {
     found
 }
 
+priv fn validate_ids(ids: Vec<str>, at: str, limit: u64) fails { doc.Invalid } {
+    doc.ensure(ids.len() <= limit, at, "expected at most $limit entries")?
+    for i in 0..ids.len() {
+        doc.ensure(doc.is_slug(ids[i], "-_") && ids[i].len() <= 48, at, "expected a lowercase ID starting with a letter, up to 48 bytes")?
+        for j in 0..i { doc.ensure(ids[j] != ids[i], at, "expected distinct IDs")? }
+    }
+}
+
 priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
-    doc.shape(v, at, ["name", "os", "hostname", "ssh", "schedule", "disks", "tcp", "mounts", "observers"])?
+    doc.shape(v, at, ["name", "os", "hostname", "ssh", "schedule", "disks", "tcp", "mounts", "observers", "packages", "jobs", "unreachable"])?
     let os = doc.need_str(v, at, "os")?
     doc.one_of(os, "$at.os", ["darwin", "linux"])?
     let hostname = doc.opt_str(v, at, "hostname")?
@@ -107,13 +118,26 @@ priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
         })
     }
     let observers = doc.opt_strs(v, at, "observers")? ?? []
-    doc.ensure(observers.len() <= MAX_OBSERVERS, "$at.observers", "expected at most $MAX_OBSERVERS observers")?
-    for i in 0..observers.len() {
-        let id = observers[i].clone()
-        doc.ensure(doc.is_slug(id, "-_") && id.len() <= 48, "$at.observers", "expected a lowercase ID starting with a letter, up to 48 bytes")?
-        for j in 0..i { doc.ensure(observers[j] != id, "$at.observers", "expected distinct IDs")? }
+    validate_ids(observers, "$at.observers", MAX_OBSERVERS)?
+    let unreachable = doc.opt_str(v, at, "unreachable")? ?? "unknown"
+    doc.one_of(unreachable, "$at.unreachable", ["unknown", "info"])?
+    let packages: Vec<Package> = []
+    let package_ids: Vec<str> = []
+    for item in doc.opt_items(v, at, "packages")? {
+        let package = decode_package(item, "$at.packages", os)?
+        package_ids.push(package.id.clone())
+        packages.push(package)
     }
-    Host { observers, name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
+    validate_ids(package_ids, "$at.packages", MAX_PACKAGES)?
+    let jobs: Vec<Job> = []
+    let job_ids: Vec<str> = []
+    for item in doc.opt_items(v, at, "jobs")? {
+        let job = decode_job(item, "$at.jobs", os)?
+        job_ids.push(job.id.clone())
+        jobs.push(job)
+    }
+    validate_ids(job_ids, "$at.jobs", MAX_JOBS)?
+    Host { packages, jobs, optional_peer: unreachable == "info", observers, name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
 }
 
 pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {

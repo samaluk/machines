@@ -34,11 +34,12 @@ priv fn quiet(argv: Vec<str>) -> Option<str> needs { host.Os } {
 
 /// Notify only when the set of problems changes. On macOS the notification opens the dashboard
 /// through terminal-notifier when mise provides it.
-priv fn notify(report: Report, page: str, place: Place) needs { host.Os } fails { exit.Failure } {
+priv fn notify(report: Report, page: str, place: Place, options: Options) needs { host.Os } fails { exit.Failure } {
     let state_file = "${place.context.home}/.local/state/machines/health-notification.json"
     let issues: Vec<str> = []
     for s in report.hosts {
         for c in s.checks {
+            if options.hosts.any({ h => h.name == s.host && h.jobs.any({ j => !j.notify && c.name == "Job / ${j.id}" }) }) { continue }
             if c.needs_attention() { issues.push("${s.host}: ${c.name}") }
         }
     }
@@ -80,7 +81,7 @@ pub fn run(options: Option<Options>, installation: registry.Installation, place:
         let page = std.path.join(directory, "machine-health.html")
         publish(std.path.join(directory, "machine-health.json"), "${report.value().json()}\n")?
         publish(page, report.page())?
-        if request.notify { notify(report, page, place)? }
+        if request.notify { notify(report, page, place, settings)? }
     }
     if !request.json { host.print(report.text())? }
     else if request.local { host.print(report.hosts[0].value().json())? }

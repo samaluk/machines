@@ -1,0 +1,181 @@
+namespace status
+
+const MAX_JOBS: u64 = 8
+
+pub struct Job {
+    id: str
+    task: str
+    directory: Option<str>
+    args: Vec<str>
+    minutes: f64
+    grace: Option<std.time.Timestamp>
+    launchd: Option<str>
+    systemd: Option<str>
+    hour: Option<i64>
+    minute: Option<i64>
+    notify: bool
+}
+
+priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } {
+    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "launchd", "systemd", "hour", "minute", "notify"])?
+    let task = doc.need_str(v, at, "task")?
+    doc.ensure(doc.is_label(task, "-_./:"), "$at.task", "expected a canonical mise task name")?
+    let directory = doc.opt_str(v, at, "directory")?
+    if directory is .Some(d) { doc.ensure(d.starts_with("/") || d.starts_with("~/"), "$at.directory", "expected an absolute or home-relative path")? }
+    let minutes = doc.number(doc.need(v, at, "maxAgeMinutes")?, "$at.maxAgeMinutes")?
+    doc.ensure(minutes > 0.0, "$at.maxAgeMinutes", "expected a positive number of minutes")?
+    let grace: Option<std.time.Timestamp> = .None
+    if doc.opt_str(v, at, "graceUntil")? is .Some(t) {
+        grace = (try std.time.parse_rfc3339(t)).ok()
+        doc.ensure(grace is .Some(_), "$at.graceUntil", "expected an RFC 3339 timestamp")?
+    }
+    let launchd = doc.opt_str(v, at, "launchd")?
+    let systemd = doc.opt_str(v, at, "systemd")?
+    if systemd is .Some(unit) {
+        doc.ensure(os == "linux" && doc.is_label(unit, "-_.@") && unit.ends_with(".timer"), "$at.systemd", "expected a Linux user timer")?
+    }
+    if launchd is .Some(label) {
+        doc.ensure(os == "darwin" && doc.is_label(label, "-_."), "$at.launchd", "expected a macOS LaunchAgent label")?
+    }
+    let hour = doc.opt_int(v, at, "hour")?
+    let minute = doc.opt_int(v, at, "minute")?
+    if hour is .Some(_) || minute is .Some(_) {
+        doc.ensure(launchd is .Some(_) && hour is .Some(h) && h >= 0 && h < 24 && minute is .Some(m) && m >= 0 && m < 60, at, "expected launchd with hour and minute")?
+    }
+    Job {
+        id: doc.need_str(v, at, "id")?, task, directory, args: doc.opt_strs(v, at, "args")? ?? [],
+        minutes, grace, launchd, systemd, hour, minute, notify: doc.opt_bool(v, at, "notify")? ?? true,
+    }
+}
+
+priv struct JobResult {
+    state: health.State
+    reason: str
+    detail: str
+    started: Option<str> = .None
+}
+
+priv fn history_key(tasks: doc.Value, task: str) -> Option<str> fails { doc.Invalid } {
+    let display_match: Option<str> = .None
+    for row in doc.items(tasks, "")? {
+        let name = doc.need_str(row, "", "name")?
+        let key = name.clone()
+        if row.get("history") is .Some(summary) && !(summary is .Null) {
+            key = doc.need_str(summary, "", "task")?
+        } else if doc.loose_str(row, "", "file")? is .Some(path) {
+            let names = name.split(":")
+            let leaf = names[names.len() - 1].clone()
+            let parts = path.split("/")
+            let file = parts[parts.len() - 1].clone()
+            if file.starts_with("$leaf.") { key.push(file[leaf.len()..]) }
+        }
+        if key == task { return .Some(key) }
+        if name == task {
+            doc.ensure(display_match is .None && doc.is_label(key, "-_./:"), "", "ambiguous task identity")?
+            display_match = .Some(key)
+        }
+    }
+    display_match
+}
+
+priv fn job_history(job: Job, key: str, history: doc.Value, now: std.time.Timestamp) -> JobResult fails { doc.Invalid } {
+    let matches: Vec<doc.Value> = []
+    for row in doc.items(history, "")? {
+        doc.ensure(doc.need_str(row, "", "task")? == key, "", "unexpected task")?
+        let args = doc.strings(doc.need(row, "", "args")?, "")?
+        if !doc.texts(args).same(doc.texts(job.args)) { continue }
+        let state = doc.need_str(row, "", "status")?
+        if state == "skipped" || state == "cached" || state == "restored" { continue }
+        doc.one_of(state, "", ["ok", "failed", "cancelled", "canceled", "timeout"])?
+        let duration = doc.number(doc.need(row, "", "duration_ms")?, "")?
+        doc.ensure(duration >= 0.0, "", "invalid duration")?
+        matches.push(row.clone())
+    }
+    let runs = decode_runs(.List(matches))?
+    if runs.len() == 0 {
+        if job.grace is .Some(deadline) && now.ns < deadline.ns {
+            return JobResult { state: .Info, reason: "grace", detail: "Awaiting first matching run until ${iso(deadline)}" }
+        }
+        return JobResult { state: .Attention, reason: "no-run", detail: "No matching execution recorded" }
+    }
+    let latest: u64 = 0
+    for i in 1..runs.len() {
+        if runs[i].at.ns > runs[latest].at.ns { latest = i }
+    }
+    let run = runs[latest].clone()
+    let age = seconds_since(run.at, now) - run.duration_ms / 1000.0
+    doc.ensure(age >= -300.0, "", "future completion")?
+    let started: Option<str> = .Some(run.started.clone())
+    if run.status != "ok" || !(run.exit_code is .Some(c) && c == 0) {
+        return JobResult { state: .Attention, reason: "failed", detail: "Last matching run failed (${run.started})", started }
+    }
+    if age / 60.0 > job.minutes {
+        return JobResult { state: .Attention, reason: "stale", detail: "Last success ${whole_minutes(age)}m ago (limit ${doc.number_text(job.minutes)}m)", started }
+    }
+    JobResult { state: .Ok, reason: "fresh", detail: "Succeeded ${whole_minutes(if age < 0.0 { 0.0 } else { age })}m ago", started }
+}
+
+priv fn launch_calendar(text: str, hour: i64, minute: i64) -> bool {
+    let h = false
+    let m = false
+    for line in text.split("\n") {
+        let item = line.trim()
+        if item.contains("{") || item.contains("}") { h = false; m = false }
+        if item == "\"Hour\" => $hour" { h = true }
+        if item == "\"Minute\" => $minute" { m = true }
+        if h && m { return true }
+    }
+    false
+}
+
+priv fn schedule_ready(job: Job, place: Place, env: ProbeEnv) -> Option<bool> needs { host.Proc } {
+    if job.systemd is .Some(unit) {
+        let query: Vec<str> = ["systemctl", "--user", "show", unit.clone(), "-p", "ActiveState", "-p", "LoadState", "-p", "UnitFileState"]
+        let .Some(reply) = observe(place, query, 5, env) else { return .None }
+        if !reply.contains("LoadState=") { return .None }
+        return .Some(systemd_check(reply, unit).state is .Ok)
+    }
+    if job.launchd is .Some(label) {
+        let domain = "gui/${std.os.current_euid() ?? 0}"
+        let .Some(disabled) = observe(place, ["launchctl", "print-disabled", domain.clone()], 5, env) else { return .None }
+        if !disabled.contains("disabled services") { return .None }
+        for line in disabled.split("\n") {
+            if line.trim() == "\"$label\" => disabled" || line.trim() == "\"$label\" => true" { return .Some(false) }
+        }
+        let .Some(reply) = observe(place, ["launchctl", "print", "$domain/$label"], 5, env) else { return .None }
+        if !(launchd_check(reply, label, place.mise).state is .Ok) { return .Some(false) }
+        if job.hour is .Some(h) && job.minute is .Some(m) { return .Some(launch_calendar(reply, h, m)) }
+    }
+    .Some(true)
+}
+
+priv fn probe_job(job: Job, place: Place, now: std.time.Timestamp, env: ProbeEnv) -> JobResult needs { host.Proc } {
+    let missing = JobResult { state: .Unknown, reason: "unavailable", detail: "Task or scheduler evidence unavailable" }
+    let .Some(ready) = schedule_ready(job, place, env) else { return missing }
+    if !ready { return JobResult { state: .Attention, reason: "schedule", detail: "Schedule disabled, failed or misconfigured" } }
+    let dir = if job.directory is .Some(d) { place.context.expand(d) } else { place.directory.clone() }
+    let list: Vec<str> = [place.mise.clone(), "-C", dir.clone(), "tasks", "ls", "--hidden", "--include-global", "--json"]
+    let .Some(raw) = observe(place, list, 5, env) else { return missing }
+    let .Some(tasks) = (try doc.parse_strict_json(raw)).ok() else { return missing }
+    let .Ok(found) = (try history_key(tasks, job.task)) else { return missing }
+    let .Some(key) = found else { return JobResult { state: .Attention, reason: "missing", detail: "Task missing from mise" } }
+    let query: Vec<str> = [place.mise.clone(), "-C", dir, "tasks", "history", key.clone(), "--json"]
+    let .Some(reply) = observe(place, query, 5, env) else { return missing }
+    let .Some(history) = (try doc.parse_strict_json(reply)).ok() else { return missing }
+    job_history(job, key, history, now) ?? missing
+}
+
+priv fn add_job(job: Job, result: JobResult, place: Place, mut own: Snapshot) {
+    let action = ""
+    let fix = ""
+    if result.state is .Attention | .Unknown {
+        let dir = if job.directory is .Some(d) { place.context.expand(d) } else { place.directory.clone() }
+        action = "${shell_word(place.mise)} -C ${shell_word(dir)} tasks history ${job.task}"
+        fix = "Check the task declaration, schedule and last execution before retrying."
+    }
+    own.checks.push(health.check("Job / ${job.id}", result.state, "${job.task} · ${result.detail}", action, fix))
+    own.jobs.push(doc.member(job.id, .Object([
+        doc.member("task", doc.text(job.task)), doc.member("state", doc.text(result.state.name())),
+        doc.member("reason", doc.text(result.reason)), doc.member("startedAt", doc.opt_text(result.started)),
+    ])))
+}
