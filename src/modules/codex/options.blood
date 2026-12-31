@@ -44,6 +44,8 @@ pub struct Options {
     priv gateway_homes: Vec<str>
 }
 
+pub fn Options.needs_probe(o: Options) -> bool { o.descriptors.len() > 0 }
+
 priv fn refuse(message: str) -> exit.Failure { .Refusal("$NAME: $message") }
 
 priv fn effort_at(v: doc.Value, at: str, key: str) fails { doc.Invalid } {

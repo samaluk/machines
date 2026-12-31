@@ -40,12 +40,31 @@ priv fn bootstrap_tree(settings: config.Bootstrap) -> args.Command {
     }
 }
 
+priv fn operations_tree() -> args.Command {
+    let proposal = required("proposal", "Read a propose.v1 JSON file")
+    let allow = args.Flag { name: "allow", kind: .Many, help: "Grant one enabled file projection (repeatable)" }
+    args.Command {
+        name: "operations",
+        help: "Discover, review and apply local file projections from JSON",
+        commands: [
+            args.Command { name: "discover", help: "List available projections and the proposal format" },
+            args.Command { name: "plan", help: "Inspect effects and get a review digest", flags: [proposal.clone(), allow.clone()] },
+            args.Command {
+                name: "apply",
+                help: "Recheck a reviewed proposal under locks, write and verify",
+                flags: [proposal, allow, required("review", "Digest from the inspected plan"), switch("yes", "Approve the reviewed changes")],
+            },
+        ],
+    }
+}
+
 priv fn tree(settings: config.Bootstrap) -> args.Command {
     let inspection: Vec<args.Flag> = [required("checkout", ""), option("config", ""), option("machine", "")]
     args.Command {
         name: "machines",
         commands: [
             bootstrap_tree(settings),
+            operations_tree(),
             args.Command {
                 name: "codex-features",
                 help: "Inspect feature-only Codex configuration without changing it",
@@ -179,6 +198,15 @@ priv fn dispatch(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Ne
     let command = p.path[0].clone()
     let inspection = inventory.Request { checkout: p.text("checkout") ?? "", config: p.text("config"), machine: p.text("machine") }
     if command == "bootstrap" { run_bootstrap(loaded.bootstrap, p)? }
+    else if command == "operations" {
+        if p.path.len() < 2 { fail .Refusal("Select operations discover, plan or apply.") }
+        if p.path[1] == "discover" { host.print(apply.discover(i).json())? }
+        else {
+            let request = apply.Request { path: p.text("proposal") ?? "", allow: p.all("allow") }
+            if p.path[1] == "plan" { host.print(apply.preview(loaded, request)?.json())? }
+            else { apply.execute(loaded, request, p.text("review") ?? "", p.on("yes"))? }
+        }
+    }
     else if command == "codex-features" {
         if p.path.len() < 2 { fail .Refusal("Select codex-features preview.") }
         features.preview(p.text("policy") ?? "", p.text("executable") ?? "", p.all("home"))?

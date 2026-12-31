@@ -61,7 +61,7 @@ compatibility before 1.0.
 ## Verify
 
 `mise exec -- hk check --all` runs the Blood checks in order, builds the
-executable, and runs the three Python suites concurrently against it. CI runs
+executable, and runs the Python suites against it. CI runs
 them on macOS arm64 and Linux x64.
 
 | Layer             | What it covers                                                                                                                    |
@@ -70,6 +70,7 @@ them on macOS arm64 and Linux x64.
 | `blood lint src`  | Compiler lints. Any warning fails.                                                                                                |
 | `blood test`      | Unit and property tests, real files, locks and processes, and the two crash checks below.                                         |
 | `tests/contract`  | 49 scenarios (443 commands) in synthetic homes, compared with results recorded from the v0.10.4 release: output, exit codes, files and permissions. |
+| `tests/operations.py` | Projection discovery, grants, stale review refusal under locks, partial writes and safe retry in a temporary home. |
 | `tests/checkouts.py` | Real Git clones in disposable homes, safe fast-forwards, worktree guards, origin checks and sync health. |
 | `tests/observers.py` | Independent executable checks, host grants, invalid replies, cancellation and recovery in disposable homes. |
 | `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |

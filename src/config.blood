@@ -13,7 +13,10 @@ pub struct Loaded {
     pub bootstrap: Bootstrap
     pub status: Option<status.Options>
     pub installation: registry.Installation
+    priv document: doc.Value = .Null
 }
+
+pub fn Loaded.digest(loaded: Loaded) -> str { host.sha256_hex(loaded.document.compact()) }
 
 const TOML_NAME: str = "machines.config.toml"
 const SCRIPT_NAME: str = "machines.config.ts"
@@ -129,6 +132,7 @@ pub fn load() -> Loaded needs { std.sys.Fs, std.sys.Env } fails { exit.Failure }
         })
     }
     Loaded {
+        document,
         source,
         bootstrap: sections.bootstrap.clone(),
         status: sections.status.clone(),

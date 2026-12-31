@@ -41,11 +41,8 @@ pub fn read_review(path: str) -> Vec<str> needs { std.sys.Fs } fails { exit.Fail
     try { fingerprint(report)? } catch { _ => fail .Refusal(bad) }
 }
 
-priv fn hold_locks(installation: registry.Installation, only: Vec<str>) -> host.Locks needs { host.Os } fails { exit.Failure } {
-    let held = host.no_locks()
-    errdefer held.release()
+priv fn module_locks(installation: registry.Installation, only: Vec<str>) -> Vec<host.LockSpec> needs { std.sys.Fs } {
     let primary = host.apply_lock(installation.context.home)
-    held.take(primary)?
     let more: Vec<host.LockSpec> = []
     for m in installation.modules {
         if only.len() > 0 && !only.contains(m.name()) { continue }
@@ -55,27 +52,43 @@ priv fn hold_locks(installation: registry.Installation, only: Vec<str>) -> host.
     }
     // One global order, so two applies can't wait on each other.
     more.sort_by { a, b => a.path.cmp(b.path) }
-    for lock in more { held.take(lock)? }
+    more
+}
+
+priv fn hold_locks(installation: registry.Installation, only: Vec<str>, reviewed: Option<Vec<host.LockSpec>>) -> host.Locks needs { host.Os } fails { exit.Failure } {
+    let held = host.no_locks()
+    errdefer held.release()
+    held.take(host.apply_lock(installation.context.home))?
+    let extra = reviewed ?? module_locks(installation, only)
+    for lock in extra { held.take(lock)? }
     move held
 }
 
 /// Hold the apply locks, plan again, refuse if the plan differs from a reviewed one, write each
 /// change atomically, and verify that a fresh plan is empty.
 pub fn run(installation: registry.Installation, only: Vec<str>, review: Option<Vec<str>>) -> plan.Files needs { host.Os } fails { exit.Failure } {
-    let held = hold_locks(installation, only)?
+    let held = hold_locks(installation, only, .None)?
     defer held.release()
     let files = compute(installation, only)?
     if review is .Some(expected) {
         let current = try { fingerprint(files.report())? } catch { e => fail .Refusal(e.message.clone()) }
         if current != expected { fail .Refusal("The planned changes differ from the reviewed plan; review a new plan.") }
     }
-    if files.changes.len() == 0 { return files }
-    for c in files.changes { host.write_atomic(c.path, c.after, c.before)? }
+    let written: Vec<str> = []
+    write_and_verify(installation, only, files, mut written)?
+    files
+}
+
+priv fn write_and_verify(installation: registry.Installation, only: Vec<str>, files: plan.Files, mut written: Vec<str>) needs { host.Os } fails { exit.Failure } {
+    if files.changes.len() == 0 { return }
+    for c in files.changes {
+        host.write_atomic(c.path, c.after, c.before)?
+        written.push(c.path.clone())
+    }
     let again = compute(installation, only)?
     if again.changes.len() > 0 {
         let paths: Vec<str> = []
         for c in again.changes { paths.push(c.path.clone()) }
         fail .Refusal("Applied changes did not converge: ${std.text.join(paths, ", ")}.")
     }
-    files
 }
