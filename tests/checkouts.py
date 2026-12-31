@@ -120,6 +120,21 @@ class Checkouts(unittest.TestCase):
         self.configure(path="~/linked", branch="topic")
         self.skip("linked")
 
+    def test_failed_stdout_does_not_interrupt_sync(self):
+        second = self.home / "second"
+        shutil.copytree(self.dev, second)
+        self.configure(extra=[dict(name="second", path="~/second", branch="main", origins=[str(self.origin)])])
+        with open(os.devnull, "rb") as read_only:
+            result = subprocess.run(
+                [BINARY, "run", "checkouts", "sync", "--yes"], cwd=self.home, env=self.env,
+                stdout=read_only, stderr=subprocess.PIPE, timeout=15,
+            )
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+        for name, path in (("demo", self.dev), ("second", second)):
+            self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.tip)
+            receipt = self.home / f".local/state/machines/checkouts/{name}.json"
+            self.assertTrue(json.loads(receipt.read_text())["success"])
+
     def test_local_work_is_untouched(self):
         self.git(self.dev, "config", "merge.autoStash", "true")
         (self.dev / "tracked").write_text("edit")

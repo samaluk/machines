@@ -133,6 +133,6 @@ pub fn preview(policy_path: str, executable: str, homes: Vec<str>) needs { host.
         }
     }
     let report: doc.Value = .Object([doc.member("targets", .List(targets))])
-    host.print(report.json())
+    host.print(report.json())?
     if !verified { fail .Refusal("Some Codex targets could not be verified. Review the preview before applying.") }
 }

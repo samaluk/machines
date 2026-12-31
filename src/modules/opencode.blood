@@ -256,7 +256,7 @@ pub fn operate(options: Options, context: harness.Context, action: Action, id: s
         r.unit.load()?
     }
     let info = await_service(r.endpoint, previous)?
-    host.print("${t.home}: registered OpenCode ${info.version} at ${origin(r.endpoint.port)}.")
+    host.print("${t.home}: registered OpenCode ${info.version} at ${origin(r.endpoint.port)}.")?
 }
 
 /// Wait up to nine seconds for the registration to belong to a new process.

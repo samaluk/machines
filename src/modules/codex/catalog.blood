@@ -167,13 +167,13 @@ pub fn catalog_generate(options: Options, context: harness.Context, enable: bool
     let inputs = locked_inputs(s, options, context)?
     let result = verified_catalog(inputs)?
     publish(s, options, context, inputs, result.raw, enable)?
-    host.print("Isolated Codex usable context: ${grouped(result.fallback_usable)} -> ${grouped(result.usable)}; request fields match.")
+    host.print("Isolated Codex usable context: ${grouped(result.fallback_usable)} -> ${grouped(result.usable)}; request fields match.")?
     if enable {
-        host.print("Catalog enabled for ${s.home.id}; start a new session to use it.")
+        host.print("Catalog enabled for ${s.home.id}; start a new session to use it.")?
         return
     }
     let assignment = "model_catalog_json=${doc.quoted(s.catalog)}"
-    host.print("Catalog generated but not enabled. For one invocation:\ncodex -c '${assignment.replace("'", "'\\''")}'")
+    host.print("Catalog generated but not enabled. For one invocation:\ncodex -c '${assignment.replace("'", "'\\''")}'")?
 }
 
 priv fn locked_inputs(s: Setup, options: Options, context: harness.Context) -> ProbeInputs needs { host.Os } fails { exit.Failure } {
@@ -186,7 +186,7 @@ priv fn locked_inputs(s: Setup, options: Options, context: harness.Context) -> P
 pub fn catalog_disable(options: Options, context: harness.Context, target: Option<str>) needs { host.Os } fails { exit.Failure } {
     let s = select_setup(options, context, target)?
     let changed = disable_locked(s, context)?
-    host.print(if changed { "Catalog disabled for ${s.home.id}." } else { "Catalog was not enabled." })
+    host.print(if changed { "Catalog disabled for ${s.home.id}." } else { "Catalog was not enabled." })?
 }
 
 priv fn disable_locked(s: Setup, context: harness.Context) -> bool needs { host.Os } fails { exit.Failure } {
@@ -213,21 +213,21 @@ pub fn catalog_status(options: Options, context: harness.Context, target: Option
     let label = "Codex ${s.home.id} descriptor catalog"
     if !is_regular(s.marker) {
         if !assigned {
-            host.print("$label: not enabled")
+            host.print("$label: not enabled")?
             return
         }
-        host.print("$label: assigned without an enable record; run catalog-enable or catalog-disable")
+        host.print("$label: assigned without an enable record; run catalog-enable or catalog-disable")?
         fail .Exit(1)
     }
     let verified = (host.read_text(s.marker)? ?? "").trim()
     if catalog_assignment(s, context, mut files)? is .None {
         let running = codex_version(setup_binary(s, context, mut files)?)
-        host.print("$label: verified for ${if verified.len() > 0 { verified } else { "unknown" }}, running ${if running.len() > 0 { running } else { "unknown" }}; withheld. Review the probe (VERSION ${s.descriptor.version}), then run catalog-enable or catalog-disable")
+        host.print("$label: verified for ${if verified.len() > 0 { verified } else { "unknown" }}, running ${if running.len() > 0 { running } else { "unknown" }}; withheld. Review the probe (VERSION ${s.descriptor.version}), then run catalog-enable or catalog-disable")?
         fail .Exit(1)
     }
     if !assigned {
-        host.print("$label: enabled but not projected; run machines apply")
+        host.print("$label: enabled but not projected; run machines apply")?
         fail .Exit(1)
     }
-    host.print("$label: enabled and verified for $verified")
+    host.print("$label: enabled and verified for $verified")?
 }

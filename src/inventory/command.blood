@@ -64,7 +64,7 @@ pub fn print_inventory(i: registry.Installation, r: Request) needs { host.Os, ho
         doc.member("t3", harnesses),
         doc.member("skillHome", report.value),
     ])
-    host.print(out.json())
+    host.print(out.json())?
 }
 
 /// Lists declared project destinations; fails with status 1 when any can't be used.
@@ -120,6 +120,6 @@ pub fn print_plan(i: registry.Installation, r: Request) needs { host.Os } fails 
     }
     out.push(doc.member("placements", .List(placements)))
     let report: doc.Value = .Object(out)
-    host.print(report.json())
+    host.print(report.json())?
     if blocked { fail .Exit(1) }
 }

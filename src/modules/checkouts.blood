@@ -298,7 +298,7 @@ pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool
         let failed = false
         for i in 0..selected.len() {
             let result = results[i].clone()
-            host.print("${selected[i].name}: ${result.detail()}")
+            host.print("${selected[i].name}: ${result.detail()}")?
             if result is .Error(_) { failed = true }
         }
         if failed { fail .Exit(1) }
@@ -314,7 +314,7 @@ pub fn run(o: Options, context: harness.Context, target: Option<str>, sync: bool
     for r in selected {
         let result = evaluate(r, sync, ctx)
         if sync { record(r, context, result)? }
-        host.print("${r.name}: ${result.detail()}")
+        if (try host.print("${r.name}: ${result.detail()}")) is .Err(_) { failed = true }
         if result is .Error(_) { failed = true }
     }
     if failed { fail .Exit(1) }

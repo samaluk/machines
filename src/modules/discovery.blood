@@ -239,5 +239,5 @@ pub fn pi_install(options: Options, context: harness.Context, id: str) needs { h
     if result.code != 0 || !pi_package(t, home, mut after)?.installed {
         fail refuse("$id did not report the requested Pi package pin after installation.")
     }
-    host.print("$id: Pi discovery package installed.")
+    host.print("$id: Pi discovery package installed.")?
 }
