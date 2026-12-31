@@ -6,6 +6,8 @@ pub struct Snapshot {
     pub host: str
     pub checked_at: str
     pub checks: Vec<health.Check>
+    pub packages: Vec<doc.Member> = []
+    pub jobs: Vec<doc.Member> = []
     pub versions: Vec<(str, str)> = []
     pub disks: Vec<Usage> = []
     /// Apply runs of the past 24 hours: start time and status.

@@ -192,11 +192,11 @@ priv fn probe_listener(l: Listener, place: Place, env: ProbeEnv) -> health.Check
     health.check(l.name, .Attention, detail, "nc -vz $address ${l.port}", l.fix)
 }
 
-priv fn unreachable(h: Host, now: std.time.Timestamp) -> Snapshot {
+priv fn unreachable(h: Host, now: std.time.Timestamp, offline: bool) -> Snapshot {
     Snapshot {
         host: h.name.clone(),
         checked_at: iso(now),
-        checks: [unknown("Reachability", "SSH/probe unavailable; not proof of a machine failure", "ssh ${h.ssh}",
+        checks: [health.check("Reachability", if offline && h.optional_peer { .Info } else { .Unknown }, "SSH/probe unavailable; not proof of a machine failure", "ssh ${h.ssh}",
             "Check that ${h.name} is awake, `ssh ${h.ssh} true` works, and Machines is installed there.")],
     }
 }
@@ -209,13 +209,21 @@ priv fn probe_peer(options: Options, h: Host, now: std.time.Timestamp, env: Prob
         h.ssh.clone(), "${options.peer_command} status --local --json",
     ]
     let command = host.Command { argv, limit: PEER_LIMIT, timeout_ns: host.seconds(100) }
-    let snapshot = unreachable(h, now)
     // A peer exits 1 when one of its checks needs attention; its report is still valid.
-    if (try host.capture_signal(command, env.signal)).ok() is .Some(reply) && reply.code < 2 {
-        let found = (try doc.parse_json(reply.stdout)).ok() ?? .Null
-        if (try decode_snapshot(found)).ok() is .Some(own) && own.host == h.name { snapshot = own.clone() }
+    let reply = try { host.capture_signal(command, env.signal)? } catch { reason => return unreachable(h, now, reason is .Timeout) }
+    if reply.code < 2 {
+        let found = (try doc.parse_strict_json(reply.stdout)).ok() ?? .Null
+        if (try decode_snapshot(found)).ok() is .Some(own) && own.host == h.name {
+            let snapshot = own.clone()
+            for job in h.jobs {
+                if !own.jobs.any({ row => row.key == job.id && row.value.str_at("task") == .Some(job.task.clone()) }) {
+                    snapshot.checks.push(unknown("Job / ${job.id}", "Peer job evidence unavailable", "", "Check the task and Machines configuration on the peer."))
+                }
+            }
+            return snapshot
+        }
     }
-    snapshot
+    unreachable(h, now, reply.code == 255)
 }
 
 @derive(Copy)
@@ -226,6 +234,10 @@ priv enum ProbeTask {
     Schedule
     DotStatus
     Tools
+    Installed
+    Updates
+    Package(u64)
+    Job(u64)
     Disk(u64)
     Listener(u64)
     Module(u64)
@@ -234,6 +246,8 @@ priv enum ProbeTask {
 }
 
 priv enum ProbeOutput {
+    Release(Release)
+    Job(JobResult)
     Text(str)
     Json(doc.Value)
     Schedule(Option<health.Check>)
@@ -251,6 +265,10 @@ priv fn run_task(task: ProbeTask, options: Options, h: Host, installation: regis
         .Schedule => .Schedule(check_schedule(h, place, ground, env)),
         .DotStatus => .Json(mise_json(place, ["dot", "status", "--json"], env) ?? .Null),
         .Tools => .Json(mise_json(place, ["ls", "--current", "--json"], env) ?? .Null),
+        .Installed => .Json(mise_json(place, ["ls", "--installed", "--json"], env) ?? .Null),
+        .Updates => .Json(mise_json(place, ["outdated", "--json"], env) ?? .Null),
+        .Package(i) => .Release(probe_release(h.packages[i], place, env)),
+        .Job(i) => .Job(probe_job(h.jobs[i], place, now, env)),
         .Disk(i) => .Disk(probe_disk(h.disks[i], place, env)),
         .Listener(i) => .Check(probe_listener(h.tcp[i], place, env)),
         .Module(i) => .Checks(installation.modules[i].status(installation.context, env.signal)),
@@ -273,6 +291,13 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
     if schedule { tasks.push(.Schedule) }
     tasks.push(.DotStatus)
     tasks.push(.Tools)
+    let inventory = h.packages.any({ p => p.bundle.len() == 0 })
+    if inventory {
+        tasks.push(.Installed)
+        tasks.push(.Updates)
+    }
+    for i in 0..h.packages.len() { tasks.push(.Package(i)) }
+    for i in 0..h.jobs.len() { tasks.push(.Job(i)) }
     for i in 0..h.disks.len() { tasks.push(.Disk(i)) }
     for i in 0..h.tcp.len() { tasks.push(.Listener(i)) }
     let module_tasks: u64 = 0
@@ -325,8 +350,25 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
     }
     if outputs[at] is .Json(dots) { apply_dot_status(options, dots, ground, mut own) }
     at += 1
-    if outputs[at] is .Json(tools) { apply_tools(tools, ground, mut own) }
+    if outputs[at] is .Json(tools) {
+        apply_tools(tools, ground, mut own)
+        let installs: doc.Value = .Null
+        let updates: doc.Value = .Null
+        if inventory {
+            if outputs[at + 1] is .Json(rows) { installs = rows.clone() }
+            if outputs[at + 2] is .Json(rows) { updates = rows.clone() }
+            at += 2
+        }
+        for p in h.packages {
+            at += 1
+            if outputs[at] is .Release(r) { add_package(p, tools, installs, updates, r, mut own) }
+        }
+    }
     at += 1
+    for job in h.jobs {
+        if outputs[at] is .Job(result) { add_job(job, result, place, mut own) }
+        at += 1
+    }
     for i in 0..h.disks.len() {
         if outputs[at] is .Disk(outcome) { apply_disk(h.disks[i], outcome, ground, mut own) }
         at += 1

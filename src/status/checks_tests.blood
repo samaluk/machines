@@ -55,3 +55,9 @@ test "suggested commands quote what a shell would split" {
     assert shell_word("it's 😀") == "'it'\\''s 😀'"
     assert shell_word("") == "''"
 }
+
+test "launchd hours and minutes must be in the same calendar entry" {
+    assert launch_calendar("calendarinterval = {\n  \"Minute\" => 15\n  \"Hour\" => 4\n}\n", 4, 15)
+    assert !launch_calendar("\"Hour\" => 4\n}\n{\n\"Minute\" => 15\n", 4, 15)
+    assert !launch_calendar("\"Hour\" => 14\n\"Minute\" => 15\n", 4, 15)
+}
