@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -54,6 +55,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: python3 -I tests/blood-review.py
       - uses: ./.github/actions/setup
       - run: mise exec -- hk check --all
       # AlmaLinux 9 has glibc 2.34, the oldest supported. The runner's own is newer.
@@ -69,6 +72,23 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+        if: github.event_name != 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Review Blood upgrades
+        shell: bash
+        if: github.event_name != 'push'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if git cat-file -e "$BASE:scripts/blood-review.py"; then
+            git show "$BASE:scripts/blood-review.py" | python3 -I - "$BASE" HEAD
+          else
+            test "$BASE" = d5cbb54f62dd5a83aacb1ace8d3ea2736b3b4b75
+            git diff --exit-code "$BASE" HEAD -- mise.toml mise.lock package.blood package.lock scripts/linux.Dockerfile
+          fi
       - run: |
           if [ "$EVENT" = pull_request ] && [ "$CHANGES_RESULT" = success ] && [ "$CODE_CHANGED" = false ]; then
             test "$PLATFORM_RESULT" = skipped
