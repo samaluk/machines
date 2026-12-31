@@ -154,8 +154,10 @@ priv fn probe_job(job: Job, place: Place, now: std.time.Timestamp, env: ProbeEnv
     let .Some(ready) = schedule_ready(job, place, env) else { return missing }
     if !ready { return JobResult { state: .Attention, reason: "schedule", detail: "Schedule disabled, failed or misconfigured" } }
     let dir = if job.directory is .Some(d) { place.context.expand(d) } else { place.directory.clone() }
-    let list: Vec<str> = [place.mise.clone(), "-C", dir.clone(), "tasks", "ls", "--hidden", "--include-global", "--json"]
-    let .Some(raw) = observe(place, list, 5, env) else { return missing }
+    let list: Vec<str> = [place.mise.clone(), "-C", dir.clone(), "tasks", "ls", "--hidden", "--json"]
+    let listing = env.clone()
+    listing.overrides.push(("MISE_TASK_LS_GLOBAL", .Some("1")))
+    let .Some(raw) = observe(place, list, 5, listing) else { return missing }
     let .Some(tasks) = (try doc.parse_strict_json(raw)).ok() else { return missing }
     let .Ok(found) = (try history_key(tasks, job.task)) else { return missing }
     let .Some(key) = found else { return JobResult { state: .Attention, reason: "missing", detail: "Task missing from mise" } }
