@@ -1,0 +1,6 @@
+{
+  "protocol": "propose.v1",
+  "operations": [
+    { "operation": "project", "module": "cli-guidance" }
+  ]
+}

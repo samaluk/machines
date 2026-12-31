@@ -28,6 +28,7 @@ status=0
 python3 tests/observers.py "$binary" || status=1
 python3 tests/packages.py "$binary" || status=1
 python3 tests/operations.py "$binary" || status=1
+python3 scripts/adoption.py --binary "$binary" || status=1
 python3 tests/contract/run.py "$binary" || status=1
 wait "$p_checkouts" || status=1
 wait "$p_fuzz" || status=1

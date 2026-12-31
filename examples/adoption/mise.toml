@@ -1,0 +1,10 @@
+min_version = "2026.11.12"
+
+[settings.history]
+enabled = false
+
+[dotfiles]
+"~/.config/demo/guide.md" = { source = "guide.md", mode = "copy" }
+
+[tasks.refresh]
+run = "mise bootstrap --only dotfiles --yes"
