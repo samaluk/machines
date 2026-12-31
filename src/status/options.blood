@@ -137,6 +137,11 @@ priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
         jobs.push(job)
     }
     validate_ids(job_ids, "$at.jobs", MAX_JOBS)?
+    for job in jobs {
+        if job.grace is .From(id) {
+            doc.ensure(jobs.any({ j => j.id == id && j.grace is .Enrollment(_, _) }), "$at.jobs.graceFrom", "expected another job on this host with enrolledAt and graceUntil")?
+        }
+    }
     Host { packages, jobs, optional_peer: unreachable == "info", observers, name: doc.need_str(v, at, "name")?, os, hostname, ssh: doc.opt_str(v, at, "ssh")? ?? "", launchd, systemd, disks, tcp, mounts }
 }
 

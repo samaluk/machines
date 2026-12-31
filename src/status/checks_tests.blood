@@ -61,3 +61,18 @@ test "launchd hours and minutes must be in the same calendar entry" {
     assert !launch_calendar("\"Hour\" => 4\n}\n{\n\"Minute\" => 15\n", 4, 15)
     assert !launch_calendar("\"Hour\" => 14\n\"Minute\" => 15\n", 4, 15)
 }
+
+test "shared grace starts at enrollment and expires at the exact deadline" {
+    let start = std.time.parse_rfc3339(NOW)?
+    let end = std.time.parse_rfc3339("2026-11-24T04:00:00Z")?
+    let a = decode_job(doc.parse_json("{\"id\":\"daily\",\"task\":\"daily\",\"maxAgeMinutes\":60,\"enrolledAt\":\"$NOW\",\"graceUntil\":\"2026-11-24T05:00:00+01:00\"}")?, "", "linux")?
+    let b = decode_job(doc.parse_json("{\"id\":\"worker\",\"task\":\"write\",\"maxAgeMinutes\":60,\"graceFrom\":\"daily\"}")?, "", "linux")?
+    let jobs: Vec<Job> = [a, b]
+    let evidence: Vec<JobEvidence> = [.Empty, .Empty]
+    for i in 0..jobs.len() {
+        assert job_result(jobs, evidence, i, std.time.Timestamp { ns: start.ns - 1 }).reason == "no-run"
+        assert job_result(jobs, evidence, i, start).reason == "grace"
+        assert job_result(jobs, evidence, i, std.time.Timestamp { ns: end.ns - 1 }).reason == "grace"
+        assert job_result(jobs, evidence, i, end).reason == "no-run"
+    }
+}

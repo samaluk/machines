@@ -436,6 +436,38 @@ deadline. A missing task, a failed or stale run, and unreadable evidence
 still need attention. Each job reports its state, reason and last observed
 start time when available.
 
+To give a new schedule time to run a related task, set two fixed RFC 3339
+timestamps on the scheduled job and reference its ID from the other job.
+This example requires Machines 0.13.1 or newer.
+
+```toml
+[[status.hosts.jobs]]
+id = "nightly"
+task = "nightly-refresh"
+maxAgeMinutes = 1560
+enrolledAt = "2027-01-01T12:00:00Z"
+graceUntil = "2027-01-02T05:00:00Z"
+
+[[status.hosts.jobs]]
+id = "index"
+task = "rebuild-index"
+maxAgeMinutes = 1560
+graceFrom = "nightly"
+```
+
+Starting at enrollment, `nightly` needs a matching run that started at or
+after `enrolledAt`. Until that run or the deadline, whichever comes first,
+`index` reports `info/grace` if it has only older history or no matching
+run. A failure starting exactly at enrollment or later needs attention
+immediately. Previews with different arguments never end the wait.
+Missing tasks, scheduler problems and unreadable history cannot grant grace.
+At the deadline a missing `nightly` result needs attention, and `index`
+is evaluated against its usual history and age limit.
+
+Use a same-host job with both timestamps as the source. A job that uses
+`graceFrom` inherits the window and cannot set its own timestamps. Set new
+instants when re-enrolling. Keep enough mise history to cover the window.
+
 Optionally require a loaded, enabled and active Linux user timer with
 `systemd`, or a loaded macOS agent with `launchd = "com.example.refresh"`.
 Machines checks launchd's disabled list and last exit code. Add both
