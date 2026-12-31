@@ -1,0 +1,24 @@
+[bootstrap]
+directory = "."
+defaultScope = "guide"
+
+[bootstrap.scopes]
+guide = "dotfiles"
+
+[status]
+applyTask = "refresh"
+
+[[status.hosts]]
+name = "$name"
+os = "$os"
+observers = ["refresh"]
+jobs = [{ id = "refresh", task = "refresh", maxAgeMinutes = 60 }]
+packages = $packages
+
+[homes."demo/codex"]
+harness = "codex"
+path = "~/demo"
+scope = "demo"
+
+[modules.cli-guidance]
+blocks = [{ id = "review", source = "~/.config/demo/guide.md", markers = "html" }]

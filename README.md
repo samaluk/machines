@@ -13,16 +13,12 @@ and glibc 2.34 or newer (Debian 12, Ubuntu 22.04). Install
 The example uses mise 2026.11.12 or newer for `mise bootstrap`. Machines
 itself is a single native executable.
 
-This walkthrough requires a public GitHub repository with both the tagged
-starter files and the release binaries available without credentials. Until
-that release is public, use the checked-in [starter files](examples/quickstart)
-and follow the [local build instructions](docs/distribution.md#build).
-
-Download the starter files into a temporary setup directory. The example runs
-with a temporary home and mise state.
+Download the [starter files](examples/quickstart) from the public release
+into a temporary setup directory. The example uses a temporary home and
+mise state. It needs no GitHub credentials or local build.
 
 ```sh
-version=0.7.0
+version=0.13.0
 mise_bin=$(env -i PATH="$PATH" /bin/sh -c '
   bin=$(command -v mise) || exit 1
   cd -P "$(dirname "$bin")" && printf "%s/%s\n" "$PWD" "$(basename "$bin")"
@@ -34,7 +30,7 @@ example="https://raw.githubusercontent.com/samaluk/machines/v$version/examples/q
 (
   set -e
   for file in mise.toml machines.config.toml hello.txt; do
-    curl -fsSL --output "$demo/setup/$file" "$example/$file"
+    curl -q -fsSL --output "$demo/setup/$file" "$example/$file"
   done
 )
 
@@ -67,6 +63,17 @@ The second preview should report that the example file is applied. To manage
 your own machines, copy the starter files into your own config repository.
 Put tools and native resources in `mise.toml`, and use
 `machines.config.toml` to select bootstrap scopes and opt-in modules.
+
+### Try two hosts
+
+The [two-host walkthrough](examples/adoption) installs the same release
+in two disposable homes. Compare two policies for a job that has never
+run, then recover from a file edit made after review. Run it from the
+repository root with Python 3.8 or newer.
+
+```sh
+python3 scripts/adoption.py --published v0.13.0
+```
 
 ### For agents
 
@@ -115,11 +122,11 @@ configuration:
 
 ```toml
 [tools]
-"github:samaluk/machines" = "0.7.0"
+"github:samaluk/machines" = "0.13.0"
 ```
 
 For the first download, run
-`MISE_USE_VERSIONS_HOST=false mise install github:samaluk/machines@0.7.0`
+`MISE_USE_VERSIONS_HOST=false mise install github:samaluk/machines@0.13.0`
 to fetch the release directly from GitHub.
 
 `mise exec -- scripts/build.sh` builds the executables into `dist/`.

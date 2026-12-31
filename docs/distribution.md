@@ -10,10 +10,10 @@ Add Machines to a mise config (global or a project's `mise.toml`):
 
 ```toml
 [tools]
-"github:samaluk/machines" = "0.7.0"
+"github:samaluk/machines" = "0.13.0"
 ```
 
-or run `MISE_USE_VERSIONS_HOST=false mise use -g github:samaluk/machines@0.7.0`
+or run `MISE_USE_VERSIONS_HOST=false mise use -g github:samaluk/machines@0.13.0`
 to install directly from GitHub. No `asset_pattern`, `bin`, `bin_path` or
 `rename_exe` is needed: each archive holds a single `machines` at its root,
 which mise puts on `PATH`. Private release mirrors require a GitHub token with
@@ -73,6 +73,7 @@ them on macOS arm64 and Linux x64.
 | `tests/operations.py` | Projection discovery, grants, stale review refusal under locks, partial writes and safe retry in a temporary home. |
 | `tests/checkouts.py` | Real Git clones in disposable homes, safe fast-forwards, worktree guards, origin checks and sync health. |
 | `tests/observers.py` | Independent executable checks, host grants, invalid replies, cancellation and recovery in disposable homes. |
+| `scripts/adoption.py` | Two isolated homes with real mise tasks, independent observer grants, scoped bootstrap and recovery after a stale operation review. |
 | `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |
 
 - **Standard output.** The contract suite also checks help, version and command
@@ -95,6 +96,7 @@ or to check mise installs, upgrades and rollbacks, run:
 python3 tests/contract/run.py dist/machines-darwin-arm64 --baseline path/to/other/machines
 python3 tests/mise_upgrade.py machines-0.10.4-darwin-arm64.tar.gz dist/machines-0.11.0-darwin-arm64.tar.gz
 python3 scripts/quickstart.py dist/machines-darwin-arm64
+python3 scripts/adoption.py --binary dist/machines-darwin-arm64
 ```
 
 The scenarios use the fixed directory `/tmp/machines-contract`, because recorded
@@ -102,8 +104,11 @@ hashes include paths. Runs from any checkout take turns, and a run refuses to
 start if a killed one left that directory behind.
 
 `tests/mise_upgrade.py` serves both archives from a local stand-in for the
-GitHub API, with an isolated mise home. All of these stub external programs.
-None of them read your configuration.
+GitHub API, with an isolated mise home. The quickstart and two-host example
+also isolate mise. The two-host example runs the observer with the same Python
+interpreter as the runner.
+With `--binary`, it runs the local executable on each host. With `--published`,
+it also verifies the selected and installed package versions on both hosts.
 
 ## Release
 
@@ -115,7 +120,8 @@ public release through mise and repeats the quickstart. To check an existing
 release, run the **Published quickstart** workflow with its tag, or:
 
 ```sh
-python3 scripts/quickstart.py --published samaluk/machines v0.7.0
+python3 scripts/quickstart.py --published samaluk/machines v0.13.0
+python3 scripts/adoption.py --published v0.13.0
 ```
 
 ## Asset names and mise

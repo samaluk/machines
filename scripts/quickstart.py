@@ -36,7 +36,7 @@ def main(arguments):
         walk(pathlib.Path(os.path.realpath(directory)), mise, arguments, published)
 
 
-def walk(root, mise, arguments, published):
+def isolated_run(root, mise, published):
     home, setup, tools = root / "home", root / "setup", root / "bin"
     for path in (home, setup, tools):
         path.mkdir()
@@ -46,6 +46,7 @@ def walk(root, mise, arguments, published):
     (tools / "sudo").chmod(0o755)
     env = {
         "HOME": str(home),
+        "TMPDIR": str(root),
         "PATH": f"{tools}:/usr/bin:/bin",
         "LC_ALL": "C",
         "NO_COLOR": "1",
@@ -62,9 +63,16 @@ def walk(root, mise, arguments, published):
 
     def run(*command, expected=0):
         result = subprocess.run(command, cwd=setup, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180 if published else 20)
-        assert result.returncode == expected, f"{command}: {result.returncode}\n{result.stdout}{result.stderr}"
+        codes = (expected,) if isinstance(expected, int) else expected
+        assert result.returncode in codes, f"{command}: {result.returncode}\n{result.stdout}{result.stderr}"
         return result
 
+    return run
+
+
+def walk(root, mise, arguments, published):
+    home, setup = root / "home", root / "setup"
+    run = isolated_run(root, mise, published)
     if published:
         _, repository, tag = arguments
         base = f"https://raw.githubusercontent.com/{repository}/{quote(tag, safe='')}/examples/quickstart"
@@ -105,4 +113,5 @@ def walk(root, mise, arguments, published):
     print("Quickstart passed with the standalone executable and isolated mise state.")
 
 
-main(sys.argv[1:])
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,14 @@
+import json
+import sys
+
+request = json.load(sys.stdin)
+if request["protocol"] != "observe.v1":
+    sys.exit(1)
+job = request["facts"]["jobs"]["refresh"]
+if job["reason"] == "no-run":
+    state, detail = "$first_run", "Refresh has never run."
+elif job["reason"] == "fresh":
+    state, detail = "ok", "Refresh succeeded in the last hour."
+else:
+    state, detail = "unknown", "Check refresh history."
+print(json.dumps({"protocol": "observe.v1", "state": state, "detail": detail}))
