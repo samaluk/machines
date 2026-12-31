@@ -1,0 +1,140 @@
+namespace status
+
+const MAX_OBSERVERS: u64 = 8
+const PROTOCOL: str = "observe.v1"
+const MESSAGE_BYTES: u64 = 4096
+const DETAIL_BYTES: u64 = 256
+const GRANT_BYTES: u64 = 16384
+const OBSERVER_SECONDS: u64 = 2
+const GRANT_DIR: str = ".config/machines/observers"
+
+priv fn request(versions: Vec<doc.Member>) -> doc.Value {
+    .Object([
+        doc.member("protocol", doc.text(PROTOCOL)),
+        doc.member("facts", .Object([doc.member("versions", .Object(versions.clone()))])),
+    ])
+}
+
+pub fn observer_contract() -> doc.Value {
+    .Object([
+        doc.member("protocol", doc.text(PROTOCOL)),
+        doc.member("select", doc.text("status.hosts[].observers")),
+        doc.member("idPattern", doc.text("^[a-z][a-z0-9_-]{0,47}$")),
+        doc.member("directoryMode", doc.text("0700")),
+        doc.member("grantMode", doc.text("0600")),
+        doc.member("grantPath", doc.text("~/$GRANT_DIR/<id>.json")),
+        doc.member("grant", .Object([
+            doc.member("protocol", doc.text(PROTOCOL)),
+            doc.member("config", doc.text("/absolute/path/machines.config.toml")),
+            doc.member("host", doc.text("Laptop")),
+            doc.member("executable", doc.text("/absolute/path/program")),
+            doc.member("sha256", doc.text("<lowercase SHA-256 of executable>")),
+            doc.member("versions", doc.texts(["example"])),
+        ])),
+        doc.member("execution", doc.text("Trusted program, verified copy, no arguments, empty environment, cwd /")),
+        doc.member("stdin", request([doc.member("example", doc.text("1.0.0"))])),
+        doc.member("stdout", .Object([
+            doc.member("protocol", doc.text(PROTOCOL)),
+            doc.member("state", doc.text("info")),
+            doc.member("detail", doc.text("Update available")),
+        ])),
+        doc.member("states", doc.texts(["ok", "info", "attention", "unknown"])),
+        doc.member("limits", .Object([
+            doc.member("observers", doc.count(MAX_OBSERVERS)),
+            doc.member("grantBytes", doc.count(GRANT_BYTES)),
+            doc.member("executableBytes", doc.count(host.MAX_FILE)),
+            doc.member("messageBytes", doc.count(MESSAGE_BYTES)),
+            doc.member("detailBytes", doc.count(DETAIL_BYTES)),
+            doc.member("seconds", doc.count(OBSERVER_SECONDS)),
+        ])),
+    ])
+}
+
+priv struct Grant {
+    executable: str
+    digest: str
+    versions: Vec<str>
+}
+
+priv fn grant_for(path: str, source: str, name: str) -> Grant needs { host.Os } fails { doc.Invalid } {
+    let dir = std.path.parent(path) ?? ""
+    let st = try { std.sys.Fs.lstat(dir)? } catch { _ => fail doc.invalid("", "missing grant directory") }
+    doc.ensure(st.kind is .Dir && (st.mode.to_u32() & 511) == 448 && host.owned_by_user(dir) && host.real_path(dir) == .Some(dir.clone()), "", "unsafe grant directory")?
+    let file = try { std.sys.Fs.lstat(path)? } catch { _ => fail doc.invalid("", "missing grant") }
+    doc.ensure(file.kind is .File && file.len <= GRANT_BYTES && (file.mode.to_u32() & 4095) == 384 && host.owned_by_user(path), "", "unsafe grant")?
+    let text = host.read_text(path) ?? .None
+    let v = try { doc.parse_strict_json(text ?? "")? } catch { _ => fail doc.invalid("", "invalid grant") }
+    doc.shape(v, "", ["protocol", "config", "host", "executable", "sha256", "versions"])?
+    doc.ensure(doc.need_str(v, "", "protocol")? == PROTOCOL, "", "wrong protocol")?
+    doc.ensure(doc.need_str(v, "", "config")? == source && host.real_path(source) == .Some(source.clone()), "", "wrong config")?
+    doc.ensure(doc.need_str(v, "", "host")? == name, "", "wrong host")?
+    Grant {
+        executable: doc.need_str(v, "", "executable")?,
+        digest: doc.need_str(v, "", "sha256")?,
+        versions: doc.strings(doc.need(v, "", "versions")?, "versions")?,
+    }
+}
+
+priv fn facts(grant: Grant, own: Snapshot) -> Option<str> {
+    let versions: Vec<doc.Member> = []
+    let size: u64 = 0
+    for (key, version) in own.versions {
+        if !grant.versions.contains(key) { continue }
+        size += key.len() + version.len()
+        if size > MESSAGE_BYTES || versions.any({ m => m.key == key }) { return .None }
+        versions.push(doc.member(key, doc.text(version)))
+    }
+    let input = "${request(versions).compact()}\n"
+    if input.len() <= MESSAGE_BYTES { .Some(input) } else { .None }
+}
+
+priv fn response(name: str, v: doc.Value) -> health.Check fails { doc.Invalid } {
+    doc.shape(v, "", ["protocol", "state", "detail"])?
+    doc.ensure(doc.need_str(v, "", "protocol")? == PROTOCOL, "", "wrong protocol")?
+    let state = state_named(doc.need_str(v, "", "state")?, "state")?
+    let detail = doc.need_str(v, "", "detail")?
+    doc.ensure(detail.len() <= DETAIL_BYTES && detail.trim().len() > 0, "", "invalid detail")?
+    for c: u32 in detail.chars() {
+        doc.ensure(c >= 32 && !(c >= 127 && c <= 159) && !(c >= 8232 && c <= 8238) && !(c >= 8294 && c <= 8297), "", "invalid character")?
+    }
+    health.check(name, state, detail, "", "")
+}
+
+priv fn verified_program(grant: Grant) -> Option<Vec<u8>> needs { host.Os } {
+    let path = grant.executable.clone()
+    if !path.starts_with("/") || host.real_path(path) != .Some(path.clone()) || !host.owned_by_user(path) { return .None }
+    let .Some(file) = (host.read_regular(path) ?? .None) else { return .None }
+    if (file.mode & 64) == 0 || (file.mode & 18) != 0 || host.sha256_hex(file.bytes) != grant.digest { return .None }
+    .Some(file.bytes.clone())
+}
+
+priv fn unavailable(name: str, reason: str) -> health.Check {
+    unknown(name, "Observer unavailable ($reason)", "machines observers discover", "Review the local grant, executable and protocol before retrying status.")
+}
+
+priv fn observer_check(id: str, place: Place, own: Snapshot) -> health.Check needs { host.Os } {
+    let name = "Observer / $id"
+    let path = "${place.context.home}/$GRANT_DIR/$id.json"
+    if !path.starts_with("/") { return unavailable(name, "invalid home") }
+    let .Some(grant) = (try grant_for(path, place.source, own.host)).ok() else { return unavailable(name, "missing or invalid grant") }
+    let .Some(input) = facts(grant, own) else { return unavailable(name, "ambiguous or oversized facts") }
+    let .Some(bytes) = verified_program(grant) else { return unavailable(name, "unsafe or changed program") }
+    let .Some(hold) = (try host.Hold.open()).ok() else { return unavailable(name, "signal watcher") }
+    defer hold.release()
+    // Execute exactly the verified bytes even if the original changes between hashing and spawn.
+    let .Some(file) = (try std.sys.AtomicFile.create(path, 448)).ok() else { return unavailable(name, "staging") }
+    let (temporary, fd) = file.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(temporary) }
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(_) || closed is .Err(_) { return unavailable(name, "staging") }
+    let .Some(program) = (try temporary.to_str()).ok() else { return unavailable(name, "staging") }
+    let command = host.Command {
+        argv: [program], cwd: "/", clean: true, strict: true, input: .Some(input),
+        limit: MESSAGE_BYTES, timeout_ns: host.seconds(OBSERVER_SECONDS),
+    }
+    let output = try { host.capture_signal(command, hold.signal())? } catch { reason => return unavailable(name, reason.code()) }
+    if output.code != 0 { return unavailable(name, "command failed") }
+    let .Some(data) = (try doc.parse_strict_json(output.stdout)).ok() else { return unavailable(name, "invalid JSON") }
+    response(name, data) ?? unavailable(name, "invalid response")
+}

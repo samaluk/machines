@@ -4,6 +4,7 @@ namespace status
 
 /// Where native commands run.
 pub struct Place {
+    pub source: str
     pub context: harness.Context
     /// Directory holding the user's mise setup.
     pub directory: str
@@ -345,6 +346,10 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
             _ => (),
         }
         at += 1
+    }
+    for id in h.observers {
+        let check = observer_check(id, place, own)
+        own.checks.push(check)
     }
     let hosts: Vec<Snapshot> = [own]
     for _ in 0..peers.len() {

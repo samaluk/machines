@@ -63,6 +63,11 @@ priv fn tree(settings: config.Bootstrap) -> args.Command {
             args.Command { name: "project-plan", help: "Preview declared project skill destinations without preparing an apply review", flags: inspection },
             args.Command { name: "skill-layout", help: "Resolve shared and project skill discovery from configured harness homes" },
             args.Command {
+                name: "observers",
+                help: "Inspect the contract for local status observers",
+                commands: [args.Command { name: "discover", help: "Print the observer protocol and local grant format as JSON" }],
+            },
+            args.Command {
                 name: "status",
                 help: "Inspect machine health: apply runs, schedule, sync, dotfiles, tools, disks and listeners",
                 flags: [
@@ -160,6 +165,7 @@ priv fn run_status(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.
     let context = loaded.installation.context.clone()
     let executable = loaded.bootstrap.executable.clone() ?? "mise"
     let place = status.Place {
+        source: loaded.source.clone(),
         directory: host.absolute(loaded.bootstrap.directory.clone() ?? context.home.clone()),
         mise: if executable.contains("/") { host.absolute(executable) } else { executable },
         context,
@@ -180,6 +186,10 @@ priv fn dispatch(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Ne
     else if command == "project-inventory" { inventory.print_inventory(i, inspection)? }
     else if command == "project-plan" { inventory.print_plan(i, inspection)? }
     else if command == "skill-layout" { host.print(harness.skill_layout(i.context).json())? }
+    else if command == "observers" {
+        if p.path.len() < 2 { fail .Refusal("Select observers discover.") }
+        host.print(status.observer_contract().json())?
+    }
     else if command == "status" { run_status(loaded, p)? }
     else if command == "plan" { run_plan(i, p)? }
     else if command == "apply" { run_apply(i, p)? }

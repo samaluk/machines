@@ -315,6 +315,8 @@ pub struct Command {
     pub base_env: Option<Vec<(str, str)>> = .None
     /// Start from an empty environment.
     pub clean: bool = false
+    /// Require complete input and UTF-8 output. Abort the process group on any failure.
+    pub strict: bool = false
     pub input: Option<str> = .None
     pub limit: u64 = 4194304
     pub timeout_ns: u64 = 20000000000
@@ -360,6 +362,7 @@ priv fn std_command_with(spec: Command, base: Vec<(str, str)>) -> std.sys.Comman
     let cmd = std.sys.command(spec.argv[0])
     for i in 1..spec.argv.len() { cmd.args.push(spec.argv[i].clone()) }
     cmd.cwd = spec.cwd.clone()
+    if spec.strict { cmd.timeout_ns = spec.timeout_ns }
     cmd.env = build_env(spec, base)
     cmd
 }
@@ -412,38 +415,52 @@ pub fn capture_held(spec: Command, signal: Option<i32>, tick: () -> ()) -> Captu
     if spec.input is .Some(text) {
         let sent = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
         child.close_stdin()
+        if !sent && spec.strict {
+            child.abort()
+            fail .ReadFailed
+        }
         if !sent && std.sys.Clock.now() >= deadline {
             stop_child(move child)
             fail .Timeout
         }
     }
     let out = std.bytes.Bytes.new()
-    let stopped: Option<Reason> = loop {
+    let eof = false
+    let result: Result<std.sys.Exit, Reason> = loop {
+        if (try has_input(-1, signal, 0)) is .Err(reason) { break .Err(reason) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break .Err(.Timeout) }
+        let slice = std.num.min<u64>(POLL, deadline - now)
+        if eof {
+            let exit = try { child.wait_within(slice)? } catch {
+                std.sys.IoError { kind, .. } => break .Err(if kind is .TimedOut { .Timeout } else { .ReadFailed }),
+            }
+            if exit is .Some(status) { break .Ok(status) }
+            continue
+        }
         tick()
-        let read = try { child.read_stdout_within(mut out, POLL)? } catch {
+        let read = try { child.read_stdout_within(mut out, slice)? } catch {
             std.sys.IoError { kind, .. } => {
-                if !(kind is .TimedOut) { break .Some(.ReadFailed) }
-                1
+                if kind is .TimedOut { continue }
+                break .Err(.ReadFailed)
             },
         }
-        if read == 0 { break .None }
-        if out.len() > spec.limit { break .Some(.TooLarge) }
-        if std.sys.Clock.now() >= deadline { break .Some(.Timeout) }
-        if (try has_input(-1, signal, 0)) is .Err(reason) { break .Some(reason) }
+        if out.len() > spec.limit { break .Err(.TooLarge) }
+        eof = read == 0
     }
-    if stopped is .Some(reason) {
-        stop_child(move child)
-        fail reason
+    let status = match result {
+        .Err(reason) => {
+            if spec.strict { child.abort() } else { stop_child(move child) }
+            fail reason
+        },
+        .Ok(exit) => exit,
     }
-    let now = std.sys.Clock.now()
-    let exit = (try child.wait_within(if deadline > now { deadline - now } else { 1 })).ok() ?? .None
-    let .Some(status) = exit else {
-        stop_child(move child)
-        fail .Timeout
-    }
-    let _ = try child.close_exit()
+    if spec.strict { child.abort() } else { let _ = try child.close_exit() }
     let .Code(code) = status else { fail .ReadFailed }
-    Captured { code, stdout: std.text.from_utf8_lossy(out.view_of()) }
+    let stdout = if spec.strict {
+        try { std.bytes.to_str(out.view_of())? } catch { _ => fail .InvalidResponse }
+    } else { std.text.from_utf8_lossy(out.view_of()) }
+    Captured { code, stdout }
 }
 
 /// Run a child on this terminal and return its exit status.
