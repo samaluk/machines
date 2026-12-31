@@ -56,6 +56,7 @@ case "$*" in
   "-C $HOME/jobs tasks ls --hidden --json")
     [ "$MISE_TASK_LS_GLOBAL" = 1 ] || exit 2
     cat "$HOME/tasks" ;;
+  "-C $HOME/jobs tasks history write --json") cat "$HOME/writer.json" ;;
   "-C $HOME/jobs tasks history refresh.sh --json") cat "$HOME/script.json" ;;
   "-C $HOME/jobs tasks history refresh --json")
     [ "$MISE_TASK_LS_GLOBAL" = 0 ] || exit 2
@@ -157,6 +158,65 @@ esac""")
         self.case.write("runs.json", [preview])
         self.assertEqual(self.local_status(1)["jobs"]["daily"]["reason"], "no-run")
 
+    def test_shared_enrollment(self):
+        c = self.case
+        c.write("tasks", [{"name": "refresh"}, {"name": "write"}])
+        start = ago(30)
+        daily = dict(self.job, enrolledAt=start, graceUntil=ago(-60))
+        writer = dict(self.job, id="writer", task="write", graceFrom="daily")
+        self.configure(jobs=[writer, daily])
+        old = run(90, task="write", status="failed", code=7)
+        failed = dict(old, started_at=start)
+        preview = run(2, task="write", args=["--dry-run"])
+
+        def check(schedule, history, expected, code=1):
+            c.write("runs.json", schedule)
+            c.write("writer.json", history)
+            jobs = self.local_status(code)["jobs"]
+            self.assertEqual((jobs["daily"]["reason"], jobs["writer"]["reason"]), expected)
+            for job in jobs.values():
+                state = {"grace": "info", "fresh": "ok", "unavailable": "unknown"}.get(job["reason"], "attention")
+                self.assertEqual(job["state"], state)
+
+        check([], [old, preview], ("grace", "grace"), 0)
+        check([run(1, args=["--dry-run"]), run(1, status="cached")], [preview], ("grace", "grace"), 0)
+        check([], [failed, preview], ("grace", "failed"))
+        check([], [run(3, task="write")], ("grace", "fresh"), 0)
+        check([], "invalid", ("grace", "unavailable"))
+        check([], [dict(old, started_at="2026-01-01")], ("grace", "unavailable"))
+        check([], [run(90, task="write", code=None)], ("grace", "unavailable"))
+        check("invalid", [old], ("unavailable", "failed"))
+        check([dict(run(1), started_at=start)], [old], ("fresh", "failed"))
+        check([run(5, status="failed", code=1)], [], ("failed", "no-run"))
+        check([run(1)], [run(90, task="write")], ("fresh", "stale"))
+        self.configure(jobs=[dict(daily, enrolledAt=ago(10)), writer])
+        check([run(20)], [failed], ("grace", "grace"), 0)
+        check([run(20)], [failed, run(1, task="write", status="failed", code=1)], ("grace", "failed"))
+        self.configure(jobs=[dict(daily, graceUntil=ago(1)), writer])
+        check([run(35)], [run(90, task="write")], ("no-run", "stale"))
+        self.configure(jobs=[dict(daily, enrolledAt=ago(-1)), writer])
+        check([], [old], ("no-run", "failed"))
+
+    def test_invalid_enrollment(self):
+        start, end = ago(30), ago(-60)
+        source = dict(self.job, enrolledAt=start, graceUntil=end)
+        writer = dict(self.job, id="writer", task="write", graceFrom="daily")
+        for jobs in (
+            [dict(source, enrolledAt="invalid")],
+            [dict(source, enrolledAt=end)],
+            [dict(source, graceUntil=ago(40))],
+            [dict(self.job, enrolledAt=start)],
+            [writer],
+            [dict(writer, graceFrom="writer")],
+            [dict(self.job, graceUntil=end), writer],
+            [source, dict(writer, graceUntil=end)],
+            [source, writer, dict(writer, id="other", graceFrom="writer")],
+        ):
+            with self.subTest(jobs=jobs):
+                self.configure(jobs=jobs)
+                self.cli("--local", code=2)
+        self.assertFalse((self.case.root / "log").exists())
+
     def test_failed_listing_never_uses_history_or_grace(self):
         self.configure(jobs=[dict(self.job, graceUntil=ago(-60))])
         self.case.path("tasks").unlink()
@@ -191,7 +251,10 @@ esac""")
 
     def test_disabled_schedule_overrides_grace(self):
         self.case.write("runs.json", [])
-        job = dict(self.job, graceUntil=ago(-60))
+        job = dict(self.job, enrolledAt=ago(30), graceUntil=ago(-60))
+        writer = dict(self.job, id="writer", task="write", graceFrom="daily")
+        self.case.write("tasks", [{"name": "refresh"}, {"name": "write"}])
+        self.case.write("writer.json", [run(90, task="write")])
         if PLATFORM == "linux":
             job.update(systemd="refresh.timer")
             self.case.write("schedule", "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n")
@@ -199,8 +262,10 @@ esac""")
             job.update(launchd="com.example.refresh", hour=4, minute=15)
             self.case.write("schedule", 'type = LaunchAgent\n"Hour" => 4\n"Minute" => 15\n')
             self.case.write("disabled", 'disabled services = {\n"com.example.refresh" => disabled\n}\n')
-        self.configure(jobs=[job])
-        self.assertEqual(self.local_status(1)["jobs"]["daily"]["reason"], "schedule")
+        self.configure(jobs=[job, writer])
+        blocked = self.local_status(1)["jobs"]
+        self.assertEqual(blocked["daily"]["reason"], "schedule")
+        self.assertEqual(blocked["writer"]["reason"], "stale")
         if PLATFORM == "linux":
             self.case.write("schedule", "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n")
         else:

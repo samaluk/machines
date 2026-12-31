@@ -249,7 +249,7 @@ priv enum ProbeTask {
 
 priv enum ProbeOutput {
     Release(Release)
-    Job(JobResult)
+    Job(JobEvidence)
     Text(str)
     Json(doc.Value)
     Schedule(Option<health.Check>)
@@ -367,9 +367,13 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
         }
     }
     at += 1
-    for job in h.jobs {
-        if outputs[at] is .Job(result) { add_job(job, result, place, mut own) }
+    let evidence: Vec<JobEvidence> = []
+    for _ in h.jobs {
+        if outputs[at] is .Job(observation) { evidence.push(observation.clone()) }
         at += 1
+    }
+    for i in 0..h.jobs.len() {
+        add_job(h.jobs[i], job_result(h.jobs, evidence, i, now), place, mut own)
     }
     for i in 0..h.disks.len() {
         if outputs[at] is .Disk(outcome) { apply_disk(h.disks[i], outcome, ground, mut own) }

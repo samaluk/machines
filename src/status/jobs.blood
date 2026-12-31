@@ -2,13 +2,20 @@ namespace status
 
 const MAX_JOBS: u64 = 8
 
+priv enum Grace {
+    None
+    Until(std.time.Timestamp)
+    Enrollment(std.time.Timestamp, std.time.Timestamp)
+    From(str)
+}
+
 pub struct Job {
     id: str
     task: str
     directory: Option<str>
     args: Vec<str>
     minutes: f64
-    grace: Option<std.time.Timestamp>
+    grace: Grace
     launchd: Option<str>
     systemd: Option<str>
     hour: Option<i64>
@@ -16,19 +23,31 @@ pub struct Job {
     notify: bool
 }
 
+priv fn grace_policy(v: doc.Value, at: str) -> Grace fails { doc.Invalid } {
+    if doc.opt_str(v, at, "graceFrom")? is .Some(id) {
+        doc.ensure(!v.has("enrolledAt") && !v.has("graceUntil"), at, "graceFrom inherits both timestamps")?
+        return .From(id.clone())
+    }
+    let .Some(t) = doc.opt_str(v, at, "graceUntil")? else {
+        doc.ensure(!v.has("enrolledAt"), "$at.graceUntil", "required with enrolledAt")?
+        return .None
+    }
+    let .Some(deadline) = (try std.time.parse_rfc3339(t)).ok() else { fail doc.invalid("$at.graceUntil", "expected an RFC 3339 timestamp") }
+    let .Some(start) = doc.opt_str(v, at, "enrolledAt")? else { return .Until(deadline) }
+    let .Some(enrolled) = (try std.time.parse_rfc3339(start)).ok() else { fail doc.invalid("$at.enrolledAt", "expected an RFC 3339 timestamp") }
+    doc.ensure(enrolled.ns < deadline.ns, "$at.enrolledAt", "expected a timestamp before graceUntil")?
+    .Enrollment(enrolled, deadline)
+}
+
 priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } {
-    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "launchd", "systemd", "hour", "minute", "notify"])?
+    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "enrolledAt", "graceFrom", "launchd", "systemd", "hour", "minute", "notify"])?
     let task = doc.need_str(v, at, "task")?
     doc.ensure(doc.is_label(task, "-_./:"), "$at.task", "expected a canonical mise task name")?
     let directory = doc.opt_str(v, at, "directory")?
     if directory is .Some(d) { doc.ensure(d.starts_with("/") || d.starts_with("~/"), "$at.directory", "expected an absolute or home-relative path")? }
     let minutes = doc.number(doc.need(v, at, "maxAgeMinutes")?, "$at.maxAgeMinutes")?
     doc.ensure(minutes > 0.0, "$at.maxAgeMinutes", "expected a positive number of minutes")?
-    let grace: Option<std.time.Timestamp> = .None
-    if doc.opt_str(v, at, "graceUntil")? is .Some(t) {
-        grace = (try std.time.parse_rfc3339(t)).ok()
-        doc.ensure(grace is .Some(_), "$at.graceUntil", "expected an RFC 3339 timestamp")?
-    }
+    let grace = grace_policy(v, at)?
     let launchd = doc.opt_str(v, at, "launchd")?
     let systemd = doc.opt_str(v, at, "systemd")?
     if systemd is .Some(unit) {
@@ -55,6 +74,12 @@ priv struct JobResult {
     started: Option<str> = .None
 }
 
+priv enum JobEvidence {
+    Problem(JobResult)
+    Empty
+    Run(ApplyRun)
+}
+
 priv fn history_key(tasks: doc.Value, task: str) -> Option<str> fails { doc.Invalid } {
     let display_match: Option<str> = .None
     for row in doc.items(tasks, "")? {
@@ -78,7 +103,7 @@ priv fn history_key(tasks: doc.Value, task: str) -> Option<str> fails { doc.Inva
     display_match
 }
 
-priv fn job_history(job: Job, key: str, history: doc.Value, now: std.time.Timestamp) -> JobResult fails { doc.Invalid } {
+priv fn job_history(job: Job, key: str, history: doc.Value, now: std.time.Timestamp) -> JobEvidence fails { doc.Invalid } {
     let matches: Vec<doc.Value> = []
     for row in doc.items(history, "")? {
         doc.ensure(doc.need_str(row, "", "task")? == key, "", "unexpected task")?
@@ -92,19 +117,61 @@ priv fn job_history(job: Job, key: str, history: doc.Value, now: std.time.Timest
         matches.push(row.clone())
     }
     let runs = decode_runs(.List(matches))?
-    if runs.len() == 0 {
-        if job.grace is .Some(deadline) && now.ns < deadline.ns {
-            return JobResult { state: .Info, reason: "grace", detail: "Awaiting first matching run until ${iso(deadline)}" }
-        }
-        return JobResult { state: .Attention, reason: "no-run", detail: "No matching execution recorded" }
-    }
+    if runs.len() == 0 { return .Empty }
     let latest: u64 = 0
     for i in 1..runs.len() {
         if runs[i].at.ns > runs[latest].at.ns { latest = i }
     }
+    if job.grace is .Enrollment(_, _) | .From(_) {
+        for run in runs {
+            doc.ensure((try std.time.parse_rfc3339(run.started)).ok() is .Some(_), "", "invalid job timestamp")?
+            doc.ensure(run.status != "ok" || run.exit_code is .Some(_), "", "missing job exit code")?
+        }
+    }
     let run = runs[latest].clone()
+    doc.ensure(seconds_since(run.at, now) - run.duration_ms / 1000.0 >= -300.0, "", "future completion")?
+    .Run(run)
+}
+
+priv fn awaiting(evidence: JobEvidence, start: std.time.Timestamp) -> bool {
+    match evidence {
+        .Problem(_) => false,
+        .Empty => true,
+        .Run(run) => run.at.ns < start.ns,
+    }
+}
+
+priv fn waiting(deadline: std.time.Timestamp) -> JobResult {
+    JobResult { state: .Info, reason: "grace", detail: "Awaiting first matching run until ${iso(deadline)}" }
+}
+
+priv fn no_run() -> JobResult {
+    JobResult { state: .Attention, reason: "no-run", detail: "No matching execution recorded" }
+}
+
+priv fn job_result(jobs: Vec<Job>, evidence: Vec<JobEvidence>, i: u64, now: std.time.Timestamp) -> JobResult {
+    if evidence[i] is .Problem(problem) { return problem.clone() }
+    let job = jobs[i].clone()
+    match job.grace {
+        .None => (),
+        .Until(deadline) => {
+            if evidence[i] is .Empty && now.ns < deadline.ns { return waiting(deadline) }
+        },
+        .Enrollment(start, deadline) => {
+            if now.ns >= start.ns && awaiting(evidence[i], start) {
+                if now.ns < deadline.ns { return waiting(deadline) }
+                return no_run()
+            }
+        },
+        .From(id) => {
+            if jobs.find_index({ j => j.id == id }) is .Some(source) && jobs[source].grace is .Enrollment(start, deadline)
+                && now.ns >= start.ns && now.ns < deadline.ns && awaiting(evidence[source], start) && awaiting(evidence[i], start) {
+                return waiting(deadline)
+            }
+        },
+    }
+    let .Run(run) = evidence[i] else { return no_run() }
     let age = seconds_since(run.at, now) - run.duration_ms / 1000.0
-    doc.ensure(age >= -300.0, "", "future completion")?
     let started: Option<str> = .Some(run.started.clone())
     if run.status != "ok" || !(run.exit_code is .Some(c) && c == 0) {
         return JobResult { state: .Attention, reason: "failed", detail: "Last matching run failed (${run.started})", started }
@@ -149,10 +216,10 @@ priv fn schedule_ready(job: Job, place: Place, env: ProbeEnv) -> Option<bool> ne
     .Some(true)
 }
 
-priv fn probe_job(job: Job, place: Place, now: std.time.Timestamp, env: ProbeEnv) -> JobResult needs { host.Proc } {
-    let missing = JobResult { state: .Unknown, reason: "unavailable", detail: "Task or scheduler evidence unavailable" }
+priv fn probe_job(job: Job, place: Place, now: std.time.Timestamp, env: ProbeEnv) -> JobEvidence needs { host.Proc } {
+    let missing: JobEvidence = .Problem(JobResult { state: .Unknown, reason: "unavailable", detail: "Task or scheduler evidence unavailable" })
     let .Some(ready) = schedule_ready(job, place, env) else { return missing }
-    if !ready { return JobResult { state: .Attention, reason: "schedule", detail: "Schedule disabled, failed or misconfigured" } }
+    if !ready { return .Problem(JobResult { state: .Attention, reason: "schedule", detail: "Schedule disabled, failed or misconfigured" }) }
     let dir = if job.directory is .Some(d) { place.context.expand(d) } else { place.directory.clone() }
     let list: Vec<str> = [place.mise.clone(), "-C", dir.clone(), "tasks", "ls", "--hidden", "--json"]
     let listing = env.clone()
@@ -160,7 +227,7 @@ priv fn probe_job(job: Job, place: Place, now: std.time.Timestamp, env: ProbeEnv
     let .Some(raw) = observe(place, list, 5, listing) else { return missing }
     let .Some(tasks) = (try doc.parse_strict_json(raw)).ok() else { return missing }
     let .Ok(found) = (try history_key(tasks, job.task)) else { return missing }
-    let .Some(key) = found else { return JobResult { state: .Attention, reason: "missing", detail: "Task missing from mise" } }
+    let .Some(key) = found else { return .Problem(JobResult { state: .Attention, reason: "missing", detail: "Task missing from mise" }) }
     let query: Vec<str> = [place.mise.clone(), "-C", dir, "tasks", "history", key.clone(), "--json"]
     let .Some(reply) = observe(place, query, 5, env) else { return missing }
     let .Some(history) = (try doc.parse_strict_json(reply)).ok() else { return missing }
