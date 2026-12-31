@@ -263,6 +263,18 @@ pub fn Locks.take(mut locks: Locks, spec: LockSpec) needs { host.Os } fails { ex
     locks.held.push_linear(move fd)
 }
 
+/// A held flock follows its inode even if another process replaces or redirects the path.
+pub fn Locks.matches(locks: Locks, paths: Vec<str>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let held = locks.held.view_linear()
+    if held.len() != paths.len() { return false }
+    for i in 0..paths.len() {
+        let fd = try { held[i].fstat()? } catch { std.os.Errno { .. } => return false }
+        let path = try { std.sys.Fs.stat(std.sys.Fs.resolve(paths[i])?)? } catch { std.sys.IoError { .. } => return false }
+        if std.sys.stat_dev(fd) != path.dev || std.sys.stat_ino(fd) != path.inode { return false }
+    }
+    true
+}
+
 pub fn Locks.release(move locks: Locks) needs { std.sys.Fs } {
     let Locks { held } = move locks
     Vec.drain_with(move held) { move fd => std.sys.Fs.close_quiet(move fd) }

@@ -64,6 +64,15 @@ pub struct Installation {
     pub modules: Vec<Module>
 }
 
+/// Only file projections that never launch a child may be selected by a proposal.
+pub fn Module.programmable(m: Module) -> bool {
+    match m {
+        .Codex(o) => !o.needs_probe(),
+        .Claude(_) | .Executor(_) | .Guidance(_) | .Discovery(_) | .Opencode(_) | .Hex(_) => true,
+        .T3(_) | .SkillHome(_) | .Cpa(_) | .Checkouts(_) => false,
+    }
+}
+
 /// Propose this module's file changes; modules without files propose nothing.
 pub fn Module.propose(m: Module, context: harness.Context, mut files: plan.Files) needs { host.Os } fails { exit.Failure } {
     match m {

@@ -1,0 +1,143 @@
+/// Language-independent requests for the installation's local file projections.
+namespace apply
+
+pub struct Request {
+    pub path: str
+    pub allow: Vec<str>
+}
+
+priv fn proposal(modules: Vec<str>) -> doc.Value {
+    let items: Vec<doc.Value> = []
+    for name in modules {
+        items.push(.Object([doc.member("operation", doc.text("project")), doc.member("module", doc.text(name))]))
+    }
+    .Object([doc.member("protocol", doc.text("propose.v1")), doc.member("operations", .List(items))])
+}
+
+priv fn available(i: registry.Installation) -> Vec<str> {
+    let names: Vec<str> = []
+    for m in i.modules {
+        if m.programmable() { names.push(m.name()) }
+    }
+    names
+}
+
+pub fn discover(i: registry.Installation) -> doc.Value {
+    let native: Vec<doc.Value> = []
+    for m in i.modules {
+        for offer in m.offers() {
+            native.push(.Object([
+                doc.member("module", doc.text(m.name())),
+                doc.member("operation", doc.text(offer.name)),
+                doc.member("help", doc.text(offer.help)),
+                doc.member("mutates", .Bool(offer.mutates)),
+                doc.member("targeted", .Bool(offer.targeted)),
+                doc.member("proposable", .Bool(false)),
+            ]))
+        }
+    }
+    .Object([
+        doc.member("protocol", doc.text("operations.v1")),
+        doc.member("scope", doc.text("local")),
+        doc.member("mutates", .Bool(true)),
+        doc.member("proposal", proposal(available(i))),
+        doc.member("native", .List(native)),
+        doc.member("requires", .Object([
+            doc.member("plan", doc.texts(["--proposal", "--allow"])),
+            doc.member("apply", doc.texts(["--proposal", "--allow", "--review", "--yes"])),
+        ])),
+        doc.member("plan", doc.text("plan.v1")),
+        doc.member("result", doc.text("result.v1")),
+    ])
+}
+
+priv fn select(i: registry.Installation, request: Request) -> Vec<str> needs { std.sys.Fs } fails { exit.Failure } {
+    let .Some(text) = host.read_text(request.path)? else { fail .Refusal("Missing proposal.") }
+    if text.len() > 4096 { fail .Refusal("Proposal exceeds 4096 bytes.") }
+    let v = doc.parse_strict_json(text)?
+    let names: Vec<str> = []
+    if v.get("operations") is .Some(items) && items is .List(ops) {
+        for op in ops {
+            let name = op.str_at("module") ?? ""
+            if !request.allow.contains(name) || names.contains(name) { fail .Refusal("Every proposed module needs a unique grant via --allow.") }
+            names.push(name.clone())
+        }
+    }
+    if names.len() == 0 || !proposal(names).same(v) { fail .Refusal("Expected a nonempty propose.v1 projection request.") }
+    let enabled = available(i)
+    for name in request.allow {
+        if !enabled.contains(name) { fail .Refusal("Only enabled, programmable file projections may be granted.") }
+    }
+    names
+}
+
+priv struct Review {
+    modules: Vec<str>
+    locks: Vec<str>
+    extra: Vec<host.LockSpec>
+    files: plan.Files
+    plan: doc.Value
+    digest: str
+}
+
+priv fn prepare(loaded: config.Loaded, request: Request) -> Review needs { host.Os } fails { exit.Failure } {
+    let i = loaded.installation.clone()
+    let modules = select(i, request)?
+    let extra = module_locks(i, modules)
+    let files = compute(i, modules)?
+    let locks: Vec<str> = [host.apply_lock(i.context.home).path]
+    for lock in extra { locks.push(lock.path.clone()) }
+    let .Some(hostname) = (try std.sys.Env.hostname()).ok() else { fail .Refusal("Cannot identify the local host.") }
+    let body: doc.Value = .Object([
+        doc.member("protocol", doc.text("plan.v1")),
+        doc.member("version", doc.text(machines.VERSION)),
+        doc.member("host", doc.text(hostname)),
+        doc.member("home", doc.text(i.context.home)),
+        doc.member("directory", doc.text(host.absolute("."))),
+        doc.member("config", doc.text(loaded.source)),
+        doc.member("configSha256", doc.text(loaded.digest())),
+        doc.member("allow", doc.texts(request.allow)),
+        doc.member("proposal", proposal(modules)),
+        doc.member("locks", doc.texts(locks)),
+        doc.member("inputs", files.inputs()?),
+        doc.member("effects", files.report()),
+    ])
+    let digest = host.sha256_hex(body.compact())
+    Review { modules, locks, extra, files, plan: body, digest }
+}
+
+pub fn preview(loaded: config.Loaded, request: Request) -> doc.Value needs { host.Os } fails { exit.Failure } {
+    let review = prepare(loaded, request)?
+    .Object([doc.member("review", doc.text(review.digest)), doc.member("plan", review.plan.clone())])
+}
+
+priv fn result(review: str, state: str, written: Vec<str>) -> doc.Value {
+    .Object([
+        doc.member("protocol", doc.text("result.v1")),
+        doc.member("review", doc.text(review)),
+        doc.member("state", doc.text(state)),
+        doc.member("written", doc.texts(written)),
+    ])
+}
+
+pub fn execute(loaded: config.Loaded, request: Request, expected: str, confirmed: bool) needs { host.Os } fails { exit.Failure } {
+    if !confirmed { fail .Refusal("Review the plan and confirm with --yes.") }
+    let stale = "The proposal differs from the reviewed plan. Review a fresh plan."
+    let initial = prepare(loaded, request)?
+    if initial.digest != expected { fail .Refusal(stale) }
+    let written: Vec<str> = []
+    let outcome = {
+        let held = hold_locks(loaded.installation, initial.modules, .Some(initial.extra.clone()))?
+        defer held.release()
+        let current = config.load()?
+        let checked = prepare(current, request)?
+        if checked.digest != expected { fail .Refusal(stale) }
+        if !held.matches(checked.locks) { fail .Refusal("A lock changed during apply. Review a fresh plan.") }
+        try write_and_verify(current.installation, checked.modules, checked.files, mut written)
+    }
+    if outcome is .Err(e) {
+        host.print(result(expected, "unverified", written).json())?
+        fail e
+    }
+    host.print(result(expected, "verified", written).json())?
+}

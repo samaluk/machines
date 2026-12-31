@@ -210,6 +210,46 @@ settings helper, and `machines run cpa refresh --yes` calls the configured
 native CPA client. Neither is part of a file plan. Skill Home bootstrap is
 disabled by default and always requires `--yes` when enabled.
 
+## Propose changes from a program
+
+Run `machines operations discover` in a trusted installation. Its
+`operations.v1` JSON lists the local file projections available under
+`proposal.operations`. An empty list means none are available. The separate
+`native` list describes enabled `machines run` operations. These and Codex
+configurations with descriptor probes require the existing CLI commands.
+
+A program in any language can select a nonempty subset of those projections
+and write a `propose.v1` file. For example, if discovery lists `cli-guidance`, try this command.
+
+```sh
+printf '%s\n' '{"protocol":"propose.v1","operations":[{"operation":"project","module":"cli-guidance"}]}' > request.json
+machines operations plan --proposal request.json --allow cli-guidance
+```
+
+The caller grants each module separately with `--allow`. Each grant covers
+that module's configured targets on this host. Machines accepts one
+JSON proposal of up to 4096 bytes, rejects repeated operations and extra fields, and
+uses configuration order. It takes no paths, commands, arguments, or file
+contents from the proposal. Run the producer yourself with the permissions
+you intend to give it. These checks constrain Machines only.
+
+Inspect `plan.effects` for changes and skipped or deferred targets. Check the
+host, configuration, grants, locks and input hashes. Keep the report private.
+If you approve, copy its `review` digest into the following command in the
+same directory, keeping the proposal and grants unchanged.
+
+```sh
+machines operations apply --proposal request.json --allow cli-guidance --review DIGEST --yes
+```
+
+The digest detects drift. Anyone who can invoke Machines can also request a
+new digest. Apply recomputes the plan under the usual locks, refuses changes
+since review and checks convergence. A successful `result.v1` reports
+`verified` and the paths written. Each file is atomic. A write or verification
+failure exits nonzero with `unverified` and the writes confirmed so far.
+A refusal before writing or an interruption can leave no result. After any
+failure, inspect the files and review a fresh plan for the remaining work.
+
 ## Bootstrap a host
 
 With a version of mise that supports `mise bootstrap` on PATH, point

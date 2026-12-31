@@ -62,6 +62,30 @@ pub fn Files.note(mut files: Files, module: str, target: str, state: str, detail
     files.notes.push(Note { module: module.clone(), target: target.clone(), state: state.clone(), detail: detail.clone() })
 }
 
+/// Bind reads even when a projection left their bytes unchanged.
+pub fn Files.inputs(files: Files) -> doc.Value needs { std.sys.Fs } fails { exit.Failure } {
+    let paths = files.disk.keys()
+    paths.sort()
+    let rows: Vec<doc.Value> = []
+    for path in paths {
+        let resolved = try { std.sys.Fs.resolve(path)? } catch { _ => fail .Refusal("Cannot resolve a projection input.") }
+        let state = files.disk.get_view(path)
+        let digest: doc.Value = .Null
+        let mode: doc.Value = .Null
+        if state is .Some(entry) && entry is .Some(s) {
+            digest = doc.text(host.sha256_hex(s.bytes))
+            mode = doc.count(s.mode.to_u64())
+        }
+        rows.push(.Object([
+            doc.member("path", doc.text(path)),
+            doc.member("resolved", doc.text(resolved)),
+            doc.member("sha256", digest),
+            doc.member("mode", mode),
+        ]))
+    }
+    .List(rows)
+}
+
 /// The reviewable report: paths, reason labels and content hashes, never contents.
 pub fn Files.report(files: Files) -> doc.Value {
     let changes: Vec<doc.Value> = []
