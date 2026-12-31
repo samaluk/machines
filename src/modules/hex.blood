@@ -151,13 +151,13 @@ pub fn load(options: Options, context: harness.Context) needs { host.Os } fails 
         fail refuse("the legacy launch agent is still loaded. Retire it before loading the new unit.")
     }
     r.unit.load()?
-    host.print("Hex launch agent loaded.")
+    host.print("Hex launch agent loaded.")?
 }
 
 pub fn model_plan(options: Options, context: harness.Context) needs { host.Os } fails { exit.Failure } {
     let r = resolve(options, context)?
     let aligned = read_mode(r.executable)?.model() is .Some(m) && m == options.model
-    host.print(if aligned { "Hex Global-mode model is aligned." } else { "Hex Global-mode model would change to ${options.model}." })
+    host.print(if aligned { "Hex Global-mode model is aligned." } else { "Hex Global-mode model would change to ${options.model}." })?
 }
 
 pub fn model_apply(options: Options, context: harness.Context) needs { host.Os, host.Net } fails { exit.Failure } {
@@ -179,7 +179,7 @@ pub fn model_apply(options: Options, context: harness.Context) needs { host.Os, 
             fail refuse("the settings CLI did not retain the requested model and existing Global-mode fields.")
         }
     }
-    host.print("Hex Global-mode model is aligned.")
+    host.print("Hex Global-mode model is aligned.")?
 }
 
 priv fn aligned(options: Options, context: harness.Context, signal: Option<i32>) -> bool needs { host.Proc, host.Net } fails { exit.Failure } {

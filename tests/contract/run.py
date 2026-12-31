@@ -16,7 +16,9 @@ import json
 import os
 import pathlib
 import queue
+import subprocess
 import sys
+import tempfile
 
 from differences import adjust
 from harness import PLATFORM, ROOT, execute, take_turn
@@ -64,8 +66,26 @@ if options.record:
     print(f"recorded {len(recorded)} scenarios")
     sys.exit()
 
+
+def check_stdout(binary):
+    with tempfile.TemporaryDirectory() as home:
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as broken, open(os.devnull, "rb") as read_only:
+            for output, expected in ((broken, 0), (read_only, 1)):
+                for command in ("--help", "--version", "skill-layout"):
+                    result = subprocess.run(
+                        [binary, command], cwd=home, env={"HOME": home, "PATH": "/usr/bin:/bin"},
+                        stdout=output, stderr=subprocess.PIPE, timeout=10,
+                    )
+                    if result.returncode != expected or result.stderr:
+                        sys.exit(f"{command} expected quiet exit {expected}, got {result}")
+
+
 contract = {} if options.baseline else json.loads(gzip.decompress(golden.read_bytes()))
 binary = options.binary.resolve()
+if "help_for_every_command" in selected:
+    check_stdout(binary)
 baseline = options.baseline.resolve() if options.baseline else None
 workers = max(1, min(options.workers, len(selected)))
 

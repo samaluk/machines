@@ -87,7 +87,7 @@ pub fn describe(settings: config.Bootstrap, r: Request) needs { host.Os } fails 
         doc.member("preview", doc.texts(with(i.base, "--dry-run"))),
         doc.member("apply", doc.texts(with(i.base, "--yes"))),
     ])
-    host.print(out.json())
+    host.print(out.json())?
 }
 
 priv fn run_mise(executable: str, args: Vec<str>) needs { host.Os } fails { exit.Failure } {

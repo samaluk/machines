@@ -82,9 +82,9 @@ pub fn run(options: Option<Options>, installation: registry.Installation, place:
         publish(page, report.page())?
         if request.notify { notify(report, page, place)? }
     }
-    if !request.json { host.print(report.text()) }
-    else if request.local { host.print(report.hosts[0].value().json()) }
-    else { host.print(report.value().json()) }
+    if !request.json { host.print(report.text())? }
+    else if request.local { host.print(report.hosts[0].value().json())? }
+    else { host.print(report.value().json())? }
     // Publishing a dashboard succeeds even when checks need attention; the page reports them.
     if request.dashboard is .None && report.hosts.any({ s => !s.healthy() }) { fail .Exit(1) }
 }

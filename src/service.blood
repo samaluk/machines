@@ -126,7 +126,7 @@ pub fn install(home: str, u: Unit) needs { host.Os } fails { exit.Failure } {
         let expected: Option<Vec<u8>> = if before is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
         host.write_atomic(u.path, u.contents, expected)?
     }
-    host.print("${u.label}: unit file installed.")
+    host.print("${u.label}: unit file installed.")?
 }
 
 priv fn call(supervisor: Supervisor, args: [str]) -> bool needs { host.Os } fails { exit.Failure } {

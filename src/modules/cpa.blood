@@ -45,5 +45,5 @@ pub fn refresh(options: Options, context: harness.Context, apply: bool) needs { 
         doc.member("changedFiles", .Int(changed)),
         doc.member("profiles", doc.count(profiles)),
     ])
-    host.print(summary.compact())
+    host.print(summary.compact())?
 }

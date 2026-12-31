@@ -120,7 +120,7 @@ priv fn run_bootstrap(settings: config.Bootstrap, p: args.Parsed) needs { host.O
 
 priv fn run_plan(i: registry.Installation, p: args.Parsed) needs { host.Os } fails { exit.Failure } {
     let files = apply.compute(i, p.all("module"))?
-    host.print(if p.on("json") { files.report().json() } else { files.describe() })
+    host.print(if p.on("json") { files.report().json() } else { files.describe() })?
     if p.on("check") && files.changes.len() > 0 { fail .Exit(1) }
 }
 
@@ -134,7 +134,7 @@ priv fn run_apply(i: registry.Installation, p: args.Parsed) needs { host.Os } fa
     if lines.len() == 0 { lines.push("No changes.") }
     // Notes carry migration state a scheduled apply must not hide.
     for n in files.notes { lines.push("note ${n.line()}") }
-    host.print(std.text.join(lines, "\n"))
+    host.print(std.text.join(lines, "\n"))?
 }
 
 priv fn run_operation(i: registry.Installation, p: args.Parsed) needs { host.Os, host.Net } fails { exit.Failure } {
@@ -179,7 +179,7 @@ priv fn dispatch(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Ne
     }
     else if command == "project-inventory" { inventory.print_inventory(i, inspection)? }
     else if command == "project-plan" { inventory.print_plan(i, inspection)? }
-    else if command == "skill-layout" { host.print(harness.skill_layout(i.context).json()) }
+    else if command == "skill-layout" { host.print(harness.skill_layout(i.context).json())? }
     else if command == "status" { run_status(loaded, p)? }
     else if command == "plan" { run_plan(i, p)? }
     else if command == "apply" { run_apply(i, p)? }
@@ -190,7 +190,7 @@ priv fn run() -> u8 needs { host.Os, host.Net } {
     try {
         let loaded = config.load()?
         match args.parse(tree(loaded.bootstrap), VERSION, std.os.args()) {
-            .Show(text) => host.print(text),
+            .Show(text) => host.print(text)?,
             .Bad(problems) => {
                 std.sys.Stdio.eprintln(args.error_text(problems))
                 return 1

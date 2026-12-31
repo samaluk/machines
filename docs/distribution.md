@@ -44,14 +44,14 @@ mise exec -- scripts/build.sh linux-x64  # only the named target
 | `machines-<version>-<os>-<arch>.tar.gz` | A single `machines`; the release asset |
 | `SHA256SUMS`                            | Checksums of the archives              |
 
-The compiler is pinned to Blood 0.0.19 in `mise.toml`, with checksums in
+The compiler is pinned to Blood 0.0.28 in `mise.toml`, with checksums in
 `mise.lock`. Library sources are pinned by content hash in `package.lock`.
-Upgrade both together, because Blood has no backward compatibility before 1.0.
+The compiler archive includes the matching Blood skill in `share/skill/`.
+Upgrade the compiler and packages together. Blood does not guarantee backward
+compatibility before 1.0.
 
 - **macOS** needs the Xcode Command Line Tools.
-- **Linux** needs Clang 19 and LLD. Clang 16 rejects the code Blood 0.0.19
-  generates, and other versions are untested
-  ([anomalyco/blood#1135](https://github.com/anomalyco/blood/issues/1135)).
+- **Linux** builds use Clang 19 and LLD in CI and the cross-build image.
 - **Older Linux systems.** The build fails if the executable needs a glibc newer
   than 2.34, and CI also starts it on that version. Otherwise a build on a newer
   system could pass every test there and still not start on an older one.
@@ -73,6 +73,9 @@ them on macOS arm64 and Linux x64.
 | `tests/checkouts.py` | Real Git clones in disposable homes, safe fast-forwards, worktree guards, origin checks and sync health. |
 | `tests/fuzz.py`   | 1,500 runs with malformed arguments, settings and files. Machines may refuse them, never crash. `--seed` and `--runs` vary them.  |
 
+- **Standard output.** The contract suite also checks help, version and command
+  output with a closed pipe and a read-only descriptor. A closed pipe leaves the
+  command status unchanged. Other write failures exit 1 without a diagnostic.
 - **Crash safety.** `src/host_tests.blood` runs the real replacement code on a
   simulated disk and cuts the power before and after every write, flush and
   rename. The target must hold the old or the new contents each time.
@@ -177,7 +180,7 @@ v0.10.4, except:
 ## Compiler risks
 
 Blood is early pre-alpha, and its ownership checker has
-[known gaps](https://github.com/anomalyco/blood/blob/v0.0.19/.github/SECURITY.md).
+[known gaps](https://github.com/anomalyco/blood/blob/v0.0.28/.github/SECURITY.md).
 During this rewrite, `blood check` accepted one invalid move that `blood build`
 rejected. So the full check always builds, and the contract scenarios also
 passed in an AddressSanitizer build:
