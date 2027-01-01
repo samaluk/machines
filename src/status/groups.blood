@@ -1,0 +1,79 @@
+/// A group is an ordered list. Validation requires every edge to point backwards,
+/// so a single pass handles fan-out and transitive failures without a scheduler.
+namespace status
+
+priv fn blockers(job: Job, causes: Map<str, Vec<str>>) -> Vec<str> {
+    let roots: Vec<str> = []
+    for id in job.prerequisites {
+        for root in causes.get(id) ?? [] {
+            if !roots.contains(root) { roots.push(root.clone()) }
+        }
+    }
+    roots
+}
+
+pub fn run_group(options: Option<Options>, place: Place, group: str, execute: bool) needs { host.Os } fails { exit.Failure } {
+    let .Some(settings) = options else { fail .Refusal("Configure jobs under status.hosts first.") }
+    let local = local_index(settings)?
+    let jobs = settings.hosts[local].jobs.filter { j => j.group == group && !j.group.is_empty() }
+    if jobs.is_empty() { fail .Refusal("No matching job group on this host.") }
+    let held = host.no_locks()
+    defer held.release()
+    if execute {
+        held.take(host.LockSpec { path: "${place.context.home}/.local/state/machines/jobs/$group.lock", label: "job group $group" })?
+    }
+    let causes: Map<str, Vec<str>> = Map.new()
+    for job in jobs {
+        let id = job.id.clone()
+        if !execute {
+            let line = "$id: ${job.task}"
+            if !job.prerequisites.is_empty() { line.push(" (requires: ${std.text.join(job.prerequisites, ", ")})") }
+            host.print(line)?
+            continue
+        }
+        let roots = blockers(job, causes)
+        if !roots.is_empty() {
+            host.print("$id: blocked by ${std.text.join(roots, ", ")}")?
+            causes.insert(id, roots)
+            continue
+        }
+        let dir = if job.directory is .Some(d) { place.context.expand(d) } else { place.directory.clone() }
+        let argv: Vec<str> = [place.mise.clone(), "-C", dir, "run", job.task.clone()]
+        if !job.args.is_empty() {
+            argv.push("--")
+            argv.append_cloned(job.args)
+        }
+        let result = try host.attach(argv, .Null, host.seconds(300))
+        if result is .Ok(0) { continue }
+        causes.insert(id.clone(), [id.clone()])
+        host.print("$id: failed")?
+    }
+    if causes.len() > 0 { fail .Exit(1) }
+}
+
+/// Only collapse downstream symptoms. Missing tasks and broken schedulers
+/// still demand local repairs, even during a peer outage.
+priv fn report_jobs(jobs: Vec<Job>, evidence: Vec<JobEvidence>, peers: Vec<Snapshot>, now: std.time.Timestamp, place: Place, mut own: Snapshot) {
+    let causes: Map<str, Vec<str>> = Map.new()
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        let result = job_result(jobs, evidence, i, now)
+        // An actual failed run is independent evidence, even if a prerequisite later goes stale.
+        let roots: Vec<str> = if result.reason == "failed" { [] } else { blockers(job, causes) }
+        if job.peer is .Some(name) && result.reason == "failed" &&
+            evidence[i] is .Run(run) && run.exit_code == job.peer_exit &&
+            peers.any({ peer => peer.host == name && peer.peer_unreachable }) {
+            roots.push("peer/$name")
+        }
+        if !roots.is_empty() && !(evidence[i] is .Problem(_)) {
+            result = JobResult {
+                state: .Info, reason: "blocked", started: result.started.clone(),
+                detail: "Blocked by ${std.text.join(roots, ", ")}", blocked_by: roots.clone(),
+            }
+            causes.insert(job.id.clone(), roots)
+        } else if result.state is .Attention | .Unknown {
+            causes.insert(job.id.clone(), [job.id.clone()])
+        }
+        add_job(job, result, place, mut own)
+    }
+}

@@ -3,6 +3,7 @@
 namespace status
 
 pub struct Snapshot {
+    peer_unreachable: bool = false
     pub host: str
     pub checked_at: str
     pub checks: Vec<health.Check>
@@ -297,22 +298,8 @@ priv fn disk_check(d: Disk, u: Usage, mise: str) -> health.Check {
         "Use `df -h` to identify the full filesystem. To review unused mise installs, run `$mise prune --dry-run`.")
 }
 
-priv fn launchd_check(output: str, label: str, mise: str) -> health.Check {
-    let loaded = false
-    for line in output.split("\n") { loaded = loaded || line.trim() == "type = LaunchAgent" }
-    let failed = false
-    let marker = "last exit code = "
-    if (try output.find(marker)).ok() is .Some(at) {
-        let from = at + marker.len()
-        let end = from
-        if end < output.len() && output.byte(end) == '-' { end += 1 }
-        let digits = end
-        while end < output.len() && std.text.is_ascii_digit(output.byte(end)) { end += 1 }
-        failed = end > digits && (std.num.parse_i64(doc.cut(output, from, end)) ?? 1) != 0
-    }
-    if loaded && !failed { return health.good("LaunchAgent", "Apply LaunchAgent loaded") }
-    health.check("LaunchAgent", .Attention, "Apply LaunchAgent needs inspection", "launchctl print gui/$$(id -u)/$label",
-        "Restart it with `launchctl kickstart -k gui/$$(id -u)/$label`. If it is not loaded, review `$mise bootstrap --dry-run` and apply its services part.")
+priv fn loaded_agent(output: str) -> bool {
+    output.split("\n").any({ line => line.trim() == "type = LaunchAgent" })
 }
 
 priv fn systemd_check(output: str, unit: str) -> health.Check {

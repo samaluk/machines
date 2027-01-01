@@ -137,7 +137,12 @@ priv fn decode_host(v: doc.Value, at: str) -> Host fails { doc.Invalid } {
         jobs.push(job)
     }
     validate_ids(job_ids, "$at.jobs", MAX_JOBS)?
-    for job in jobs {
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        for required in job.prerequisites {
+            let earlier = jobs.find_index({ j => j.id == required && j.group == job.group })
+            doc.ensure(earlier is .Some(index) && index < i, "$at.jobs.requires", "expected an earlier job in the same group")?
+        }
         if job.grace is .From(id) {
             doc.ensure(jobs.any({ j => j.id == id && j.grace is .Enrollment(_, _) }), "$at.jobs.graceFrom", "expected another job on this host with enrolledAt and graceUntil")?
         }
@@ -156,6 +161,13 @@ pub fn decode(v: doc.Value) -> Options fails { doc.Invalid } {
     let hosts: Vec<Host> = []
     let items = doc.items(doc.need(v, at, "hosts")?, "status.hosts")?
     for i in 0..items.len() { hosts.push(decode_host(items[i], "status.hosts[$i]")?) }
+    for h in hosts {
+        for job in h.jobs {
+            if job.peer is .Some(name) {
+                doc.ensure(hosts.any({ p => p.name == name && name != h.name && !p.ssh.is_empty() }), "status.hosts.jobs.peer", "expected another configured SSH host")?
+            }
+        }
+    }
     Options {
         apply_task: doc.need_str(v, at, "applyTask")?,
         apply_minutes: minutes(v, "applyMaxAgeMinutes")?,

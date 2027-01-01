@@ -59,13 +59,18 @@ priv fn notify(report: Report, page: str, place: Place, options: Options) needs 
     publish(state_file, current.compact())?
 }
 
+priv fn local_index(settings: Options) -> u64 needs { std.sys.Env } fails { exit.Failure } {
+    let .Some(local) = select_local(settings, os_name(), std.sys.Env.hostname() ?? "") else {
+        fail .Refusal("Could not identify this status host (${os_name()}). Set a unique hostname in status.hosts matching the output of hostname on each host of this OS.")
+    }
+    local
+}
+
 pub fn run(options: Option<Options>, installation: registry.Installation, place: Place, request: Request) needs { host.Os, host.Net } fails { exit.Failure } {
     let .Some(settings) = options else {
         fail .Refusal("Add a `status` section to your active Machines configuration to inspect machine health.")
     }
-    let .Some(local) = select_local(settings, os_name(), std.sys.Env.hostname() ?? "") else {
-        fail .Refusal("Could not identify this status host (${os_name()}). Set a unique hostname in status.hosts matching the output of hostname on each host of this OS.")
-    }
+    let local = local_index(settings)?
     if request.notify && request.dashboard is .None { fail .Refusal("--notify requires --dashboard DIR.") }
     let peers: Vec<Host> = []
     for i in 0..settings.hosts.len() {

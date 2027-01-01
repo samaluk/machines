@@ -472,7 +472,7 @@ instants when re-enrolling. Keep enough mise history to cover the window.
 
 Optionally require a loaded, enabled and active Linux user timer with
 `systemd`, or a loaded macOS agent with `launchd = "com.example.refresh"`.
-Machines checks launchd's disabled list and last exit code. Add both
+Machines checks launchd's disabled list and loaded agent type. Add both
 `hour = 4` and `minute = 15` to require a matching local calendar entry.
 The scheduler and task history are independent evidence.
 
@@ -480,6 +480,57 @@ Set `notify = false` on a job in the publisher's configuration if another
 consumer sends its alerts. The check remains visible and affects status.
 Set `unreachable = "info"` on an optional SSH peer to tolerate an offline
 host. When reachable, the peer still reports its own checks and policy.
+
+### Run independent jobs
+
+Machines 0.14 adds opt-in groups to the same job watches. For example, a
+service outage can block refreshing an index while local backups still run.
+Declare these watches under the local host and define their tasks in mise.
+
+```toml
+[[status.hosts.jobs]]
+id = "service"
+group = "maintenance"
+task = "check-service"
+maxAgeMinutes = 45
+failures = { "7" = "Service unreachable" }
+
+[[status.hosts.jobs]]
+id = "index"
+group = "maintenance"
+task = "refresh-index"
+requires = ["service"]
+maxAgeMinutes = 45
+
+[[status.hosts.jobs]]
+id = "backup"
+group = "maintenance"
+task = "local-backup"
+maxAgeMinutes = 45
+```
+
+Preview with `machines jobs run maintenance`. Schedule
+`machines jobs run maintenance --yes` through mise. Each invocation takes a
+per-user group lock, runs the matching tasks in declaration order with a
+five-minute limit each, and exits 1 if any failed. Prerequisites must be
+earlier jobs in the same group. With each run Machines retries every dependency,
+skipping only tasks whose prerequisites failed or were blocked. Tasks own
+their writes and should validate replacements before changing local state.
+Keep the group runner outside the tasks it runs. Ungrouped watches only
+observe history.
+
+Status reads the latest matching mise results. A failed or stale prerequisite
+produces one actionable check. Downstream checks show `info` with reason
+`blocked` and a `blockedBy` array of root IDs. A missing task, unreadable
+history, recorded downstream failure or broken scheduler remains actionable. Map exit codes to public
+messages with `failures`. Status never needs task logs or response bodies.
+
+For a task that probes an SSH peer, set `peer` to the configured host name
+and `peerExitCode` to the exit code reserved for connectivity failures.
+When that code coincides with an SSH outage alert, fleet status
+attributes the blocked chain to `peer/NAME`. Local status retains the probe
+failure. The probe task decides whether the service can be used and should
+test the actual endpoint. A peer can be reachable while its service is down.
 
 ### Add a local status check
 

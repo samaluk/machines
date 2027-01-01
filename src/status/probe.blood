@@ -120,9 +120,10 @@ priv fn check_schedule(h: Host, place: Place, ground: Ground, env: ProbeEnv) -> 
     let launchd = h.os == "darwin" && h.launchd.len() > 0
     if !launchd && h.systemd.len() == 0 { return .None }
     if launchd {
-        let uid = std.os.current_euid() ?? 0
-        if observe(place, ["launchctl", "print", "gui/$uid/${h.launchd}"], 20, env) is .Some(reply) {
-            return .Some(launchd_check(reply, h.launchd, prefix))
+        if launch_agent(h.launchd, place, env) is .Some(reply) {
+            if loaded_agent(reply) { return .Some(health.good("LaunchAgent", "Apply LaunchAgent loaded")) }
+            return .Some(health.check("LaunchAgent", .Attention, "Apply LaunchAgent disabled or misconfigured",
+                "launchctl print gui/$$(id -u)/${h.launchd}", "Review launchctl print-disabled and the launchd declaration."))
         }
     } else {
         let query: Vec<str> = ["systemctl", "--user", "show", h.systemd.clone(), "-p", "ActiveState", "-p", "LoadState", "-p", "UnitFileState"]
@@ -196,6 +197,7 @@ priv fn probe_listener(l: Listener, place: Place, env: ProbeEnv) -> health.Check
 
 priv fn unreachable(h: Host, now: std.time.Timestamp, offline: bool) -> Snapshot {
     Snapshot {
+        peer_unreachable: offline && !h.optional_peer,
         host: h.name.clone(),
         checked_at: iso(now),
         checks: [health.check("Reachability", if offline && h.optional_peer { .Info } else { .Unknown }, "SSH/probe unavailable; not proof of a machine failure", "ssh ${h.ssh}",
@@ -367,9 +369,7 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
             .Peer(s) => remote.push(move s),
         }
     }
-    for i in 0..evidence.len() {
-        add_job(h.jobs[i], job_result(h.jobs, evidence, i, now), place, mut own)
-    }
+    report_jobs(h.jobs, evidence, remote, now, place, mut own)
     for (i, outcome) in disks { apply_disk(h.disks[i], outcome, ground, mut own) }
     check_mounts(h, place, mut own)
     own.checks.append_move(move listeners)

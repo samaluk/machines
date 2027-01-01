@@ -46,6 +46,9 @@ class PackageStatus(unittest.TestCase):
         c.stub("native", """
 [ "$MISE_AUTO_INSTALL" = 0 ] || exit 3
 case "$*" in
+  "-C $HOME/jobs run refresh") test -f "$HOME/online" || exit 7 ;;
+  "-C $HOME/jobs run write") echo written >> "$HOME/ran" ;;
+  "-C $HOME/jobs run other") echo unrelated >> "$HOME/ran" ;;
   --version) echo '2026.12.23 linux' ;;
   "-C $HOME tasks history apply --json") cat "$HOME/apply.json" ;;
   "-C $HOME dot status --json") cat "$HOME/dot.json" ;;
@@ -248,6 +251,77 @@ esac""")
         self.assertEqual(self.local_status(1)["jobs"]["daily"]["reason"], "no-run")
         self.case.write("runs.json", [run(2, args=["--apply", "all"]), run(1, status="failed", code=5)])
         self.assertEqual(self.local_status()["jobs"]["daily"]["reason"], "fresh")
+
+    def test_job_group_outage_and_recovery(self):
+        c = self.case
+        env = {"MACHINES_CONFIG": str(c.path("machines.config.json")), "MISE_AUTO_INSTALL": "0"}
+        probe = dict(self.job, group="sync", failures={"7": "Service unreachable"}, peer="Away", peerExitCode=7)
+        dependent = dict(self.job, id="writer", task="write", group="sync", requires=["daily"])
+        independent = dict(self.job, id="other", task="other", group="sync")
+        self.configure(self.peer, jobs=[probe, dependent, independent])
+        preview = c.run("jobs", "run", "sync", env=env)
+        self.assertEqual(preview["code"], 0)
+        self.assertFalse((c.root / "log").exists())
+        attempt = c.run("jobs", "run", "sync", "--yes", env=env)
+        self.assertEqual(attempt["code"], 1)
+        self.assertIn("writer: blocked by daily", attempt["stdout"])
+        self.assertEqual(c.path("ran").read_text(), "unrelated\n")
+        c.write("online", "")
+        self.assertEqual(c.run("jobs", "run", "sync", "--yes", env=env)["code"], 0)
+        self.assertEqual(c.path("ran").read_text(), "unrelated\nwritten\nunrelated\n")
+
+        self.configure(self.peer, jobs=[probe, dependent])
+        c.write("tasks", [{"name": "refresh"}, {"name": "write"}])
+        c.write("runs.json", [run(2, status="failed", code=7)])
+        c.write("writer.json", [run(80, task="write")])
+        local = self.local_status(1)
+        self.assertEqual(local["jobs"]["writer"]["blockedBy"], ["daily"])
+        self.assertEqual(local["jobs"]["writer"]["state"], "info")
+        self.assertIn("Service unreachable", self.cli("--local", code=1))
+        fleet = json.loads(self.cli("--json", code=1))["hosts"]
+        self.assertEqual(fleet[0]["jobs"]["daily"]["blockedBy"], ["peer/Away"])
+        self.assertEqual(fleet[0]["jobs"]["writer"]["blockedBy"], ["peer/Away"])
+        self.assertEqual(fleet[1]["checks"][0]["name"], "Reachability")
+        c.write("runs.json", [run(2, status="failed", code=8)])
+        self.assertEqual(json.loads(self.cli("--json", code=1))["hosts"][0]["jobs"]["daily"]["reason"], "failed")
+        peer = dict(local, host="Away")
+        peer["checks"].append(dict(next(x for x in local["checks"] if x["name"] == "Job / daily"), name="Reachability"))
+        c.write("peer.json", peer)
+        c.write("runs.json", [run(2, status="failed", code=7)])
+        fleet = json.loads(self.cli("--json", code=1))["hosts"]
+        self.assertEqual(fleet[0]["jobs"]["daily"]["reason"], "failed")
+        self.assertEqual(fleet[1]["checks"][-1]["name"], "Reachability")
+        c.write("runs.json", [run(90)])
+        c.write("writer.json", [run(2, task="write", status="failed", code=8)])
+        self.assertEqual(self.local_status(1)["jobs"]["writer"]["reason"], "failed")
+        c.write("writer.json", [run(80, task="write")])
+        c.write("runs.json", [run(1)])
+        self.assertEqual(self.local_status(1)["jobs"]["writer"]["reason"], "stale")
+        c.write("writer.json", [run(1, task="write")])
+        self.assertEqual(self.local_status()["jobs"]["writer"]["reason"], "fresh")
+
+    def test_group_refusals(self):
+        root = dict(self.job, group="sync")
+        child = dict(root, id="writer", task="write", requires=["daily"])
+        for jobs in ([child, root], [root, dict(child, group="another")],
+                     [dict(root, requires=["daily"])], [dict(root, peer="missing")],
+                     [dict(root, failures={"0": "success"})], [dict(root, task="--help")]):
+            self.configure(jobs=jobs)
+            self.cli("--local", code=2)
+        self.assertFalse((self.case.root / "log").exists())
+
+    @unittest.skipUnless(PLATFORM == "darwin", "macOS launchd")
+    def test_failed_command_does_not_disable_agent(self):
+        self.configure(schedule={"launchd": "com.example.apply"})
+        self.case.write("disabled", "disabled services = {}\n")
+        self.case.write("schedule", "type = LaunchAgent\nlast exit code = 1\n")
+        self.case.write("apply.json", [run(1, task="apply", status="failed", code=1)])
+        checks = {c["name"]: c["state"] for c in self.local_status(1)["checks"]}
+        self.assertEqual(checks["Apply"], "attention")
+        self.assertEqual(checks["LaunchAgent"], "ok")
+        self.case.write("disabled", 'disabled services = {\n"com.example.apply" => disabled\n}\n')
+        checks = {c["name"]: c["state"] for c in self.local_status(1)["checks"]}
+        self.assertEqual(checks["LaunchAgent"], "attention")
 
     def test_disabled_schedule_overrides_grace(self):
         self.case.write("runs.json", [])
