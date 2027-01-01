@@ -248,34 +248,39 @@ priv enum ProbeTask {
 }
 
 priv enum ProbeOutput {
-    Release(Release)
-    Job(JobEvidence)
-    Text(str)
-    Json(doc.Value)
+    MiseVersion(str)
+    ToolVersion(u64, str)
+    Applies(doc.Value)
     Schedule(Option<health.Check>)
-    Disk(DiskOutcome)
-    Check(health.Check)
+    DotStatus(doc.Value)
+    Tools(doc.Value)
+    Installed(doc.Value)
+    Updates(doc.Value)
+    Package(u64, Release)
+    Job(JobEvidence)
+    Disk(u64, DiskOutcome)
+    Listener(health.Check)
     Checks(Vec<health.Check>)
     Peer(Snapshot)
 }
 
 priv fn run_task(task: ProbeTask, options: Options, h: Host, installation: registry.Installation, place: Place, ground: Ground, peers: Vec<Host>, now: std.time.Timestamp, env: ProbeEnv) -> ProbeOutput needs { host.Proc, host.Net } {
     match task {
-        .MiseVersion => .Text(observe(place, [place.mise.clone(), "--version"], 20, env) ?? ""),
-        .ToolVersion(i) => .Text(mise(place, ["exec", "--", options.versions[i].clone(), "--version"], env) ?? ""),
-        .Applies => .Json(mise_json(place, ["tasks", "history", options.apply_task.clone(), "--json"], env) ?? .Null),
+        .MiseVersion => .MiseVersion(observe(place, [place.mise.clone(), "--version"], 20, env) ?? ""),
+        .ToolVersion(i) => .ToolVersion(i, mise(place, ["exec", "--", options.versions[i].clone(), "--version"], env) ?? ""),
+        .Applies => .Applies(mise_json(place, ["tasks", "history", options.apply_task.clone(), "--json"], env) ?? .Null),
         .Schedule => .Schedule(check_schedule(h, place, ground, env)),
-        .DotStatus => .Json(mise_json(place, ["dot", "status", "--json"], env) ?? .Null),
-        .Tools => .Json(mise_json(place, ["ls", "--current", "--json"], env) ?? .Null),
-        .Installed => .Json(mise_json(place, ["ls", "--installed", "--json"], env) ?? .Null),
-        .Updates => .Json(mise_json(place, ["outdated", "--json"], env) ?? .Null),
-        .Package(i) => .Release(probe_release(h.packages[i], place, env)),
+        .DotStatus => .DotStatus(mise_json(place, ["dot", "status", "--json"], env) ?? .Null),
+        .Tools => .Tools(mise_json(place, ["ls", "--current", "--json"], env) ?? .Null),
+        .Installed => .Installed(mise_json(place, ["ls", "--installed", "--json"], env) ?? .Null),
+        .Updates => .Updates(mise_json(place, ["outdated", "--json"], env) ?? .Null),
+        .Package(i) => .Package(i, probe_release(h.packages[i], place, env)),
         .Job(i) => .Job(probe_job(h.jobs[i], place, now, env)),
-        .Disk(i) => .Disk(probe_disk(h.disks[i], place, env)),
-        .Listener(i) => .Check(probe_listener(h.tcp[i], place, env)),
+        .Disk(i) => .Disk(i, probe_disk(h.disks[i], place, env)),
+        .Listener(i) => .Listener(probe_listener(h.tcp[i], place, env)),
         .Module(i) => .Checks(installation.modules[i].status(installation.context, env.signal)),
         .Checkout(mi, ri) => match installation.modules[mi] {
-            .Checkouts(o) => .Check(checkouts.check_at(o, installation.context, ri, env.signal, env.base_env)),
+            .Checkouts(o) => .Checks([checkouts.check_at(o, installation.context, ri, env.signal, env.base_env)]),
             _ => .Checks([]),
         },
         .Peer(i) => .Peer(probe_peer(options, peers[i], now, env)),
@@ -302,18 +307,15 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
     for i in 0..h.jobs.len() { tasks.push(.Job(i)) }
     for i in 0..h.disks.len() { tasks.push(.Disk(i)) }
     for i in 0..h.tcp.len() { tasks.push(.Listener(i)) }
-    let module_tasks: u64 = 0
     for mi in 0..installation.modules.len() {
         match installation.modules[mi] {
             .Checkouts(o) => {
                 for ri in 0..checkouts.count(o) {
                     tasks.push(.Checkout(mi, ri))
-                    module_tasks += 1
                 }
             },
             _ => {
                 tasks.push(.Module(mi))
-                module_tasks += 1
             },
         }
     }
@@ -321,8 +323,7 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
 
     let base_env = host.env_snapshot()
     let outputs: Vec<ProbeOutput> = []
-    let limit = std.num.max<u64>(8, peers.len())
-    let concurrency = std.num.min<u64>(tasks.len(), limit)
+    let concurrency: u64 = 8
     if (try host.Hold.open()).ok() is .Some(hold) {
         defer hold.release()
         let env = ProbeEnv { signal: hold.signal(), base_env }
@@ -337,72 +338,50 @@ pub fn collect_all(options: Options, h: Host, installation: registry.Installatio
     }
 
     let own = Snapshot { host: h.name.clone(), checked_at: iso(now), checks: [] }
-    let at: u64 = 0
-    if outputs[at] is .Text(own_ver) { apply_version(own_ver, place, mut own) }
-    at += 1
-    for i in 0..options.versions.len() {
-        if outputs[at] is .Text(reply) { apply_tool_version(options.versions[i], reply, ground.mise, mut own) }
-        at += 1
-    }
-    if outputs[at] is .Json(history) { apply_applies(options, history, ground, mut own) }
-    at += 1
-    if schedule {
-        if outputs[at] is .Schedule(found) && found is .Some(c) { own.checks.push(c.clone()) }
-        at += 1
-    }
-    if outputs[at] is .Json(dots) { apply_dot_status(options, dots, ground, mut own) }
-    at += 1
-    if outputs[at] is .Json(tools) {
-        apply_tools(tools, ground, mut own)
-        let installs: doc.Value = .Null
-        let updates: doc.Value = .Null
-        if inventory {
-            if outputs[at + 1] is .Json(rows) { installs = rows.clone() }
-            if outputs[at + 2] is .Json(rows) { updates = rows.clone() }
-            at += 2
-        }
-        for p in h.packages {
-            at += 1
-            if outputs[at] is .Release(r) { add_package(p, tools, installs, updates, r, mut own) }
-        }
-    }
-    at += 1
+    let tools: doc.Value = .Null
+    let installs: doc.Value = .Null
+    let updates: doc.Value = .Null
     let evidence: Vec<JobEvidence> = []
-    for _ in h.jobs {
-        if outputs[at] is .Job(observation) { evidence.push(observation.clone()) }
-        at += 1
+    let disks: Vec<(u64, DiskOutcome)> = []
+    let listeners: Vec<health.Check> = []
+    let modules: Vec<health.Check> = []
+    let remote: Vec<Snapshot> = []
+    for output in move outputs {
+        match move output {
+            .MiseVersion(v) => apply_version(v, place, mut own),
+            .ToolVersion(i, v) => apply_tool_version(options.versions[i], v, ground.mise, mut own),
+            .Applies(history) => apply_applies(options, history, ground, mut own),
+            .Schedule(found) => if found is .Some(c) { own.checks.push(c.clone()) },
+            .DotStatus(dots) => apply_dot_status(options, dots, ground, mut own),
+            .Tools(rows) => {
+                apply_tools(rows, ground, mut own)
+                tools = move rows
+            },
+            .Installed(rows) => installs = move rows,
+            .Updates(rows) => updates = move rows,
+            .Package(i, release) => add_package(h.packages[i], tools, installs, updates, release, mut own),
+            .Job(observation) => evidence.push(move observation),
+            .Disk(i, outcome) => disks.push((i, move outcome)),
+            .Listener(c) => listeners.push(move c),
+            .Checks(list) => modules.append_move(move list),
+            .Peer(s) => remote.push(move s),
+        }
     }
-    for i in 0..h.jobs.len() {
+    for i in 0..evidence.len() {
         add_job(h.jobs[i], job_result(h.jobs, evidence, i, now), place, mut own)
     }
-    for i in 0..h.disks.len() {
-        if outputs[at] is .Disk(outcome) { apply_disk(h.disks[i], outcome, ground, mut own) }
-        at += 1
-    }
+    for (i, outcome) in disks { apply_disk(h.disks[i], outcome, ground, mut own) }
     check_mounts(h, place, mut own)
-    for _ in 0..h.tcp.len() {
-        if outputs[at] is .Check(c) { own.checks.push(c.clone()) }
-        at += 1
-    }
+    own.checks.append_move(move listeners)
     if h.os == "linux" && host.exists("/var/run/reboot-required") {
         own.checks.push(health.check("Reboot", .Attention, "OS reports reboot required", "cat /var/run/reboot-required", "Restart ${h.name} using its usual reboot procedure."))
     }
-    for _ in 0..module_tasks {
-        match outputs[at] {
-            .Check(c) => own.checks.push(c.clone()),
-            .Checks(list) => own.checks.append_cloned(list),
-            _ => (),
-        }
-        at += 1
-    }
+    own.checks.append_move(move modules)
     for id in h.observers {
         let check = observer_check(id, place, own)
         own.checks.push(check)
     }
     let hosts: Vec<Snapshot> = [own]
-    for _ in 0..peers.len() {
-        if outputs[at] is .Peer(s) { hosts.push(s.clone()) }
-        at += 1
-    }
+    hosts.append_move(move remote)
     hosts
 }
