@@ -155,6 +155,27 @@ with tempfile.TemporaryDirectory() as root:
     assert apply(done["review"])["written"] == []
     assert not marker.exists()
 
+    review_file = home / "review.json"
+    command = [binary, "apply", "--module", "cli-guidance", "--plan", review_file, "--yes"]
+    for target in targets:
+        target.unlink()
+    reordered = dict(effects, changes=effects["changes"][::-1])
+    valid = json.dumps(reordered)
+    for invalid in (
+        '{"ch\\u0061nges":[],' + valid[1:],
+        valid.replace('"before":', '"before":"PRIVATE","before":', 1),
+        valid.replace('"before": null,', '', 1),
+        json.dumps(dict(reordered, changes=reordered["changes"] * 2)),
+        valid.ljust(16 * 1024 * 1024 + 1),
+    ):
+        review_file.write_text(invalid)
+        refused = subprocess.run(command, env=env, cwd=home, capture_output=True, timeout=10)
+        assert refused.returncode == 1 and b"PRIVATE" not in refused.stderr, refused
+        assert not any(p.exists() for p in targets)
+    review_file.write_text(valid)
+    subprocess.run(command, env=env, cwd=home, capture_output=True, check=True, timeout=10)
+    assert plan()["plan"]["effects"]["changes"] == []
+
     # A second projection can add a lock without changing any of the pending files.
     del data["modules"]["codex"]
     data["homes"]["writer"] = {"harness": "claude", "scope": "demo", "path": "~/writer"}

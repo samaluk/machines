@@ -210,6 +210,8 @@ machines apply --plan plan.json --yes
 ```
 
 A plan contains paths, reason labels and content hashes, not file contents.
+Pass a regular JSON file of at most 16 MiB to `--plan`. Duplicate keys and
+repeated change paths are refused. Row order does not matter.
 Apply locks and recomputes the plan, refuses stale reviews, replaces each file
 atomically, and checks convergence. It is not a cross-file transaction. Native
 operations are separate: `machines run t3 settings-plan` calls the configured

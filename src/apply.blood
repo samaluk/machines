@@ -15,30 +15,39 @@ pub fn compute(installation: registry.Installation, only: Vec<str>) -> plan.File
     files
 }
 
-/// One `path`, `before` and `after` row of a reviewed plan, in a comparable form.
-priv fn fingerprint(report: doc.Value) -> Vec<str> fails { doc.Invalid } {
+pub struct ReviewedPlan { priv changes: Map<str, plan.Digests> }
+
+priv fn decode_review(report: doc.Value) -> ReviewedPlan fails { doc.Invalid } {
     let version = doc.integer(doc.need(report, "", "version")?, "version")?
     doc.ensure(version == 1, "version", "expected 1")?
-    let rows: Vec<str> = []
-    for c in doc.items(doc.need(report, "", "changes")?, "changes")? {
-        let _ = doc.need(c, "", "before")?
-        let row: doc.Value = .List([
-            doc.text(doc.need_str(c, "", "path")?),
-            doc.opt_text(doc.loose_str(c, "", "before")?),
-            doc.text(doc.need_str(c, "", "after")?),
-        ])
-        rows.push(row.compact())
+    let .List(rows) = doc.need(report, "", "changes")? else { fail doc.invalid("changes", "expected an array") }
+    let changes: Map<str, plan.Digests> = Map.new()
+    for c in rows {
+        let path = doc.need_str(c, "", "path")?
+        doc.ensure(!changes.contains(path), "path", "duplicate change")?
+        let before = doc.need(c, "", "before")?
+        changes.insert(path, plan.Digests {
+            before: if before is .Null { .None } else { .Some(doc.string(before, "before")?) },
+            after: doc.need_str(c, "", "after")?,
+        })
     }
-    rows.sort()
-    rows
+    ReviewedPlan { changes }
 }
 
-/// The comparable rows of a `machines plan --json` file.
-pub fn read_review(path: str) -> Vec<str> needs { std.sys.Fs } fails { exit.Failure } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Refusal("Could not read the reviewed plan.") }
+pub fn read_review(path: str) -> ReviewedPlan needs { std.sys.Fs } fails { exit.Failure } {
+    let text = try { std.sys.Fs.read_regular_bounded(path, host.MAX_FILE)?.to_str()? } catch { _ => fail .Refusal("Could not read the reviewed plan.") }
     let bad = "The reviewed plan is not `machines plan --json` output."
-    let report = try { doc.parse_json(text)? } catch { _ => fail .Refusal(bad) }
-    try { fingerprint(report)? } catch { _ => fail .Refusal(bad) }
+    let report = try { doc.parse_strict_json(text)? } catch { _ => fail .Refusal(bad) }
+    try { decode_review(report)? } catch { _ => fail .Refusal(bad) }
+}
+
+priv fn matches(review: ReviewedPlan, files: plan.Files) -> bool {
+    if review.changes.len() != files.changes.len() { return false }
+    for c in files.changes {
+        let .Some(expected) = review.changes.get_view(c.path) else { return false }
+        if c.digests() != expected { return false }
+    }
+    true
 }
 
 priv fn module_locks(installation: registry.Installation, only: Vec<str>) -> Vec<host.LockSpec> needs { std.sys.Fs } {
@@ -66,13 +75,12 @@ priv fn hold_locks(installation: registry.Installation, only: Vec<str>, reviewed
 
 /// Hold the apply locks, plan again, refuse if the plan differs from a reviewed one, write each
 /// change atomically, and verify that a fresh plan is empty.
-pub fn run(installation: registry.Installation, only: Vec<str>, review: Option<Vec<str>>) -> plan.Files needs { host.Os } fails { exit.Failure } {
+pub fn run(installation: registry.Installation, only: Vec<str>, review: Option<ReviewedPlan>) -> plan.Files needs { host.Os } fails { exit.Failure } {
     let held = hold_locks(installation, only, .None)?
     defer held.release()
     let files = compute(installation, only)?
-    if review is .Some(expected) {
-        let current = try { fingerprint(files.report())? } catch { e => fail .Refusal(e.message.clone()) }
-        if current != expected { fail .Refusal("The planned changes differ from the reviewed plan; review a new plan.") }
+    if review is .Some(expected) && !matches(expected, files) {
+        fail .Refusal("The planned changes differ from the reviewed plan; review a new plan.")
     }
     let written: Vec<str> = []
     write_and_verify(installation, only, files, mut written)?
