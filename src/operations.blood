@@ -52,8 +52,9 @@ pub fn discover(i: registry.Installation) -> doc.Value {
 }
 
 priv fn select(i: registry.Installation, request: Request) -> Vec<str> needs { std.sys.Fs } fails { exit.Failure } {
-    let .Some(text) = host.read_text(request.path)? else { fail .Refusal("Missing proposal.") }
-    if text.len() > 4096 { fail .Refusal("Proposal exceeds 4096 bytes.") }
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(request.path, 4096)?.to_str()? } catch {
+        _ => fail .Refusal("Provide a regular UTF-8 proposal file of at most 4096 bytes."),
+    }
     let v = doc.parse_strict_json(text)?
     let names: Vec<str> = []
     if v.get("operations") is .Some(items) && items is .List(ops) {

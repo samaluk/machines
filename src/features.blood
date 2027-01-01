@@ -7,7 +7,7 @@ const MIB: u64 = 1048576
 priv fn read_toml(path: str, label: str) -> doc.Value needs { std.sys.Fs } fails { exit.Failure } {
     let st = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Refusal("Could not inspect $label.") }
     if !(st.kind is .File) || st.len > MIB { fail .Refusal("$label must be a regular file no larger than 1 MiB.") }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail .Refusal("Could not read $label.") }
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(path, MIB)?.to_str()? } catch { _ => fail .Refusal("Could not read $label.") }
     try { doc.parse_toml(text)? } catch { _ => fail .Refusal("Invalid TOML in $label.") }
 }
 

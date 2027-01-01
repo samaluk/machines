@@ -10,20 +10,18 @@ pub struct Request {
 
 priv fn os_name() -> str { if std.os.target() is .MacOs { "darwin" } else { "linux" } }
 
-/// Write with the user's default permissions, so a web server can read a dashboard.
-priv fn write_shared(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, text)?
-}
-
-/// Replace a generated file.
-priv fn publish(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { exit.Failure } {
-    let temporary = "$path.${std.sys.Process.pid()}.tmp"
+/// Keep the caller's umask for files served by a web server.
+priv fn publish(path: str, text: str) needs { std.sys.Fs } fails { exit.Failure } {
     try {
         host.make_dirs(std.path.parent(path) ?? "/", 493)?
-        write_shared(temporary, text)?
-        std.sys.Fs.rename(temporary, path)?
+        let file = std.sys.AtomicFile.create(path, 438)?
+        try { file.write_all(text)? } catch {
+            e => {
+                file.abort()
+                fail e
+            },
+        }
+        file.commit()?
     } catch { _ => fail .Refusal("Could not write $path.") }
 }
 

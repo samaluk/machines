@@ -339,6 +339,41 @@ echo '{{"protocol":"observe.v1","state":"info","detail":"Observed"}}'
         self.assertEqual(facts, {"versions": {}, "packages": {"runtime": snapshot["packages"]["runtime"]},
                                  "jobs": {"daily": snapshot["jobs"]["daily"]}})
 
+    def test_mixed_probes_and_dashboard_replacement(self):
+        peers = [dict(self.peer, name=f"Host{i}", ssh=f"host{i}", unreachable="info") for i in range(10)]
+        self.configure(*peers, packages=[self.package], jobs=[self.job])
+        dashboard = self.case.path("dashboard")
+        report = dashboard / "machine-health.json"
+        report.mkdir(parents=True)
+        self.cli("--dashboard", str(dashboard), "--json", code=1)
+        self.assertEqual(list(dashboard.iterdir()), [report])
+        report.rmdir()
+        previous = self.case.write("previous", "keep")
+        report.symlink_to(previous)
+        self.case.stub("ssh", """
+echo start >> "$HOME/probes"
+sleep 0.4
+echo stop >> "$HOME/probes"
+exit 255
+""")
+        result = json.loads(self.cli("--dashboard", str(dashboard), "--json"))
+        events = self.case.path("probes").read_text().splitlines()
+        self.assertEqual(events.count("start"), len(peers))
+        self.assertEqual(events.count("stop"), len(peers))
+        active = 0
+        for event in events:
+            active += 1 if event == "start" else -1
+            self.assertLessEqual(active, 8)
+        self.assertEqual(previous.read_text(), "keep")
+        self.assertFalse(report.is_symlink())
+        self.assertEqual(json.loads(report.read_text()), result)
+        self.assertEqual([h["host"] for h in result["hosts"]], ["Here", *(p["name"] for p in peers)])
+        local = result["hosts"][0]
+        self.assertEqual(local["jobs"]["daily"]["reason"], "fresh")
+        self.assertIn("runtime", local["packages"])
+        for peer in result["hosts"][1:]:
+            self.assertEqual(peer["checks"][0]["state"], "info")
+
     def test_peer_policy(self):
         self.configure(self.peer)
         self.assertEqual(json.loads(self.cli("--json", code=1))["hosts"][1]["checks"][0]["state"], "unknown")

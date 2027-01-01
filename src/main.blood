@@ -150,7 +150,7 @@ priv fn run_plan(i: registry.Installation, p: args.Parsed) needs { host.Os } fai
 
 priv fn run_apply(i: registry.Installation, p: args.Parsed) needs { host.Os } fails { exit.Failure } {
     if !p.on("yes") { fail .Refusal("Apply requires --yes. Review `machines plan` first.") }
-    let review: Option<Vec<str>> = .None
+    let review: Option<apply.ReviewedPlan> = .None
     if p.text("plan") is .Some(path) { review = .Some(apply.read_review(path)?) }
     let files = apply.run(i, p.all("module"), review)?
     let lines: Vec<str> = []

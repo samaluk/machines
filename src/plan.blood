@@ -11,6 +11,19 @@ pub struct Change {
     pub after: str
 }
 
+@derive(Eq)
+pub struct Digests {
+    pub before: Option<str>
+    pub after: str
+}
+
+pub fn Change.digests(c: Change) -> Digests {
+    Digests {
+        before: if c.before is .Some(b) { .Some(host.sha256_hex(b)) } else { .None },
+        after: host.sha256_hex(c.after),
+    }
+}
+
 pub struct Note {
     pub module: str
     pub target: str
@@ -90,14 +103,14 @@ pub fn Files.inputs(files: Files) -> doc.Value needs { std.sys.Fs } fails { exit
 pub fn Files.report(files: Files) -> doc.Value {
     let changes: Vec<doc.Value> = []
     for c in files.changes {
-        let before: Option<str> = if c.before is .Some(b) { .Some(host.sha256_hex(b)) } else { .None }
+        let hashes = c.digests()
         changes.push(.Object([
             doc.member("module", doc.text(c.module)),
             doc.member("path", doc.text(c.path)),
             doc.member("reasons", doc.texts(c.reasons)),
-            doc.member("state", doc.text(if before is .None { "create" } else { "update" })),
-            doc.member("before", doc.opt_text(before)),
-            doc.member("after", doc.text(host.sha256_hex(c.after))),
+            doc.member("state", doc.text(if hashes.before is .None { "create" } else { "update" })),
+            doc.member("before", doc.opt_text(hashes.before)),
+            doc.member("after", doc.text(hashes.after)),
         ]))
     }
     let notes: Vec<doc.Value> = []
