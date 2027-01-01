@@ -21,6 +21,10 @@ pub struct Job {
     hour: Option<i64>
     minute: Option<i64>
     notify: bool
+    group: str
+    prerequisites: Vec<str>
+    peer: Option<str>
+    failures: Vec<(i64, str)>
 }
 
 priv fn grace_policy(v: doc.Value, at: str) -> Grace fails { doc.Invalid } {
@@ -40,7 +44,7 @@ priv fn grace_policy(v: doc.Value, at: str) -> Grace fails { doc.Invalid } {
 }
 
 priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } {
-    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "enrolledAt", "graceFrom", "launchd", "systemd", "hour", "minute", "notify"])?
+    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "enrolledAt", "graceFrom", "launchd", "systemd", "hour", "minute", "notify", "group", "requires", "peer", "failures"])?
     let task = doc.need_str(v, at, "task")?
     doc.ensure(doc.is_label(task, "-_./:"), "$at.task", "expected a canonical mise task name")?
     let directory = doc.opt_str(v, at, "directory")?
@@ -61,8 +65,27 @@ priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } 
     if hour is .Some(_) || minute is .Some(_) {
         doc.ensure(launchd is .Some(_) && hour is .Some(h) && h >= 0 && h < 24 && minute is .Some(m) && m >= 0 && m < 60, at, "expected launchd with hour and minute")?
     }
+    let args = doc.opt_strs(v, at, "args")? ?? []
+    let group = doc.opt_str(v, at, "group")? ?? ""
+    let prerequisites = doc.opt_strs(v, at, "requires")? ?? []
+    if v.has("group") {
+        doc.ensure(doc.is_slug(group, "-_") && group.len() <= 48, "$at.group", "expected a lowercase group ID")?
+        doc.ensure(!args.contains(":::") && !args.contains("::"), "$at.args", "task separators are not permitted")?
+        doc.ensure(!task.starts_with("-") && !task.starts_with(":") && !task.contains("::"), "$at.task", "expected one task name")?
+    }
+    doc.ensure(group.len() > 0 || prerequisites.is_empty(), "$at.requires", "dependencies require a group")?
+    validate_ids(prerequisites, "$at.requires", MAX_JOBS)?
+    let failures: Vec<(i64, str)> = []
+    if v.get("failures") is .Some(mapping) {
+        for entry in doc.members(mapping, "$at.failures")? {
+            let code = std.num.parse_i64(entry.key) ?? 0
+            doc.ensure(code > 0 && code <= 255 && "$code" == entry.key, "$at.failures", "expected exit codes 1 to 255")?
+            failures.push((code, doc.string(entry.value, "$at.failures")?))
+        }
+    }
     Job {
-        id: doc.need_str(v, at, "id")?, task, directory, args: doc.opt_strs(v, at, "args")? ?? [],
+        group, prerequisites, failures, peer: doc.opt_str(v, at, "peer")?,
+        id: doc.need_str(v, at, "id")?, task, directory, args,
         minutes, grace, launchd, systemd, hour, minute, notify: doc.opt_bool(v, at, "notify")? ?? true,
     }
 }
@@ -72,6 +95,7 @@ priv struct JobResult {
     reason: str
     detail: str
     started: Option<str> = .None
+    blocked_by: Vec<str> = []
 }
 
 priv enum JobEvidence {
@@ -174,7 +198,11 @@ priv fn job_result(jobs: Vec<Job>, evidence: Vec<JobEvidence>, i: u64, now: std.
     let age = seconds_since(run.at, now) - run.duration_ms / 1000.0
     let started: Option<str> = .Some(run.started.clone())
     if run.status != "ok" || !(run.exit_code is .Some(c) && c == 0) {
-        return JobResult { state: .Attention, reason: "failed", detail: "Last matching run failed (${run.started})", started }
+        let detail = "Last matching run failed (${run.started})"
+        for (code, message) in job.failures {
+            if run.exit_code == .Some(code) { detail = "$message (${run.started})" }
+        }
+        return JobResult { state: .Attention, reason: "failed", detail, started }
     }
     if age / 60.0 > job.minutes {
         return JobResult { state: .Attention, reason: "stale", detail: "Last success ${whole_minutes(age)}m ago (limit ${doc.number_text(job.minutes)}m)", started }
@@ -195,6 +223,16 @@ priv fn launch_calendar(text: str, hour: i64, minute: i64) -> bool {
     false
 }
 
+priv fn launch_agent(label: str, place: Place, env: ProbeEnv) -> Option<str> needs { host.Proc } {
+    let domain = "gui/${std.os.current_euid() ?? 0}"
+    let .Some(disabled) = observe(place, ["launchctl", "print-disabled", domain.clone()], 5, env) else { return .None }
+    if !disabled.contains("disabled services") { return .None }
+    for line in disabled.split("\n") {
+        if line.trim() == "\"$label\" => disabled" || line.trim() == "\"$label\" => true" { return .Some("") }
+    }
+    observe(place, ["launchctl", "print", "$domain/$label"], 5, env)
+}
+
 priv fn schedule_ready(job: Job, place: Place, env: ProbeEnv) -> Option<bool> needs { host.Proc } {
     if job.systemd is .Some(unit) {
         let query: Vec<str> = ["systemctl", "--user", "show", unit.clone(), "-p", "ActiveState", "-p", "LoadState", "-p", "UnitFileState"]
@@ -203,14 +241,8 @@ priv fn schedule_ready(job: Job, place: Place, env: ProbeEnv) -> Option<bool> ne
         return .Some(systemd_check(reply, unit).state is .Ok)
     }
     if job.launchd is .Some(label) {
-        let domain = "gui/${std.os.current_euid() ?? 0}"
-        let .Some(disabled) = observe(place, ["launchctl", "print-disabled", domain.clone()], 5, env) else { return .None }
-        if !disabled.contains("disabled services") { return .None }
-        for line in disabled.split("\n") {
-            if line.trim() == "\"$label\" => disabled" || line.trim() == "\"$label\" => true" { return .Some(false) }
-        }
-        let .Some(reply) = observe(place, ["launchctl", "print", "$domain/$label"], 5, env) else { return .None }
-        if !(launchd_check(reply, label, place.mise).state is .Ok) { return .Some(false) }
+        let .Some(reply) = launch_agent(label, place, env) else { return .None }
+        if !loaded_agent(reply) { return .Some(false) }
         if job.hour is .Some(h) && job.minute is .Some(m) { return .Some(launch_calendar(reply, h, m)) }
     }
     .Some(true)
@@ -243,8 +275,10 @@ priv fn add_job(job: Job, result: JobResult, place: Place, mut own: Snapshot) {
         fix = "Check the task declaration, schedule and last execution before retrying."
     }
     own.checks.push(health.check("Job / ${job.id}", result.state, "${job.task} · ${result.detail}", action, fix))
-    own.jobs.push(doc.member(job.id, .Object([
+    let facts: Vec<doc.Member> = [
         doc.member("task", doc.text(job.task)), doc.member("state", doc.text(result.state.name())),
         doc.member("reason", doc.text(result.reason)), doc.member("startedAt", doc.opt_text(result.started)),
-    ])))
+    ]
+    if !result.blocked_by.is_empty() { facts.push(doc.member("blockedBy", doc.texts(result.blocked_by))) }
+    own.jobs.push(doc.member(job.id, .Object(facts)))
 }

@@ -87,6 +87,15 @@ priv fn tree(settings: config.Bootstrap) -> args.Command {
                 commands: [args.Command { name: "discover", help: "Print the observer protocol and local grant format as JSON" }],
             },
             args.Command {
+                name: "jobs",
+                help: "Run independent mise jobs with declared prerequisites",
+                commands: [args.Command {
+                    name: "run", help: "Run a local job group in declaration order",
+                    operands: [args.Operand { name: "group", help: "Job group" }],
+                    flags: [switch("yes", "Execute the tasks (otherwise preview)")],
+                }],
+            },
+            args.Command {
                 name: "status",
                 help: "Inspect machine health: apply runs, schedule, sync, dotfiles, tools, disks and listeners",
                 flags: [
@@ -189,6 +198,11 @@ priv fn run_status(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.
         mise: if executable.contains("/") { host.absolute(executable) } else { executable },
         context,
     }
+    if p.path[0] == "jobs" {
+        if p.path.len() < 2 { fail .Refusal("Select jobs run GROUP.") }
+        status.run_group(loaded.status, place, p.operands[0], p.on("yes"))?
+        return
+    }
     let request = status.Request { json: p.on("json"), local: p.on("local"), dashboard: p.text("dashboard"), notify: p.on("notify") }
     status.run(loaded.status, loaded.installation, place, request)?
 }
@@ -218,7 +232,7 @@ priv fn dispatch(loaded: config.Loaded, p: args.Parsed) needs { host.Os, host.Ne
         if p.path.len() < 2 { fail .Refusal("Select observers discover.") }
         host.print(status.observer_contract().json())?
     }
-    else if command == "status" { run_status(loaded, p)? }
+    else if command == "status" || command == "jobs" { run_status(loaded, p)? }
     else if command == "plan" { run_plan(i, p)? }
     else if command == "apply" { run_apply(i, p)? }
     else { run_operation(i, p)? }

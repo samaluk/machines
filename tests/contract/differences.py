@@ -42,7 +42,7 @@ def _command_help(steps):
         step["stdout"] = step["stdout"].replace(
             features, "  operations          Discover, review and apply local file projections from JSON\n" + features,
         ).replace(
-            status, "  observers           Inspect the contract for local status observers\n" + status,
+            status, "  observers           Inspect the contract for local status observers\n  jobs                Run independent mise jobs with declared prerequisites\n" + status,
         )
 
 

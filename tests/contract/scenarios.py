@@ -1037,7 +1037,7 @@ def status_stubs(c, healthy=True):
     snapshot = {"host": "Peer", "checkedAt": "2026-01-01T00:00:00.000Z", "checks": [{"name": "Apply", "state": "ok", "detail": "fine", "action": "", "fix": ""}], "versions": {"mise": "1.0.0"}, "disks": [{"path": "/", "percent": 5, "freeGib": 10.5}], "recent": [], "extra": 1}
     c.write("peer.json", snapshot)
     c.stub("ssh", 'cat "$HOME/peer.json"; exit 1')
-    c.stub("launchctl", 'printf "  type = LaunchAgent\\n  last exit code = 0\\n"', log=False)
+    c.stub("launchctl", 'if [ "$1" = print-disabled ]; then echo "disabled services = {}"; exit 0; fi; printf "  type = LaunchAgent\\n  last exit code = 0\\n"', log=False)
     c.stub("systemctl", 'printf "LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n"', log=False)
     c.stub("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x 1000000000 1 250000000 1%% /\\n"', log=False)
     c.stub("osascript", log=True)
