@@ -97,7 +97,11 @@ with tempfile.TemporaryDirectory() as root:
     request.write_text(json.dumps(proposal))
     run("plan", "--proposal", str(request), code=1)
     run("plan", "--proposal", str(request), "--allow", "codex", code=1)
+    request.write_text(json.dumps(proposal).ljust(4096))
     preview = plan()
+    request.write_text(json.dumps(proposal).ljust(4097))
+    run("plan", *flags, code=1)
+    request.write_text(json.dumps(proposal))
     review = preview["review"]
     assert len(review) == 64 and plan() == preview
     effects = preview["plan"]["effects"]
