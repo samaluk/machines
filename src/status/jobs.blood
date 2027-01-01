@@ -24,6 +24,7 @@ pub struct Job {
     group: str
     prerequisites: Vec<str>
     peer: Option<str>
+    peer_exit: Option<i64>
     failures: Vec<(i64, str)>
 }
 
@@ -44,7 +45,7 @@ priv fn grace_policy(v: doc.Value, at: str) -> Grace fails { doc.Invalid } {
 }
 
 priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } {
-    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "enrolledAt", "graceFrom", "launchd", "systemd", "hour", "minute", "notify", "group", "requires", "peer", "failures"])?
+    doc.shape(v, at, ["id", "task", "directory", "args", "maxAgeMinutes", "graceUntil", "enrolledAt", "graceFrom", "launchd", "systemd", "hour", "minute", "notify", "group", "requires", "peer", "peerExitCode", "failures"])?
     let task = doc.need_str(v, at, "task")?
     doc.ensure(doc.is_label(task, "-_./:"), "$at.task", "expected a canonical mise task name")?
     let directory = doc.opt_str(v, at, "directory")?
@@ -83,8 +84,13 @@ priv fn decode_job(v: doc.Value, at: str, os: str) -> Job fails { doc.Invalid } 
             failures.push((code, doc.string(entry.value, "$at.failures")?))
         }
     }
+    let peer = doc.opt_str(v, at, "peer")?
+    let peer_exit = doc.opt_int(v, at, "peerExitCode")?
+    if peer is .Some(_) || peer_exit is .Some(_) {
+        doc.ensure(peer is .Some(_) && peer_exit is .Some(code) && code > 0 && code <= 255, at, "expected peer and peerExitCode (1 to 255)")?
+    }
     Job {
-        group, prerequisites, failures, peer: doc.opt_str(v, at, "peer")?,
+        group, prerequisites, failures, peer, peer_exit,
         id: doc.need_str(v, at, "id")?, task, directory, args,
         minutes, grace, launchd, systemd, hour, minute, notify: doc.opt_bool(v, at, "notify")? ?? true,
     }

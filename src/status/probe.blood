@@ -197,6 +197,7 @@ priv fn probe_listener(l: Listener, place: Place, env: ProbeEnv) -> health.Check
 
 priv fn unreachable(h: Host, now: std.time.Timestamp, offline: bool) -> Snapshot {
     Snapshot {
+        peer_unreachable: offline && !h.optional_peer,
         host: h.name.clone(),
         checked_at: iso(now),
         checks: [health.check("Reachability", if offline && h.optional_peer { .Info } else { .Unknown }, "SSH/probe unavailable; not proof of a machine failure", "ssh ${h.ssh}",

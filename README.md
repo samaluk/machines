@@ -512,7 +512,7 @@ maxAgeMinutes = 45
 Preview with `machines jobs run maintenance`. Schedule
 `machines jobs run maintenance --yes` through mise. Each invocation takes a
 per-user group lock, runs the matching tasks in declaration order with a
-three-minute limit each, and exits 1 if any failed. Prerequisites must be
+five-minute limit each, and exits 1 if any failed. Prerequisites must be
 earlier jobs in the same group. With each run Machines retries every dependency,
 skipping only tasks whose prerequisites failed or were blocked. Tasks own
 their writes and should validate replacements before changing local state.
@@ -522,11 +522,12 @@ observe history.
 Status reads the latest matching mise results. A failed or stale prerequisite
 produces one actionable check. Downstream checks show `info` with reason
 `blocked` and a `blockedBy` array of root IDs. A missing task, unreadable
-history or broken scheduler remains actionable. Map exit codes to public
+history, recorded downstream failure or broken scheduler remains actionable. Map exit codes to public
 messages with `failures`. Status never needs task logs or response bodies.
 
-For a task that probes an SSH peer, set `peer` to the configured host name.
-When the probe fails and that peer also has a reachability alert, fleet status
+For a task that probes an SSH peer, set `peer` to the configured host name
+and `peerExitCode` to the exit code reserved for connectivity failures.
+When that code coincides with an SSH outage alert, fleet status
 attributes the blocked chain to `peer/NAME`. Local status retains the probe
 failure. The probe task decides whether the service can be used and should
 test the actual endpoint. A peer can be reachable while its service is down.

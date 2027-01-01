@@ -26,7 +26,9 @@ pub fn run_group(options: Option<Options>, place: Place, group: str, execute: bo
     for job in jobs {
         let id = job.id.clone()
         if !execute {
-            host.print("$id: ${job.task} (requires: ${std.text.join(job.prerequisites, ", ")})")?
+            let line = "$id: ${job.task}"
+            if !job.prerequisites.is_empty() { line.push(" (requires: ${std.text.join(job.prerequisites, ", ")})") }
+            host.print(line)?
             continue
         }
         let roots = blockers(job, causes)
@@ -41,7 +43,7 @@ pub fn run_group(options: Option<Options>, place: Place, group: str, execute: bo
             argv.push("--")
             argv.append_cloned(job.args)
         }
-        let result = try host.attach(argv, .Null, host.seconds(180))
+        let result = try host.attach(argv, .Null, host.seconds(300))
         if result is .Ok(0) { continue }
         causes.insert(id.clone(), [id.clone()])
         host.print("$id: failed")?
@@ -56,9 +58,11 @@ priv fn report_jobs(jobs: Vec<Job>, evidence: Vec<JobEvidence>, peers: Vec<Snaps
     for i in 0..jobs.len() {
         let job = jobs[i].clone()
         let result = job_result(jobs, evidence, i, now)
-        let roots = blockers(job, causes)
+        // An actual failed run is independent evidence, even if a prerequisite later goes stale.
+        let roots: Vec<str> = if result.reason == "failed" { [] } else { blockers(job, causes) }
         if job.peer is .Some(name) && result.reason == "failed" &&
-            peers.any({ peer => peer.host == name && peer.checks.any({ c => c.name == "Reachability" && c.needs_attention() }) }) {
+            evidence[i] is .Run(run) && run.exit_code == job.peer_exit &&
+            peers.any({ peer => peer.host == name && peer.peer_unreachable }) {
             roots.push("peer/$name")
         }
         if !roots.is_empty() && !(evidence[i] is .Problem(_)) {

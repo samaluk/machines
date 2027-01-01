@@ -3,6 +3,7 @@
 namespace status
 
 pub struct Snapshot {
+    peer_unreachable: bool = false
     pub host: str
     pub checked_at: str
     pub checks: Vec<health.Check>
